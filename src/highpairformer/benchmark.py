@@ -1,0 +1,1050 @@
+"""CLI benchmark suite for highpairformer Metal kernels with telemetry publishing.
+
+Invoke via ``uv tool run --from highpairformer benchmark`` or ``uvx --from highpairformer benchmark``.
+Runs an extensive grid of real-world biomolecular pairformer shapes (Boltz-2,
+AlphaFold3, ESMFold2, and Protenix-v2 templates, trunks, and diffusion layers),
+collects sanitized Apple Silicon hardware metadata via ``system_profiler``,
+warns when macOS Low Power Mode is enabled, and publishes results to
+``https://highpairformer.revanta.xyz/v1/benchmarks``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import importlib.metadata
+import json
+import math
+import platform
+import re
+import statistics
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable
+from datetime import UTC, datetime
+from functools import partial
+from pathlib import Path
+from typing import Any
+
+DEFAULT_ENDPOINT = "https://highpairformer.revanta.xyz/v1/benchmarks"
+SCHEMA_VERSION = 1
+
+# Real-world biomolecular pairformer profiles matching Boltz-2, AF3, ESMFold2, and Protenix-v2.
+TRIATTN_PROFILES: tuple[tuple[str, int, int, str], ...] = (
+    ("af3_bnshd", 4, 32, "BNSHD"),       # Boltz-2 / AF3 pairformer (c_z=128), native layout
+    ("af3_bnhsd", 4, 32, "BNHSD"),       # Boltz-2 / AF3 pairformer (c_z=128), cueq default layout
+    ("wide_bnshd", 8, 32, "BNSHD"),      # ESMFold2 / Protenix-v2 wide pairformer (c_z=256)
+    ("d64_bnshd", 4, 64, "BNSHD"),       # Wider head dim (DP=64 Metal tile)
+)
+BIASED_ATTN_PROFILES: tuple[tuple[str, int, int], ...] = (
+    ("single_384", 16, 24),              # Boltz-2 / AF3 single stream (c_s=384)
+    ("diff_768", 16, 48),                # ESMFold2 / Protenix-v2 diffusion transformer (c_token=768)
+    ("msa_256", 8, 32),                  # ESMFold2 / AF3 MSA attention
+)
+PAIRFORMER_PRESETS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "boltz2",
+        "pair_width": 128,
+        "pair_heads": 4,
+        "pair_head_width": 32,
+        "single_heads": 16,
+        "single_head_width": 24,
+        "transition_mult": 4,
+    },
+    {
+        "name": "esmfold2",
+        "pair_width": 256,
+        "pair_heads": 8,
+        "pair_head_width": 32,
+        "single_heads": 16,
+        "single_head_width": 48,
+        "transition_mult": 4,
+    },
+)
+
+_SENSITIVE_KEY_EXACT = frozenset(
+    {
+        "_name",
+        "activation_lock_status",
+        "model_number",
+        "platform_UUID",
+        "provisioning_UDID",
+        "serial_number",
+    }
+)
+_SENSITIVE_KEY_SUBSTRINGS = ("serial", "uuid", "udid", "mac_address", "ethernet")
+
+
+def _package_version() -> str:
+    try:
+        return importlib.metadata.version("highpairformer")
+    except importlib.metadata.PackageNotFoundError:
+        return "0.0.0+dev"
+
+
+def _is_sensitive_key(key: str) -> bool:
+    if key in _SENSITIVE_KEY_EXACT:
+        return True
+    low = key.lower()
+    return any(tok in low for tok in _SENSITIVE_KEY_SUBSTRINGS)
+
+
+_HARDWARE_UUID_SALT = b"highpairformer:hardware_uuid:v1"
+
+
+def hash_hardware_uuid(raw_uuid: str | None) -> str | None:
+    """Derive a deterministic scrypt hash of macOS Hardware UUID (``platform_UUID``).
+
+    Uses a domain-separated fixed salt so repeated runs from the same Mac
+    deduplicate reliably without exposing the raw ``Hardware UUID`` from
+    ``system_profiler SPHardwareDataType``.
+    """
+    if not raw_uuid or not raw_uuid.strip():
+        return None
+    normalized = raw_uuid.strip().lower().encode("utf-8")
+    return hashlib.scrypt(normalized, salt=_HARDWARE_UUID_SALT, n=16384, r=8, p=1, dklen=16).hex()
+
+
+def sanitize_hardware_profile(raw: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of a ``system_profiler`` dictionary stripped of serials and UUIDs."""
+    cleaned: dict[str, Any] = {}
+    for key, value in raw.items():
+        if _is_sensitive_key(key):
+            continue
+        if isinstance(value, dict):
+            cleaned[key] = sanitize_hardware_profile(value)
+        elif isinstance(value, list):
+            cleaned[key] = [sanitize_hardware_profile(item) if isinstance(item, dict) else item for item in value]
+        else:
+            cleaned[key] = value
+    return cleaned
+
+
+def _run_cmd(cmd: list[str], *, timeout: float = 10.0) -> str | None:
+    try:
+        return subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _parse_cpu_cores(raw: str | None) -> dict[str, int] | None:
+    if not raw:
+        return None
+    # macOS 26+ formats `number_processors` as "proc total:super:perf:eff" (e.g. "proc 10:0:8:2");
+    # earlier macOS uses "proc total:perf:eff" (e.g. "proc 10:8:2").
+    match4 = re.search(r"(\d+):(\d+):(\d+):(\d+)", raw)
+    if match4:
+        out = {
+            "total": int(match4.group(1)),
+            "performance": int(match4.group(3)),
+            "efficiency": int(match4.group(4)),
+        }
+        if int(match4.group(2)) > 0:
+            out["super"] = int(match4.group(2))
+        return out
+    match3 = re.search(r"(\d+):(\d+):(\d+)", raw)
+    if match3:
+        return {
+            "total": int(match3.group(1)),
+            "performance": int(match3.group(2)),
+            "efficiency": int(match3.group(3)),
+        }
+    match1 = re.search(r"(\d+)", raw)
+    if match1:
+        return {"total": int(match1.group(1))}
+    return None
+
+
+def _parse_memory_gb(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    match = re.search(r"([\d.]+)\s*(TB|GB|MB)", raw, re.IGNORECASE)
+    if not match:
+        return None
+    val = float(match.group(1))
+    unit = match.group(2).upper()
+    if unit == "TB":
+        return val * 1024.0
+    if unit == "MB":
+        return val / 1024.0
+    return val
+
+
+def parse_low_power_mode(pmset_output: str | None) -> bool | None:
+    """Parse ``lowpowermode`` from ``pmset -g`` output."""
+    if not pmset_output:
+        return None
+    match = re.search(r"\blowpowermode\s+(\d+)", pmset_output)
+    if not match:
+        return None
+    return match.group(1) != "0"
+
+
+def parse_power_source(pmset_batt_output: str | None) -> str | None:
+    """Parse AC vs Battery power source from ``pmset -g batt`` output."""
+    if not pmset_batt_output:
+        return None
+    match = re.search(r"Now drawing from '([^']+)'", pmset_batt_output)
+    return match.group(1) if match else None
+
+
+def collect_system_info() -> dict[str, Any]:
+    """Collect sanitized Apple Silicon hardware, OS, GPU, and power metadata."""
+    hw_raw: dict[str, Any] = {}
+    hw_out = _run_cmd(["system_profiler", "SPHardwareDataType", "-json"])
+    if hw_out:
+        try:
+            items = json.loads(hw_out).get("SPHardwareDataType", [])
+            if items and isinstance(items[0], dict):
+                hw_raw = items[0]
+        except json.JSONDecodeError:
+            hw_raw = {}
+    hw_clean = sanitize_hardware_profile(hw_raw)
+    hardware_uuid_hash = hash_hardware_uuid(hw_raw.get("platform_UUID"))
+
+    gpu_cores: int | None = None
+    metal_family: str | None = None
+    disp_out = _run_cmd(["system_profiler", "SPDisplaysDataType", "-json"])
+    if disp_out:
+        try:
+            items = json.loads(disp_out).get("SPDisplaysDataType", [])
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                if gpu_cores is None and item.get("sppci_cores") is not None:
+                    with contextlib.suppress(TypeError, ValueError):
+                        gpu_cores = int(item["sppci_cores"])
+                if metal_family is None and item.get("spdisplays_mtlgpufamilysupport"):
+                    metal_family = str(item["spdisplays_mtlgpufamilysupport"])
+        except json.JSONDecodeError:
+            pass
+
+    gpu_arch: str | None = None
+    max_ws_gb: float | None = None
+    nax_available: bool | None = None
+    device_name: str | None = None
+    try:
+        import mlx.core as mx
+
+        info = mx.device_info()
+        device_name = str(info.get("device_name", "")) or None
+        gpu_arch = str(info.get("architecture", "")) or None
+        max_ws = info.get("max_recommended_working_set_size")
+        if isinstance(max_ws, (int, float)) and max_ws > 0:
+            max_ws_gb = round(float(max_ws) / (1024**3), 2)
+        if hasattr(mx.metal, "is_nax_available"):
+            nax_available = bool(mx.metal.is_nax_available())
+    except Exception:
+        pass
+
+    os_version = platform.mac_ver()[0] or platform.release()
+    os_build = (_run_cmd(["sw_vers", "-buildVersion"]) or "").strip() or None
+    low_power_mode = parse_low_power_mode(_run_cmd(["pmset", "-g"]))
+    power_source = parse_power_source(_run_cmd(["pmset", "-g", "batt"]))
+
+    return {
+        "hardware_uuid_hash": hardware_uuid_hash,
+        "chip": hw_clean.get("chip_type") or device_name or platform.processor(),
+        "machine_name": hw_clean.get("machine_name"),
+        "machine_model": hw_clean.get("machine_model"),
+        "cpu_cores": _parse_cpu_cores(hw_clean.get("number_processors")),
+        "gpu_cores": gpu_cores,
+        "gpu_architecture": gpu_arch,
+        "metal_family": metal_family,
+        "nax_available": nax_available,
+        "memory_gb": _parse_memory_gb(hw_clean.get("physical_memory")),
+        "max_recommended_working_set_gb": max_ws_gb,
+        "os_version": os_version,
+        "os_build": os_build,
+        "low_power_mode": low_power_mode,
+        "power_source": power_source,
+    }
+
+
+def _evaluate(output: Any) -> None:
+    import mlx.core as mx
+
+    mx.eval(*(output if isinstance(output, tuple) else (output,)))
+
+
+def _measure_case(
+    fn: Callable[[], Any],
+    *,
+    warmup: int,
+    repeats: int,
+    on_cpu: bool = False,
+    measure_memory: bool = True,
+) -> dict[str, float]:
+    import mlx.core as mx
+
+    ctx = mx.stream(mx.cpu) if on_cpu else contextlib.nullcontext()
+    with ctx:
+        for _ in range(warmup):
+            _evaluate(fn())
+        mx.synchronize()
+
+        timings_ms: list[float] = []
+        for _ in range(repeats):
+            start = time.perf_counter()
+            _evaluate(fn())
+            timings_ms.append(1000.0 * (time.perf_counter() - start))
+
+        peak_bytes = 0
+        if measure_memory:
+            mx.synchronize()
+            baseline = mx.get_active_memory()
+            mx.reset_peak_memory()
+            out = fn()
+            _evaluate(out)
+            peak_bytes = max(0, max(mx.get_peak_memory(), mx.get_active_memory()) - baseline)
+            del out
+            mx.synchronize()
+
+    sorted_t = sorted(timings_ms)
+    p95_idx = min(len(sorted_t) - 1, max(0, math.ceil(0.95 * len(sorted_t)) - 1))
+    return {
+        "median_ms": round(statistics.median(sorted_t), 3),
+        "min_ms": round(sorted_t[0], 3),
+        "p95_ms": round(sorted_t[p95_idx], 3),
+        "peak_memory_mb": round(peak_bytes / (1024**2), 2),
+    }
+
+
+def _measure_interleaved(
+    fns: dict[str, Callable[[], Any]],
+    *,
+    warmup: int,
+    repeats: int,
+    measure_memory: set[str],
+) -> dict[str, dict[str, float]]:
+    """Interleave GPU contenders per repeat so thermal/clock drift affects all equally."""
+    import mlx.core as mx
+
+    names = tuple(fns)
+    for fn in fns.values():
+        for _ in range(warmup):
+            _evaluate(fn())
+    mx.synchronize()
+
+    timings: dict[str, list[float]] = {name: [] for name in names}
+    for idx in range(repeats):
+        shift = idx % len(names)
+        for name in names[shift:] + names[:shift]:
+            start = time.perf_counter()
+            _evaluate(fns[name]())
+            timings[name].append(1000.0 * (time.perf_counter() - start))
+
+    stats: dict[str, dict[str, float]] = {}
+    for name in names:
+        peak_bytes = 0
+        if name in measure_memory:
+            mx.synchronize()
+            baseline = mx.get_active_memory()
+            mx.reset_peak_memory()
+            out = fns[name]()
+            _evaluate(out)
+            peak_bytes = max(0, max(mx.get_peak_memory(), mx.get_active_memory()) - baseline)
+            del out
+            mx.synchronize()
+            mx.clear_cache()
+        sorted_t = sorted(timings[name])
+        p95_idx = min(len(sorted_t) - 1, max(0, math.ceil(0.95 * len(sorted_t)) - 1))
+        stats[name] = {
+            "median_ms": round(statistics.median(sorted_t), 3),
+            "min_ms": round(sorted_t[0], 3),
+            "p95_ms": round(sorted_t[p95_idx], 3),
+            "peak_memory_mb": round(peak_bytes / (1024**2), 2),
+        }
+    return stats
+
+
+def _record_case(
+    *,
+    op: str,
+    variant: str,
+    backend: str,
+    dtype_name: str,
+    tokens: int,
+    params: dict[str, Any],
+    flops: float,
+    metal_fn: Callable[[], Any],
+    ref_fn: Callable[[], Any] | None,
+    warmup: int,
+    repeats: int,
+    compare_cpu: bool,
+    compare_reference: bool,
+) -> dict[str, Any]:
+    import mlx.core as mx
+
+    gpu_fns: dict[str, Callable[[], Any]] = {"metal": metal_fn}
+    mem_keys = {"metal"}
+    if compare_reference and ref_fn is not None:
+        gpu_fns["ref"] = ref_fn
+        mem_keys.add("ref")
+    gpu_stats = _measure_interleaved(gpu_fns, warmup=warmup, repeats=repeats, measure_memory=mem_keys)
+    m_stats = gpu_stats["metal"]
+    tflops = round(flops / (m_stats["median_ms"] * 1e9), 3) if m_stats["median_ms"] > 0 else 0.0
+    entry: dict[str, Any] = {
+        "op": op,
+        "variant": variant,
+        "backend": backend,
+        "dtype": dtype_name,
+        "tokens": tokens,
+        "params": params,
+        **m_stats,
+        "tflops": tflops,
+    }
+    if "ref" in gpu_stats:
+        r_stats = gpu_stats["ref"]
+        entry["reference_median_ms"] = r_stats["median_ms"]
+        entry["reference_peak_memory_mb"] = r_stats["peak_memory_mb"]
+        entry["speedup_vs_reference"] = (
+            round(r_stats["median_ms"] / m_stats["median_ms"], 2) if m_stats["median_ms"] > 0 else None
+        )
+    if compare_cpu and ref_fn is not None:
+        cpu_repeats = max(1, min(repeats, 2 if tokens <= 256 else 1))
+        cpu_warmup = min(warmup, 1)
+        c_stats = _measure_case(ref_fn, warmup=cpu_warmup, repeats=cpu_repeats, on_cpu=True, measure_memory=False)
+        entry["cpu_median_ms"] = c_stats["median_ms"]
+        entry["speedup_vs_cpu"] = (
+            round(c_stats["median_ms"] / m_stats["median_ms"], 2) if m_stats["median_ms"] > 0 else None
+        )
+    mx.clear_cache()
+    return entry
+
+
+def run_benchmarks(
+    *,
+    tokens: list[int],
+    dtypes: list[str],
+    pair_widths: list[int],
+    repeats: int,
+    warmup: int,
+    compare_cpu: bool = True,
+    compare_reference: bool = True,
+    on_result: Callable[[dict[str, Any]], None] | None = None,
+    quiet: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Run standardized Metal kernel benchmarks across real pairformer shapes."""
+    import mlx.core as mx
+
+    from highpairformer.mlx import (
+        available,
+        biased_attention,
+        swiglu_transition,
+        triangle_attention,
+        triangle_multiplicative_update,
+    )
+    from highpairformer.mlx._tensorops import supported_os
+
+    if not available():
+        raise RuntimeError("highpairformer benchmark requires an active Apple Silicon Metal GPU")
+
+    mx.random.seed(42)
+    results: list[dict[str, Any]] = []
+    pairformer_block_ms: dict[str, dict[str, dict[str, float]]] = {}
+
+    if not quiet:
+        cols = [f"{'op':30s}", f"{'variant':18s}", f"{'dtype':8s}", f"{'N':>4s}", f"{'metal ms':>9s}"]
+        if compare_reference:
+            cols.extend([f"{'ref ms':>9s}", f"{'vs ref':>8s}"])
+        if compare_cpu:
+            cols.extend([f"{'cpu ms':>9s}", f"{'vs cpu':>8s}"])
+        cols.extend([f"{'TFLOPS':>7s}", f"{'MiB':>7s}"])
+        header = " ".join(cols)
+        print(header)
+        print("-" * len(header))
+
+    def _emit(rec: dict[str, Any]) -> None:
+        results.append(rec)
+        if on_result is not None:
+            on_result(rec)
+        if quiet:
+            return
+        parts = [
+            f"{rec['op']:30s}",
+            f"{rec['variant']:18s}",
+            f"{rec['dtype']:8s}",
+            f"{rec['tokens']:4d}",
+            f"{rec['median_ms']:9.2f}",
+        ]
+        if compare_reference:
+            rms = rec.get("reference_median_ms")
+            rspd = rec.get("speedup_vs_reference")
+            parts.append(f"{rms:9.2f}" if isinstance(rms, (int, float)) else f"{'—':>9s}")
+            parts.append(f"{rspd:7.2f}x" if isinstance(rspd, (int, float)) else f"{'—':>8s}")
+        if compare_cpu:
+            cms = rec.get("cpu_median_ms")
+            cspd = rec.get("speedup_vs_cpu")
+            parts.append(f"{cms:9.2f}" if isinstance(cms, (int, float)) else f"{'—':>9s}")
+            parts.append(f"{cspd:7.2f}x" if isinstance(cspd, (int, float)) else f"{'—':>8s}")
+        parts.extend([f"{rec['tflops']:7.2f}", f"{rec['peak_memory_mb']:7.1f}"])
+        print(" ".join(parts), flush=True)
+
+    for dtype_name in dtypes:
+        dtype = getattr(mx, dtype_name)
+        pairformer_block_ms[dtype_name] = {}
+        has_nax = hasattr(mx.metal, "is_nax_available") and bool(mx.metal.is_nax_available())
+        use_nax = dtype != mx.float32 and supported_os() and has_nax
+        attn_backend = "metal_tensorops" if use_nax else "metal_simd"
+        trimul_backend = "metal_fused_fp16" if dtype == mx.float16 else "metal_pack"
+        swiglu_backend = "metal_fused_fp16" if dtype == mx.float16 else "metal_gate"
+
+        for n in tokens:
+            mask = (mx.random.uniform(shape=(1, n, 1, 1, n)) > 0.1).astype(mx.float32)
+            pair_mask = mask.reshape(n, n)
+            mx.eval(mask, pair_mask)
+
+            # 1. Triangle Attention across Boltz-2/AF3, ESMFold2/Protenix, BNSHD vs BNHSD, and D=64
+            for variant, heads, head_width, layout in TRIATTN_PROFILES:
+                q_shape = (1, n, n, heads, head_width) if layout == "BNSHD" else (1, n, heads, n, head_width)
+                q, k, v = (mx.random.normal(q_shape, dtype=dtype) for _ in range(3))
+                bias = mx.random.normal((1, 1, heads, n, n), dtype=mx.float32)
+                mx.eval(q, k, v, bias)
+                fn = partial(triangle_attention, q, k, v, bias, mask, layout=layout)
+                _emit(
+                    _record_case(
+                        op="triangle_attention",
+                        variant=variant,
+                        backend=attn_backend,
+                        dtype_name=dtype_name,
+                        tokens=n,
+                        params={"heads": heads, "head_width": head_width, "layout": layout, "masked": True},
+                        flops=4.0 * (n**3) * heads * head_width,
+                        metal_fn=partial(fn, fallback=False),
+                        ref_fn=partial(fn, fallback=True),
+                        warmup=warmup,
+                        repeats=repeats,
+                        compare_cpu=compare_cpu,
+                        compare_reference=compare_reference,
+                    )
+                )
+                del q, k, v, bias
+
+            # 2. Biased Attention (single-stream, diffusion token transformer, MSA attention)
+            for variant, s_heads, s_dim in BIASED_ATTN_PROFILES:
+                qs, ks, vs = (mx.random.normal((1, n, s_heads, s_dim), dtype=dtype) for _ in range(3))
+                bs = mx.random.normal((1, s_heads, n, n), dtype=mx.float32)
+                ms = (mx.random.uniform(shape=(1, 1, 1, n)) > 0.1).astype(mx.float32)
+                mx.eval(qs, ks, vs, bs, ms)
+                biased_fn = partial(biased_attention, qs, ks, vs, bs, ms)
+                _emit(
+                    _record_case(
+                        op="biased_attention",
+                        variant=variant,
+                        backend="metal_simd",
+                        dtype_name=dtype_name,
+                        tokens=n,
+                        params={"heads": s_heads, "head_width": s_dim, "masked": True},
+                        flops=4.0 * (n**2) * s_heads * s_dim,
+                        metal_fn=partial(biased_fn, fallback=False),
+                        ref_fn=partial(biased_fn, fallback=True),
+                        warmup=warmup,
+                        repeats=repeats,
+                        compare_cpu=compare_cpu,
+                        compare_reference=compare_reference,
+                    )
+                )
+                del qs, ks, vs, bs, ms
+
+            # 3. Triangle Multiplicative Update & SwiGLU across real pair widths (64, 128, 256)
+            for c in pair_widths:
+                x = mx.random.normal((n, n, c), dtype=dtype)
+                nw_in, nb_in = mx.ones((c,), mx.float32), mx.zeros((c,), mx.float32)
+                nw_out, nb_out = mx.ones((c,), mx.float32), mx.zeros((c,), mx.float32)
+                wp_in = mx.random.normal((2 * c, c), dtype=dtype) * (c**-0.5)
+                wg_in = mx.random.normal((2 * c, c), dtype=dtype) * (c**-0.5)
+                wp_out = mx.random.normal((c, c), dtype=dtype) * (c**-0.5)
+                wg_out = mx.random.normal((c, c), dtype=dtype) * (c**-0.5)
+                mx.eval(x, nw_in, nb_in, nw_out, nb_out, wp_in, wg_in, wp_out, wg_out)
+
+                trimul_flops = 12.0 * (n**2) * (c**2) + 2.0 * (n**3) * c
+                for direction in ("outgoing", "incoming"):
+                    tm_fn = partial(
+                        triangle_multiplicative_update,
+                        x,
+                        direction=direction,
+                        mask=pair_mask,
+                        norm_in_weight=nw_in,
+                        norm_in_bias=nb_in,
+                        p_in_weight=wp_in,
+                        g_in_weight=wg_in,
+                        norm_out_weight=nw_out,
+                        norm_out_bias=nb_out,
+                        p_out_weight=wp_out,
+                        g_out_weight=wg_out,
+                        residual=True,
+                    )
+                    _emit(
+                        _record_case(
+                            op="triangle_multiplicative_update",
+                            variant=f"{direction}_c{c}",
+                            backend=trimul_backend,
+                            dtype_name=dtype_name,
+                            tokens=n,
+                            params={"pair_width": c, "direction": direction, "residual": True, "masked": True},
+                            flops=trimul_flops,
+                            metal_fn=partial(tm_fn, fallback=False),
+                            ref_fn=partial(tm_fn, fallback=True),
+                            warmup=warmup,
+                            repeats=repeats,
+                            compare_cpu=compare_cpu,
+                            compare_reference=compare_reference,
+                        )
+                    )
+
+                hidden = 4 * c
+                upd = mx.random.normal((n, n, c), dtype=dtype)
+                w12 = mx.random.normal((2 * hidden, c), dtype=dtype) * (c**-0.5)
+                w3 = mx.random.normal((c, hidden), dtype=dtype) * (hidden**-0.5)
+                mx.eval(upd, w12, w3)
+                sg_fn = partial(
+                    swiglu_transition,
+                    x,
+                    nw_in,
+                    nb_in,
+                    w12,
+                    w3,
+                    residual=True,
+                    update=upd,
+                    matmul_dtype=dtype,
+                )
+                _emit(
+                    _record_case(
+                        op="swiglu_transition",
+                        variant=f"pair_c{c}_4x",
+                        backend=swiglu_backend,
+                        dtype_name=dtype_name,
+                        tokens=n,
+                        params={"pair_width": c, "hidden_width": hidden, "residual": True, "has_update": True},
+                        flops=6.0 * (n**2) * c * hidden,
+                        metal_fn=partial(sg_fn, fallback=False),
+                        ref_fn=partial(sg_fn, fallback=True),
+                        warmup=warmup,
+                        repeats=repeats,
+                        compare_cpu=compare_cpu,
+                        compare_reference=compare_reference,
+                    )
+                )
+                del x, nw_in, nb_in, nw_out, nb_out, wp_in, wg_in, wp_out, wg_out, upd, w12, w3
+
+            # 4. Single-stream SwiGLU transition (Boltz-2 / AF3 / ESMFold2 c_s=384, 4x)
+            cs, hs = 384, 1536
+            xs = mx.random.normal((n, cs), dtype=dtype)
+            us = mx.random.normal((n, cs), dtype=dtype)
+            nws, nbs = mx.ones((cs,), mx.float32), mx.zeros((cs,), mx.float32)
+            w12s = mx.random.normal((2 * hs, cs), dtype=dtype) * (cs**-0.5)
+            w3s = mx.random.normal((cs, hs), dtype=dtype) * (hs**-0.5)
+            mx.eval(xs, us, nws, nbs, w12s, w3s)
+            sgs_fn = partial(swiglu_transition, xs, nws, nbs, w12s, w3s, residual=True, update=us, matmul_dtype=dtype)
+            _emit(
+                _record_case(
+                    op="swiglu_transition",
+                    variant="single_c384_4x",
+                    backend=swiglu_backend,
+                    dtype_name=dtype_name,
+                    tokens=n,
+                    params={"width": cs, "hidden_width": hs, "residual": True, "has_update": True},
+                    flops=6.0 * n * cs * hs,
+                    metal_fn=partial(sgs_fn, fallback=False),
+                    ref_fn=partial(sgs_fn, fallback=True),
+                    warmup=warmup,
+                    repeats=repeats,
+                    compare_cpu=compare_cpu,
+                    compare_reference=compare_reference,
+                )
+            )
+            del xs, us, nws, nbs, w12s, w3s
+
+            # 5. Headline full Pairformer blocks (Boltz-2/AF3 c_z=128 & ESMFold2/Protenix c_z=256)
+            for preset in PAIRFORMER_PRESETS:
+                c = preset["pair_width"]
+                if c not in pair_widths:
+                    continue
+                ph, pd = preset["pair_heads"], preset["pair_head_width"]
+                sh, sd = preset["single_heads"], preset["single_head_width"]
+                hid = preset["transition_mult"] * c
+                z = mx.random.normal((n, n, c), dtype=dtype)
+                q, k, v = (mx.random.normal((1, n, n, ph, pd), dtype=dtype) for _ in range(3))
+                b_pair = mx.random.normal((1, 1, ph, n, n), dtype=mx.float32)
+                qs, ks, vs = (mx.random.normal((1, n, sh, sd), dtype=dtype) for _ in range(3))
+                b_single = mx.random.normal((1, sh, n, n), dtype=mx.float32)
+                m_single = (mx.random.uniform(shape=(1, 1, 1, n)) > 0.1).astype(mx.float32)
+                nw, nb = mx.ones((c,), mx.float32), mx.zeros((c,), mx.float32)
+                wp_in = mx.random.normal((2 * c, c), dtype=dtype) * (c**-0.5)
+                wg_in = mx.random.normal((2 * c, c), dtype=dtype) * (c**-0.5)
+                wp_out = mx.random.normal((c, c), dtype=dtype) * (c**-0.5)
+                wg_out = mx.random.normal((c, c), dtype=dtype) * (c**-0.5)
+                w12 = mx.random.normal((2 * hid, c), dtype=dtype) * (c**-0.5)
+                w3 = mx.random.normal((c, hid), dtype=dtype) * (hid**-0.5)
+                mx.eval(
+                    z, q, k, v, b_pair, qs, ks, vs, b_single, m_single,
+                    nw, nb, wp_in, wg_in, wp_out, wg_out, w12, w3,
+                )
+
+                def _block(
+                    *,
+                    fb: bool,
+                    z0: mx.array = z,
+                    pm: mx.array = pair_mask,
+                    q0: mx.array = q,
+                    k0: mx.array = k,
+                    v0: mx.array = v,
+                    bp0: mx.array = b_pair,
+                    am0: mx.array = mask,
+                    qs0: mx.array = qs,
+                    ks0: mx.array = ks,
+                    vs0: mx.array = vs,
+                    bs0: mx.array = b_single,
+                    ms0: mx.array = m_single,
+                    nw0: mx.array = nw,
+                    nb0: mx.array = nb,
+                    wpi0: mx.array = wp_in,
+                    wgi0: mx.array = wg_in,
+                    wpo0: mx.array = wp_out,
+                    wgo0: mx.array = wg_out,
+                    w120: mx.array = w12,
+                    w30: mx.array = w3,
+                    dt: mx.Dtype = dtype,
+                ) -> tuple[mx.array, mx.array, mx.array]:
+                    z1 = triangle_multiplicative_update(
+                        z0, direction="outgoing", mask=pm,
+                        norm_in_weight=nw0, norm_in_bias=nb0, p_in_weight=wpi0, g_in_weight=wgi0,
+                        norm_out_weight=nw0, norm_out_bias=nb0, p_out_weight=wpo0, g_out_weight=wgo0,
+                        residual=True, fallback=fb,
+                    )
+                    z2 = triangle_multiplicative_update(
+                        z1, direction="incoming", mask=pm,
+                        norm_in_weight=nw0, norm_in_bias=nb0, p_in_weight=wpi0, g_in_weight=wgi0,
+                        norm_out_weight=nw0, norm_out_bias=nb0, p_out_weight=wpo0, g_out_weight=wgo0,
+                        residual=True, fallback=fb,
+                    )
+                    a1, _, _ = triangle_attention(q0, k0, v0, bp0, am0, layout="BNSHD", fallback=fb)
+                    a2, _, _ = triangle_attention(q0, k0, v0, bp0, am0, layout="BNSHD", fallback=fb)
+                    z3 = swiglu_transition(z2, nw0, nb0, w120, w30, residual=True, matmul_dtype=dt, fallback=fb)
+                    s1 = biased_attention(qs0, ks0, vs0, bs0, ms0, fallback=fb)
+                    return z3, a1 + a2, s1
+
+                block_flops = (
+                    2.0 * (12.0 * (n**2) * (c**2) + 2.0 * (n**3) * c)
+                    + 2.0 * (4.0 * (n**3) * ph * pd)
+                    + 6.0 * (n**2) * c * hid
+                    + 4.0 * (n**2) * sh * sd
+                )
+                rec = _record_case(
+                    op="pairformer_block",
+                    variant=preset["name"],
+                    backend=f"{trimul_backend}+{attn_backend}",
+                    dtype_name=dtype_name,
+                    tokens=n,
+                    params={
+                        "pair_width": c,
+                        "pair_heads": ph,
+                        "pair_head_width": pd,
+                        "single_heads": sh,
+                        "single_head_width": sd,
+                        "hidden_width": hid,
+                    },
+                    flops=block_flops,
+                    metal_fn=partial(_block, fb=False),
+                    ref_fn=partial(_block, fb=True),
+                    warmup=warmup,
+                    repeats=repeats,
+                    compare_cpu=compare_cpu,
+                    compare_reference=compare_reference,
+                )
+                _emit(rec)
+                pairformer_block_ms[dtype_name].setdefault(preset["name"], {})[str(n)] = rec["median_ms"]
+                del z, q, k, v, b_pair, qs, ks, vs, b_single, m_single, nw, nb, wp_in, wg_in, wp_out, wg_out, w12, w3
+
+            del mask, pair_mask
+            mx.clear_cache()
+
+    summary: dict[str, Any] = {
+        "total_cases": len(results),
+        "peak_tflops": max((r["tflops"] for r in results), default=0.0),
+        "pairformer_block_ms": pairformer_block_ms,
+    }
+    if compare_reference:
+        spds = [
+            r["speedup_vs_reference"]
+            for r in results
+            if isinstance(r.get("speedup_vs_reference"), (int, float)) and r["speedup_vs_reference"] > 0
+        ]
+        if spds:
+            summary["geometric_mean_speedup_vs_reference"] = round(
+                math.exp(sum(math.log(s) for s in spds) / len(spds)), 2
+            )
+    if compare_cpu:
+        spds = [
+            r["speedup_vs_cpu"]
+            for r in results
+            if isinstance(r.get("speedup_vs_cpu"), (int, float)) and r["speedup_vs_cpu"] > 0
+        ]
+        if spds:
+            summary["geometric_mean_speedup_vs_cpu"] = round(
+                math.exp(sum(math.log(s) for s in spds) / len(spds)), 2
+            )
+    return results, summary
+
+
+def build_payload(
+    *,
+    system_info: dict[str, Any],
+    config: dict[str, Any],
+    results: list[dict[str, Any]],
+    summary: dict[str, Any],
+) -> dict[str, Any]:
+    """Assemble the versioned JSON payload for benchmark submission."""
+    mlx_version: str | None = None
+    try:
+        import mlx.core as mx
+
+        mlx_version = getattr(mx, "__version__", None)
+    except Exception:
+        pass
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "timestamp_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "package": {
+            "name": "highpairformer",
+            "version": _package_version(),
+            "mlx_version": mlx_version,
+            "python_version": platform.python_version(),
+        },
+        "system": system_info,
+        "config": config,
+        "results": results,
+        "summary": summary,
+    }
+
+
+def payload_to_jsonl_lines(payload: dict[str, Any]) -> list[str]:
+    """Serialize a benchmark payload into JSONL lines (``meta``, ``result``..., ``summary``)."""
+    meta = {
+        "type": "meta",
+        "schema_version": payload["schema_version"],
+        "timestamp_utc": payload["timestamp_utc"],
+        "package": payload["package"],
+        "system": payload["system"],
+        "config": payload["config"],
+    }
+    lines = [json.dumps(meta, separators=(",", ":"))]
+    lines.extend(json.dumps({"type": "result", **rec}, separators=(",", ":")) for rec in payload["results"])
+    lines.append(json.dumps({"type": "summary", **payload["summary"]}, separators=(",", ":")))
+    return lines
+
+
+def publish_benchmark(
+    payload: dict[str, Any], endpoint: str = DEFAULT_ENDPOINT, *, timeout: float = 20.0
+) -> dict[str, Any]:
+    """POST the sanitized benchmark payload to the remote leaderboard endpoint."""
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": f"highpairformer/{payload['package']['version']}",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace").strip()
+        if not raw:
+            return {"status": resp.status}
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {"status": resp.status, "body": parsed}
+        except json.JSONDecodeError:
+            return {"status": resp.status, "body": raw}
+
+
+def parse_compare(spec: str) -> tuple[bool, bool]:
+    """Parse ``--compare`` comma-separated spec into ``(compare_reference, compare_cpu)``."""
+    tokens = [tok.strip().lower() for tok in spec.split(",") if tok.strip()]
+    if not tokens or tokens == ["none"]:
+        return False, False
+    valid = {"reference", "cpu"}
+    unknown = [tok for tok in tokens if tok not in valid]
+    if unknown:
+        raise ValueError(f"invalid --compare value(s): {', '.join(unknown)} (expected reference, cpu, or none)")
+    return "reference" in tokens, "cpu" in tokens
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="highpairformer-benchmark",
+        description="Benchmark highpairformer Metal kernels across pairformer profiles (opt-in --publish).",
+    )
+    parser.add_argument(
+        "--tokens",
+        nargs="+",
+        type=int,
+        default=None,
+        help="Sequence lengths N (default: 256 384 512; with --quick: 128 256)",
+    )
+    parser.add_argument(
+        "--dtypes",
+        nargs="+",
+        choices=("float16", "bfloat16", "float32"),
+        default=None,
+        help="Dtypes to benchmark (default: float16 bfloat16; with --quick: float16)",
+    )
+    parser.add_argument(
+        "--pair-widths",
+        nargs="+",
+        type=int,
+        default=None,
+        help="Pair channel widths c_z for TriMul and SwiGLU (default: 64 128 256; with --quick: 128)",
+    )
+    parser.add_argument("--repeats", type=int, default=None, help="Timed repeats per case (default: 5; --quick: 3)")
+    parser.add_argument("--warmup", type=int, default=None, help="Warmup iterations (default: 2; --quick: 1)")
+    parser.add_argument("--quick", action="store_true", help="Use smaller defaults (N=128,256, float16, c_z=128)")
+    parser.add_argument(
+        "--compare",
+        default="reference",
+        help="Comma-separated baselines to compare against: reference, cpu, or none (default: reference)",
+    )
+    parser.add_argument("--endpoint", default=DEFAULT_ENDPOINT, help="Benchmark submission URL")
+    parser.add_argument(
+        "--publish",
+        action="store_true",
+        help="Opt in to publish sanitized results (no serial/raw UUID) to the leaderboard endpoint",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="Print JSONL output without uploading")
+    parser.add_argument("--jsonl", action="store_true", help="Stream JSONL records to stdout instead of a table")
+    parser.add_argument("--output", type=Path, default=None, help="Optional path to stream JSONL results locally")
+    args = parser.parse_args(argv)
+
+    args.tokens = args.tokens if args.tokens is not None else ([128, 256] if args.quick else [256, 384, 512])
+    args.dtypes = args.dtypes if args.dtypes is not None else (["float16"] if args.quick else ["float16", "bfloat16"])
+    args.pair_widths = args.pair_widths if args.pair_widths is not None else ([128] if args.quick else [64, 128, 256])
+    args.repeats = args.repeats if args.repeats is not None else (3 if args.quick else 5)
+    args.warmup = args.warmup if args.warmup is not None else (1 if args.quick else 2)
+
+    if min(*args.tokens, *args.pair_widths, args.repeats) < 1:
+        parser.error("token lengths, pair widths, and repeat count must be positive")
+    if args.warmup < 0:
+        parser.error("warmup iterations must be non-negative")
+    try:
+        compare_reference, compare_cpu = parse_compare(args.compare)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    system_info = collect_system_info()
+    status_out = sys.stderr if args.jsonl else sys.stdout
+    chip = system_info.get("chip") or "Unknown Apple Silicon"
+    mem = f"{system_info['memory_gb']:.0f} GB" if system_info.get("memory_gb") else "unknown RAM"
+    gpu = f"{system_info['gpu_cores']}-core GPU" if system_info.get("gpu_cores") else "Apple GPU"
+    print(
+        f"highpairformer v{_package_version()} benchmark — {chip} ({gpu}, {mem}, macOS {system_info['os_version']})",
+        file=status_out,
+    )
+
+    if system_info.get("low_power_mode") is True:
+        print(
+            "\nWARNING: macOS Low Power Mode is ON! GPU clocks are throttled and benchmark results will be "
+            "significantly slower.\n         Disable Low Power Mode in System Settings -> Battery for accurate "
+            "measurements.\n",
+            file=sys.stderr,
+        )
+
+    config = {
+        "tokens": args.tokens,
+        "dtypes": args.dtypes,
+        "pair_widths": args.pair_widths,
+        "repeats": args.repeats,
+        "warmup": args.warmup,
+        "compare_cpu": compare_cpu,
+        "compare_reference": compare_reference,
+    }
+    meta_payload = build_payload(system_info=system_info, config=config, results=[], summary={})
+    meta_line = payload_to_jsonl_lines(meta_payload)[0]
+
+    with contextlib.ExitStack() as stack:
+        out_fh = stack.enter_context(args.output.open("w", encoding="utf-8")) if args.output is not None else None
+        if out_fh is not None:
+            out_fh.write(meta_line + "\n")
+            out_fh.flush()
+        if args.jsonl:
+            print(meta_line, flush=True)
+
+        def _stream_result(rec: dict[str, Any]) -> None:
+            line = json.dumps({"type": "result", **rec}, separators=(",", ":"))
+            if out_fh is not None:
+                out_fh.write(line + "\n")
+                out_fh.flush()
+            if args.jsonl:
+                print(line, flush=True)
+
+        results, summary = run_benchmarks(
+            tokens=args.tokens,
+            dtypes=args.dtypes,
+            pair_widths=args.pair_widths,
+            repeats=args.repeats,
+            warmup=args.warmup,
+            compare_cpu=compare_cpu,
+            compare_reference=compare_reference,
+            on_result=_stream_result if (out_fh is not None or args.jsonl) else None,
+            quiet=args.jsonl,
+        )
+
+        summary_line = json.dumps({"type": "summary", **summary}, separators=(",", ":"))
+        if out_fh is not None:
+            out_fh.write(summary_line + "\n")
+            out_fh.flush()
+        if args.jsonl:
+            print(summary_line, flush=True)
+
+    payload = {**meta_payload, "results": results, "summary": summary}
+
+    if not args.jsonl:
+        print(f"\nCompleted {summary['total_cases']} cases (peak {summary['peak_tflops']:.2f} TFLOPS).")
+        if "geometric_mean_speedup_vs_reference" in summary:
+            print(f"Geometric mean speedup vs GPU reference: {summary['geometric_mean_speedup_vs_reference']:.2f}x")
+        if "geometric_mean_speedup_vs_cpu" in summary:
+            print(f"Geometric mean speedup vs CPU: {summary['geometric_mean_speedup_vs_cpu']:.2f}x")
+
+    if args.output is not None:
+        print(f"Saved JSONL benchmark results to {args.output}", file=status_out)
+
+    if args.dry_run:
+        if not args.jsonl:
+            for line in payload_to_jsonl_lines(payload):
+                print(line)
+        return 0
+
+    if not args.publish:
+        return 0
+
+    print(
+        f"\nPublishing sanitized results (serial stripped, hardware UUID scrypt-hashed) to {args.endpoint} ...",
+        file=status_out,
+    )
+    try:
+        resp = publish_benchmark(payload, endpoint=args.endpoint)
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        print(f"Failed to publish benchmark results: {exc}", file=sys.stderr)
+        print("Results were not uploaded; pass --output results.jsonl to save locally.", file=sys.stderr)
+        return 1
+
+    url = resp.get("url")
+    bench_id = resp.get("id")
+    if url:
+        print(f"Published: {url}", file=status_out)
+    elif bench_id:
+        print(f"Published benchmark id: {bench_id}", file=status_out)
+    else:
+        print(f"Published successfully: {resp}", file=status_out)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

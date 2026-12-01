@@ -1,0 +1,242 @@
+"""Regression tests for the PyTorch MPS Metal drop-in frontend."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+import torch
+
+import highpairformer.torch as hpt
+from tests.conftest import requires_torch_mps
+
+
+@requires_torch_mps
+@pytest.mark.parametrize("layout", ["BNHSD", "BNSHD"])
+@pytest.mark.parametrize("dtype,atol", [(torch.float32, 1e-4), (torch.float16, 2e-2), (torch.bfloat16, 4e-2)])
+@pytest.mark.parametrize("masked", [False, True])
+def test_triangle_attention_mps_parity_and_backward(
+    layout: str, dtype: torch.dtype, atol: float, masked: bool
+) -> None:
+    torch.manual_seed(11)
+    dev = torch.device("mps")
+    b, n, h, s, d = 1, 4, 2, 19, 32
+    shape = (b, n, h, s, d) if layout == "BNHSD" else (b, n, s, h, d)
+    q = torch.randn(shape, device=dev, dtype=dtype)
+    k = torch.randn(shape, device=dev, dtype=dtype)
+    v = torch.randn(shape, device=dev, dtype=dtype)
+    bias = torch.randn((b, 1, h, s, s), device=dev, dtype=torch.float32)
+    mask = (torch.rand((b, n, 1, 1, s), device=dev) > 0.25).float() if masked else None
+
+    out_only = hpt.triangle_attention(q, k, v, bias, mask, return_aux=False, layout=layout, fallback=False)
+    out, lse, amax = hpt.triangle_attention(q, k, v, bias, mask, return_aux=True, layout=layout, fallback=False)
+    ref_out, ref_lse, ref_amax = hpt.triangle_attention(
+        q, k, v, bias, mask, return_aux=True, layout=layout, fallback=True
+    )
+
+    np.testing.assert_allclose(out_only.float().cpu().numpy(), ref_out.float().cpu().numpy(), atol=atol, rtol=atol)
+    np.testing.assert_allclose(out.float().cpu().numpy(), ref_out.float().cpu().numpy(), atol=atol, rtol=atol)
+    np.testing.assert_allclose(lse.cpu().numpy(), ref_lse.cpu().numpy(), atol=atol, rtol=atol)
+    np.testing.assert_allclose(amax.cpu().numpy(), ref_amax.cpu().numpy(), atol=atol, rtol=atol)
+
+    if dtype == torch.float32 and layout == "BNHSD":
+        qm, km, vm, bm = (t.detach().clone().requires_grad_(True) for t in (q, k, v, bias))
+        qr, kr, vr, br = (t.detach().clone().requires_grad_(True) for t in (q, k, v, bias))
+        om = hpt.triangle_attention(qm, km, vm, bm, mask, return_aux=False, layout=layout, fallback=False)
+        or_ = hpt.triangle_attention(qr, kr, vr, br, mask, return_aux=False, layout=layout, fallback=True)
+        (om * om).sum().backward()
+        (or_ * or_).sum().backward()
+        for gm, gr in zip((qm.grad, km.grad, vm.grad, bm.grad), (qr.grad, kr.grad, vr.grad, br.grad), strict=True):
+            assert gm is not None and gr is not None
+            np.testing.assert_allclose(gm.cpu().numpy(), gr.cpu().numpy(), atol=1e-3, rtol=1e-3)
+
+
+@requires_torch_mps
+@pytest.mark.parametrize("masked", [False, True])
+def test_biased_attention_mps_parity_and_backward(masked: bool) -> None:
+    torch.manual_seed(23)
+    dev = torch.device("mps")
+    b, s, h, d = 2, 23, 4, 32
+    q = torch.randn((b, s, h, d), device=dev, dtype=torch.float32)
+    k = torch.randn((b, s, h, d), device=dev, dtype=torch.float32)
+    v = torch.randn((b, s, h, d), device=dev, dtype=torch.float32)
+    bias = torch.randn((b, h, s, s), device=dev, dtype=torch.float32)
+    mask = (torch.rand((b, 1, 1, s), device=dev) > 0.2).float() if masked else None
+
+    qm, km, vm, bm = (t.detach().clone().requires_grad_(True) for t in (q, k, v, bias))
+    qr, kr, vr, br = (t.detach().clone().requires_grad_(True) for t in (q, k, v, bias))
+    om = hpt.biased_attention(qm, km, vm, bm, mask, fallback=False)
+    or_ = hpt.biased_attention(qr, kr, vr, br, mask, fallback=True)
+    np.testing.assert_allclose(om.detach().cpu().numpy(), or_.detach().cpu().numpy(), atol=1e-4, rtol=1e-4)
+
+    (om * om).sum().backward()
+    (or_ * or_).sum().backward()
+    for gm, gr in zip((qm.grad, km.grad, vm.grad, bm.grad), (qr.grad, kr.grad, vr.grad, br.grad), strict=True):
+        assert gm is not None and gr is not None
+        np.testing.assert_allclose(gm.cpu().numpy(), gr.cpu().numpy(), atol=1e-3, rtol=1e-3)
+
+
+@requires_torch_mps
+@pytest.mark.parametrize("direction", ["outgoing", "incoming"])
+@pytest.mark.parametrize("residual", [False, True])
+def test_trimul_mps_fp16_parity_and_backward(direction: str, residual: bool) -> None:
+    torch.manual_seed(37)
+    dev = torch.device("mps")
+    n, c = 37, 64
+    scale = c**-0.5
+    x = torch.randn((n, n, c), device=dev, dtype=torch.float16)
+    mask = (torch.rand((n, n), device=dev) > 0.2).float()
+    nw_in = torch.empty((c,), device=dev).uniform_(0.8, 1.2)
+    nb_in = torch.randn((c,), device=dev) * 0.1
+    wp_in = (torch.randn((2 * c, c), device=dev) * scale).half()
+    wg_in = (torch.randn((2 * c, c), device=dev) * scale).half()
+    nw_out = torch.empty((c,), device=dev).uniform_(0.8, 1.2)
+    nb_out = torch.randn((c,), device=dev) * 0.1
+    wp_out = (torch.randn((c, c), device=dev) * scale).half()
+    wg_out = (torch.randn((c, c), device=dev) * scale).half()
+
+    xm, wpm = x.detach().clone().requires_grad_(True), wp_out.detach().clone().requires_grad_(True)
+    xr, wpr = x.detach().clone().requires_grad_(True), wp_out.detach().clone().requires_grad_(True)
+
+    common = {
+        "direction": direction,
+        "mask": mask,
+        "norm_in_weight": nw_in,
+        "norm_in_bias": nb_in,
+        "p_in_weight": wp_in,
+        "g_in_weight": wg_in,
+        "norm_out_weight": nw_out,
+        "norm_out_bias": nb_out,
+        "g_out_weight": wg_out,
+        "residual": residual,
+    }
+    om = hpt.triangle_multiplicative_update(xm, p_out_weight=wpm, **common, fallback=False)
+    or_ = hpt.triangle_multiplicative_update(xr, p_out_weight=wpr, **common, fallback=True)
+    np.testing.assert_allclose(
+        om.detach().float().cpu().numpy(), or_.detach().float().cpu().numpy(), atol=3e-2, rtol=3e-2
+    )
+
+    om.float().sum().backward()
+    or_.float().sum().backward()
+    assert xm.grad is not None and xr.grad is not None and wpm.grad is not None and wpr.grad is not None
+    np.testing.assert_allclose(xm.grad.float().cpu().numpy(), xr.grad.float().cpu().numpy(), atol=2e-2, rtol=2e-2)
+    np.testing.assert_allclose(wpm.grad.float().cpu().numpy(), wpr.grad.float().cpu().numpy(), atol=2e-2, rtol=2e-2)
+
+
+@requires_torch_mps
+def test_trimul_mps_fp16_bmm_overflow_safe() -> None:
+    """Contracted BMM sums exceeding FP16 max (65504) must stay finite via FP32 accumulation."""
+    dev = torch.device("mps")
+    n, c = 64, 64
+    x = torch.ones((n, n, c), device=dev, dtype=torch.float16)
+    x[0, 0, 0] = 2.0
+    nw = torch.full((c,), 40.0, device=dev, dtype=torch.float32)
+    nb = torch.full((c,), 40.0, device=dev, dtype=torch.float32)
+    wp = torch.full((2 * c, c), 0.5, device=dev, dtype=torch.float16)
+    wg = torch.full((2 * c, c), 0.5, device=dev, dtype=torch.float16)
+    w_out = torch.full((c, c), 0.01, device=dev, dtype=torch.float16)
+
+    out = hpt.triangle_multiplicative_update(
+        x,
+        direction="outgoing",
+        norm_in_weight=nw,
+        norm_in_bias=nb,
+        p_in_weight=wp,
+        g_in_weight=wg,
+        norm_out_weight=torch.ones((c,), device=dev),
+        norm_out_bias=torch.zeros((c,), device=dev),
+        p_out_weight=w_out,
+        g_out_weight=w_out,
+        fallback=False,
+    )
+    assert torch.isfinite(out).all()
+
+
+@requires_torch_mps
+@pytest.mark.parametrize("with_update", [False, True])
+@pytest.mark.parametrize("residual", [False, True])
+def test_swiglu_mps_fp16_parity_and_backward(with_update: bool, residual: bool) -> None:
+    torch.manual_seed(53)
+    dev = torch.device("mps")
+    m, c, h = 73, 64, 128
+    x = torch.randn((m, c), device=dev, dtype=torch.float16)
+    upd = torch.randn((m, c), device=dev, dtype=torch.float16) if with_update else None
+    nw = torch.empty((c,), device=dev).uniform_(0.8, 1.2)
+    nb = torch.randn((c,), device=dev) * 0.1
+    w12 = (torch.randn((2 * h, c), device=dev) * (c**-0.5)).half()
+    w3 = (torch.randn((c, h), device=dev) * (h**-0.5)).half()
+
+    xm, w3m = x.detach().clone().requires_grad_(True), w3.detach().clone().requires_grad_(True)
+    xr, w3r = x.detach().clone().requires_grad_(True), w3.detach().clone().requires_grad_(True)
+    om = hpt.swiglu_transition(xm, nw, nb, w12, w3m, residual=residual, update=upd, fallback=False)
+    or_ = hpt.swiglu_transition(xr, nw, nb, w12, w3r, residual=residual, update=upd, fallback=True)
+    np.testing.assert_allclose(
+        om.detach().float().cpu().numpy(), or_.detach().float().cpu().numpy(), atol=3e-2, rtol=3e-2
+    )
+
+    om.float().sum().backward()
+    or_.float().sum().backward()
+    assert xm.grad is not None and xr.grad is not None and w3m.grad is not None and w3r.grad is not None
+    np.testing.assert_allclose(xm.grad.float().cpu().numpy(), xr.grad.float().cpu().numpy(), atol=2e-2, rtol=2e-2)
+    np.testing.assert_allclose(w3m.grad.float().cpu().numpy(), w3r.grad.float().cpu().numpy(), atol=2e-2, rtol=2e-2)
+
+
+def test_cpu_fallback_works() -> None:
+    torch.manual_seed(7)
+    x = torch.randn((8, 8, 16), dtype=torch.float32, requires_grad=True)
+    out = hpt.triangle_multiplicative_update(x, direction="outgoing")
+    assert out.shape == x.shape
+    out.sum().backward()
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+
+    # Empty N=0 tensor should not crash.
+    empty = torch.empty((0, 0, 64), dtype=torch.float16)
+    assert hpt.triangle_multiplicative_update(empty).shape == empty.shape
+
+
+@requires_torch_mps
+def test_torch_cueq_4d_triattn_kv_lengths_and_3d_biased_attn() -> None:
+    torch.manual_seed(71)
+    dev = torch.device("mps")
+    n, h, s, d = 4, 2, 16, 32
+    q4 = torch.randn((n, h, s, d), device=dev, dtype=torch.float32, requires_grad=True)
+    k4 = torch.randn((n, h, s, d), device=dev, dtype=torch.float32)
+    v4 = torch.randn((n, h, s, d), device=dev, dtype=torch.float32)
+    bias4 = torch.randn((1, h, s, s), device=dev, dtype=torch.float32)
+    kv_len = torch.tensor([12, 8, 16, 4], device=dev, dtype=torch.int32)
+
+    out_m, lse_m, amax_m = hpt.triangle_attention(q4, k4, v4, bias4, return_aux=True, kv_lengths=kv_len, fallback=False)
+    out_r, lse_r, amax_r = hpt.triangle_attention(q4, k4, v4, bias4, return_aux=True, kv_lengths=kv_len, fallback=True)
+    assert out_m.shape == (n, h, s, d)
+    np.testing.assert_allclose(out_m.detach().cpu().numpy(), out_r.detach().cpu().numpy(), atol=1e-4, rtol=1e-4)
+    np.testing.assert_allclose(lse_m.detach().cpu().numpy(), lse_r.detach().cpu().numpy(), atol=1e-4, rtol=1e-4)
+    np.testing.assert_allclose(amax_m.detach().cpu().numpy(), amax_r.detach().cpu().numpy(), atol=1e-4, rtol=1e-4)
+    (out_m.sum() + 0.1 * lse_m.sum()).backward()
+    assert q4.grad is not None and torch.isfinite(q4.grad).all()
+
+    # 3D biased_attention with 4D size-1 batched bias
+    q3 = torch.randn((s, h, d), device=dev, dtype=torch.float16)
+    b4 = torch.randn((1, h, s, s), device=dev, dtype=torch.float32)
+    o3 = hpt.biased_attention(q3, q3, q3, b4, fallback=False)
+    assert o3.shape == (s, h, d)
+
+
+@requires_torch_mps
+@pytest.mark.parametrize("residual", [False, True])
+def test_swiglu_mps_mixed_stream_dtype_backward(residual: bool) -> None:
+    torch.manual_seed(89)
+    dev = torch.device("mps")
+    m, c, h = 128, 64, 128
+    x = torch.randn((m, c), device=dev, dtype=torch.float32, requires_grad=True)
+    upd = torch.randn((m, c), device=dev, dtype=torch.float32, requires_grad=True)
+    nw = torch.ones((c,), device=dev, dtype=torch.float32)
+    nb = torch.zeros((c,), device=dev, dtype=torch.float32)
+    w12 = (torch.randn((2 * h, c), device=dev) * (c**-0.5)).half()
+    w3 = (torch.randn((c, h), device=dev) * (h**-0.5)).half()
+
+    out = hpt.swiglu_transition(
+        x, nw, nb, w12, w3, residual=residual, update=upd, matmul_dtype=torch.float16, fallback=False
+    )
+    assert out.dtype == torch.float32
+    out.sum().backward()
+    assert x.grad is not None and x.grad.dtype == torch.float32 and torch.isfinite(x.grad).all()
+    assert upd.grad is not None and upd.grad.dtype == torch.float32 and torch.isfinite(upd.grad).all()

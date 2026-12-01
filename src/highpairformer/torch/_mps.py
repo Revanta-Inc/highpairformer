@@ -1,0 +1,473 @@
+"""In-process Metal shader compilation and dispatch for PyTorch MPS.
+
+Reuses the exact MSL kernel bodies from :mod:`highpairformer.kernels.metal._shaders`
+via :func:`torch.mps.compile_shader` — no Xcode installation, no C++ build step,
+and zero duplicated Metal math.
+"""
+
+from __future__ import annotations
+
+from functools import cache
+from typing import Any
+
+import torch
+
+from highpairformer.kernels.metal._shaders import (
+    ATTENTION,
+    GEMM_RESIDUAL_FP16,
+    LN_CHFIRST_HALF,
+    LN_HALF,
+    SWIGLU_UP_GATE_FP16,
+    TRIMUL_BMM_FP16_TO_FP32,
+    TRIMUL_IN_PACK_FP16,
+    TRIMUL_OUT_GATE_FP16,
+)
+
+_DTYPE_TO_MSL: dict[torch.dtype, str] = {
+    torch.float32: "float",
+    torch.float16: "half",
+    torch.bfloat16: "bfloat",
+}
+
+
+def available() -> bool:
+    """Return True when PyTorch MPS and ``torch.mps.compile_shader`` are available."""
+    return bool(torch.backends.mps.is_available() and hasattr(torch.mps, "compile_shader"))
+
+
+def _msl_bool(flag: bool) -> str:
+    return "true" if flag else "false"
+
+
+@cache
+def _compile_attention(
+    dtype_name: str,
+    dp: int,
+    bq: int,
+    bk: int,
+    sequence_major: bool,
+    has_mask: bool,
+    stats: bool,
+) -> Any:
+    header = "#define HPF_OUTPUT_ONLY 1\n" if not stats else ""
+    extra_outputs = (
+        "    device float* lse [[buffer(7)]],\n    device float* amax [[buffer(8)]],\n"
+        if stats
+        else ""
+    )
+    buf_idx = 9 if stats else 7
+    src = f"""
+{header}#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+using T = {dtype_name};
+
+kernel void hpf_attention(
+    device const T* q [[buffer(0)]],
+    device const T* k [[buffer(1)]],
+    device const T* v [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    device const bool* keep [[buffer(4)]],
+    constant float& scale [[buffer(5)]],
+    device T* out [[buffer(6)]],
+{extra_outputs}    constant uint& B [[buffer({buf_idx})]],
+    constant uint& N [[buffer({buf_idx + 1})]],
+    constant uint& Q2 [[buffer({buf_idx + 2})]],
+    constant uint& Q3 [[buffer({buf_idx + 3})]],
+    constant uint& K2 [[buffer({buf_idx + 4})]],
+    constant uint& K3 [[buffer({buf_idx + 5})]],
+    constant uint& W [[buffer({buf_idx + 6})]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]
+) {{
+    constexpr uint DP = {dp};
+    constexpr uint BQ = {bq};
+    constexpr uint BK = {bk};
+    constexpr bool SequenceMajor = {_msl_bool(sequence_major)};
+    constexpr bool HasMask = {_msl_bool(has_mask)};
+    const uint q_shape[5] = {{B, N, Q2, Q3, W}};
+    const uint k_shape[5] = {{B, N, K2, K3, W}};
+{ATTENTION}
+}}
+"""
+    return torch.mps.compile_shader(src).hpf_attention
+
+
+@cache
+def _compile_ln_half(in_dtype_name: str, c: int, has_update: bool) -> Any:
+    src = f"""
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void hpf_ln_half(
+    device const {in_dtype_name}* x [[buffer(0)]],
+    device const {in_dtype_name}* update [[buffer(1)]],
+    device const float* nw [[buffer(2)]],
+    device const float* nb [[buffer(3)]],
+    device half* out [[buffer(4)]],
+    constant uint& M_dim [[buffer(5)]],
+    constant float& eps_val [[buffer(6)]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]
+) {{
+    constexpr uint C = {c};
+    constexpr bool HasUpdate = {_msl_bool(has_update)};
+    const uint x_shape[2] = {{M_dim, C}};
+    const float eps[1] = {{eps_val}};
+{LN_HALF}
+}}
+"""
+    return torch.mps.compile_shader(src).hpf_ln_half
+
+
+@cache
+def _compile_ln_chfirst_half(c: int) -> Any:
+    src = f"""
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void hpf_ln_chfirst_half(
+    device const float* x [[buffer(0)]],
+    device const float* nw [[buffer(1)]],
+    device const float* nb [[buffer(2)]],
+    device half* out [[buffer(3)]],
+    constant uint& M_dim [[buffer(4)]],
+    constant float& eps_val [[buffer(5)]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]]
+) {{
+    constexpr uint C = {c};
+    const uint x_shape[2] = {{C, M_dim}};
+    const float eps[1] = {{eps_val}};
+{LN_CHFIRST_HALF}
+}}
+"""
+    return torch.mps.compile_shader(src).hpf_ln_chfirst_half
+
+
+@cache
+def _compile_trimul_in_pack(k_dim: int, has_mask: bool) -> Any:
+    src = f"""
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+kernel void hpf_trimul_in_pack(
+    device const half* X [[buffer(0)]],
+    device const half* Wp [[buffer(1)]],
+    device const half* Wg [[buffer(2)]],
+    device const half* mask [[buffer(3)]],
+    device half* packed [[buffer(4)]],
+    constant uint& M_dim [[buffer(5)]],
+    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]
+) {{
+    constexpr uint K_DIM = {k_dim};
+    constexpr bool HasMask = {_msl_bool(has_mask)};
+    const uint X_shape[2] = {{M_dim, K_DIM}};
+{TRIMUL_IN_PACK_FP16}
+}}
+"""
+    return torch.mps.compile_shader(src).hpf_trimul_in_pack
+
+
+@cache
+def _compile_trimul_bmm(outgoing: bool) -> Any:
+    src = f"""
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+kernel void hpf_trimul_bmm(
+    device const half* packed [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant uint& C2_dim [[buffer(2)]],
+    constant uint& N_dim [[buffer(3)]],
+    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]
+) {{
+    constexpr bool Outgoing = {_msl_bool(outgoing)};
+    const uint packed_shape[3] = {{C2_dim, N_dim, N_dim}};
+{TRIMUL_BMM_FP16_TO_FP32}
+}}
+"""
+    return torch.mps.compile_shader(src).hpf_trimul_bmm
+
+
+@cache
+def _compile_trimul_out_gate(k_dim: int, has_residual: bool) -> Any:
+    src = f"""
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+kernel void hpf_trimul_out_gate(
+    device const half* Mn [[buffer(0)]],
+    device const half* Xn [[buffer(1)]],
+    device const half* Wp [[buffer(2)]],
+    device const half* Wg [[buffer(3)]],
+    device const half* X_res [[buffer(4)]],
+    device half* out [[buffer(5)]],
+    constant uint& M_dim [[buffer(6)]],
+    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]
+) {{
+    constexpr uint K_DIM = {k_dim};
+    constexpr bool HasResidual = {_msl_bool(has_residual)};
+    const uint Mn_shape[2] = {{M_dim, K_DIM}};
+{TRIMUL_OUT_GATE_FP16}
+}}
+"""
+    return torch.mps.compile_shader(src).hpf_trimul_out_gate
+
+
+@cache
+def _compile_swiglu_up_gate(k_dim: int, h_dim: int) -> Any:
+    src = f"""
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+kernel void hpf_swiglu_up_gate(
+    device const half* X [[buffer(0)]],
+    device const half* W12 [[buffer(1)]],
+    device half* G [[buffer(2)]],
+    constant uint& M_dim [[buffer(3)]],
+    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]
+) {{
+    constexpr uint K_DIM = {k_dim};
+    constexpr uint H_DIM = {h_dim};
+    const uint X_shape[2] = {{M_dim, K_DIM}};
+{SWIGLU_UP_GATE_FP16}
+}}
+"""
+    return torch.mps.compile_shader(src).hpf_swiglu_up_gate
+
+
+@cache
+def _compile_gemm_residual(k_dim: int, n_dim: int, has_residual: bool, has_update: bool) -> Any:
+    src = f"""
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+kernel void hpf_gemm_residual(
+    device const half* G [[buffer(0)]],
+    device const half* W [[buffer(1)]],
+    device const half* X_res [[buffer(2)]],
+    device const half* U_res [[buffer(3)]],
+    device half* Out [[buffer(4)]],
+    constant uint& M_dim [[buffer(5)]],
+    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]
+) {{
+    constexpr uint K_DIM = {k_dim};
+    constexpr uint N_DIM = {n_dim};
+    constexpr bool HasResidual = {_msl_bool(has_residual)};
+    constexpr bool HasUpdate = {_msl_bool(has_update)};
+    const uint G_shape[2] = {{M_dim, K_DIM}};
+{GEMM_RESIDUAL_FP16}
+}}
+"""
+    return torch.mps.compile_shader(src).hpf_gemm_residual
+
+
+def mps_attention_forward(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    bias: torch.Tensor,
+    keep: torch.Tensor,
+    scale: float,
+    *,
+    sequence_major: bool,
+    has_mask: bool,
+    stats: bool,
+) -> tuple[torch.Tensor, ...]:
+    """Run tiled SIMD-group Metal attention on MPS."""
+    q = q.contiguous()
+    k = k.to(dtype=q.dtype).contiguous()
+    v = v.to(dtype=q.dtype).contiguous()
+    bias = bias.to(dtype=torch.float32).contiguous()
+    keep = keep.to(dtype=torch.bool).contiguous()
+
+    batch, rows, q2, q3, width = q.shape
+    _, _, k2, k3, _ = k.shape
+    sq, heads = (q2, q3) if sequence_major else (q3, q2)
+    dp = (width + 7) // 8 * 8
+    if not stats and dp <= 48:
+        bq, bk = (32, 16) if q.dtype == torch.bfloat16 and dp > 32 else (64, 32)
+    elif dp <= 32:
+        bq, bk = (64, 32) if q.dtype == torch.float32 else (32, 16)
+    elif dp <= 48:
+        bq, bk = (32, 16) if q.dtype != torch.float32 else (32, 32)
+    elif dp <= 64:
+        if q.dtype == torch.float16:
+            bq, bk = 32, 16
+        elif q.dtype == torch.bfloat16:
+            bq, bk = 32, 32
+        else:
+            bq, bk = 16, 32
+    else:
+        bq, bk = 16, 16
+
+    threads = bq * 4
+    grid = (threads * ((sq + bq - 1) // bq), batch * rows, heads)
+    group = (threads, 1, 1)
+
+    out = torch.empty_like(q)
+    kernel = _compile_attention(_DTYPE_TO_MSL[q.dtype], dp, bq, bk, sequence_major, has_mask, stats)
+    if stats:
+        stat_shape = (batch, rows, heads, sq, 1)
+        lse = torch.empty(stat_shape, device=q.device, dtype=torch.float32)
+        amax = torch.empty(stat_shape, device=q.device, dtype=torch.float32)
+        kernel(
+            q, k, v, bias, keep, float(scale), out, lse, amax,
+            batch, rows, q2, q3, k2, k3, width,
+            threads=grid, group_size=group,
+        )
+        return out, lse, amax
+
+    kernel(
+        q, k, v, bias, keep, float(scale), out,
+        batch, rows, q2, q3, k2, k3, width,
+        threads=grid, group_size=group,
+    )
+    return (out,)
+
+
+def mps_fused_fp16_trimul_forward(
+    x: torch.Tensor,
+    mask: torch.Tensor | None,
+    nw_in: torch.Tensor,
+    nb_in: torch.Tensor,
+    wp_in: torch.Tensor,
+    wg_in: torch.Tensor,
+    nw_out: torch.Tensor,
+    nb_out: torch.Tensor,
+    wp_out: torch.Tensor,
+    wg_out: torch.Tensor,
+    eps: float,
+    *,
+    outgoing: bool,
+    residual: bool,
+) -> torch.Tensor:
+    """Run the 5-kernel fused FP16 triangle multiplicative update on MPS.
+
+    The triangle contraction accumulates and stores in FP32 before the
+    channel-first LayerNorm so sums over N cannot overflow FP16.
+    """
+    n, _, c = x.shape
+    rows = n * n
+    dev = x.device
+    x2d = x.reshape(rows, c).to(dtype=torch.float16).contiguous()
+    dummy = torch.zeros((1,), device=dev, dtype=torch.float16)
+    nw_in_f = nw_in.to(dtype=torch.float32).contiguous()
+    nb_in_f = nb_in.to(dtype=torch.float32).contiguous()
+    nw_out_f = nw_out.to(dtype=torch.float32).contiguous()
+    nb_out_f = nb_out.to(dtype=torch.float32).contiguous()
+    wp_in_h = wp_in.to(dtype=torch.float16).contiguous()
+    wg_in_h = wg_in.to(dtype=torch.float16).contiguous()
+    wp_out_h = wp_out.to(dtype=torch.float16).contiguous()
+    wg_out_h = wg_out.to(dtype=torch.float16).contiguous()
+    has_mask = mask is not None
+    mask_h = mask.reshape(rows).to(dtype=torch.float16).contiguous() if mask is not None else dummy
+
+    xn = torch.empty((rows, c), device=dev, dtype=torch.float16)
+    _compile_ln_half("half", c, False)(
+        x2d, dummy, nw_in_f, nb_in_f, xn, rows, float(eps),
+        threads=(128 * ((rows + 3) // 4), 1, 1),
+        group_size=(128, 1, 1),
+    )
+
+    packed = torch.empty((2 * c, n, n), device=dev, dtype=torch.float16)
+    _compile_trimul_in_pack(c, has_mask)(
+        xn, wp_in_h, wg_in_h, mask_h, packed, rows,
+        threads=(128 * ((rows + 63) // 64), 2 * c // 32, 1),
+        group_size=(128, 1, 1),
+    )
+
+    mixed = torch.empty((c, n, n), device=dev, dtype=torch.float32)
+    _compile_trimul_bmm(outgoing)(
+        packed, mixed, 2 * c, n,
+        threads=(128 * ((n + 31) // 32), (n + 31) // 32, c),
+        group_size=(128, 1, 1),
+    )
+
+    mn = torch.empty((rows, c), device=dev, dtype=torch.float16)
+    _compile_ln_chfirst_half(c)(
+        mixed.reshape(c, rows), nw_out_f, nb_out_f, mn, rows, float(eps),
+        threads=(((rows + 31) // 32) * 32, 4, 1),
+        group_size=(32, 4, 1),
+    )
+
+    out = torch.empty((rows, c), device=dev, dtype=torch.float16)
+    _compile_trimul_out_gate(c, residual)(
+        mn, xn, wp_out_h, wg_out_h, x2d if residual else dummy, out, rows,
+        threads=(128 * ((rows + 63) // 64), c // 64, 1),
+        group_size=(128, 1, 1),
+    )
+    return out.reshape(n, n, c)
+
+
+def mps_fused_fp16_swiglu_forward(
+    x: torch.Tensor,
+    update: torch.Tensor | None,
+    nw: torch.Tensor,
+    nb: torch.Tensor,
+    w12: torch.Tensor,
+    w3: torch.Tensor,
+    eps: float,
+    *,
+    residual: bool,
+) -> torch.Tensor:
+    """Run the 3-kernel fused FP16 SwiGLU transition on MPS."""
+    rows, channels = x.shape
+    hidden = w3.shape[1]
+    dev = x.device
+    has_update = update is not None
+    stream_dtype = x.dtype if update is None else torch.promote_types(x.dtype, update.dtype)
+    x_s = x.to(dtype=stream_dtype).contiguous()
+    dummy_s = torch.zeros((1,), device=dev, dtype=stream_dtype)
+    u_s = update.to(dtype=stream_dtype).contiguous() if update is not None else dummy_s
+    dummy_h = torch.zeros((1,), device=dev, dtype=torch.float16)
+    nw_f = nw.to(dtype=torch.float32).contiguous()
+    nb_f = nb.to(dtype=torch.float32).contiguous()
+    w12_h = w12.to(dtype=torch.float16).contiguous()
+    w3_h = w3.to(dtype=torch.float16).contiguous()
+
+    xn = torch.empty((rows, channels), device=dev, dtype=torch.float16)
+    _compile_ln_half(_DTYPE_TO_MSL[stream_dtype], channels, has_update)(
+        x_s, u_s, nw_f, nb_f, xn, rows, float(eps),
+        threads=(128 * ((rows + 3) // 4), 1, 1),
+        group_size=(128, 1, 1),
+    )
+
+    gated = torch.empty((rows, hidden), device=dev, dtype=torch.float16)
+    _compile_swiglu_up_gate(channels, hidden)(
+        xn, w12_h, gated, rows,
+        threads=(128 * (hidden // 32), (rows + 63) // 64, 1),
+        group_size=(128, 1, 1),
+    )
+
+    out = torch.empty((rows, channels), device=dev, dtype=torch.float16)
+    x_res = x_s if residual else dummy_h
+    u_res = u_s if (residual and has_update) else dummy_h
+    _compile_gemm_residual(hidden, channels, residual, has_update)(
+        gated, w3_h, x_res, u_res, out, rows,
+        threads=(128 * (channels // 64), (rows + 63) // 64, 1),
+        group_size=(128, 1, 1),
+    )
+    return out
