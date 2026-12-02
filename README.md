@@ -110,9 +110,9 @@ The yellow bars measure the complete Boltz adapter. The trunk calls highpairform
 Run the standardized Apple Silicon Metal benchmark suite directly via `uvx` / `uv tool run`:
 
 ```bash
-uv tool run --from "highpairformer[mlx]" highpairformer-benchmark
+uv tool run --from "highpairformer[mlx]" hpfbench
 # or:
-uvx --from "highpairformer[mlx]" highpairformer-benchmark
+uvx --from "highpairformer[mlx]" hpfbench
 ```
 
 The benchmark sweeps real biomolecular pairformer shapes across `N ∈ {256, 384, 512}`, `c_z ∈ {64, 128, 256}`, and `float16`/`bfloat16` — covering Boltz-2 / AlphaFold3 (`c_z=128`, `H=4×32`, `c_s=384`) and ESMFold2 / Protenix-v2 (`c_z=256`, `H=8×32`, `c_token=768`) layouts (`BNSHD` and `BNHSD`), `biased_attention`, `triangle_multiplicative_update`, `swiglu_transition`, and full `pairformer_block` presets. It collects sanitized hardware metadata via `system_profiler SPHardwareDataType` (never sending serial numbers or raw UUIDs, and deriving a deterministic scrypt-hashed `hardware_uuid_hash` for deduplication) and warns if macOS Low Power Mode is enabled.
