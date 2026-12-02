@@ -2,8 +2,6 @@
 
 Apple Silicon Metal kernels for biomolecular pairformer models — a drop-in replacement for NVIDIA `cuequivariance-jax` and `cuequivariance-torch` on macOS, with native **JAX**, **PyTorch (MPS)**, and **MLX** frontends.
 
-No Xcode installation or C++ build toolchain is required: Metal Shading Language (MSL) kernels compile in-process via Apple's Metal framework on first use (`mx.fast.metal_kernel` for MLX/JAX, `torch.mps.compile_shader` for PyTorch).
-
 ## Features
 
 - **Drop-in `cuequivariance` ops**:
@@ -18,12 +16,8 @@ No Xcode installation or C++ build toolchain is required: Metal Shading Language
 
 ## Requirements
 
-- **Hardware**: Apple Silicon (`arm64` — M1, M2, M3, M4, M5 or newer; native `arm64` Python, not Rosetta)
-- **macOS**: **macOS 14.0 (Sonoma)** or newer for Metal SIMD-group kernels (`mlx` and PyTorch MPS `torch.mps.compile_shader`, Metal 3.1 `bfloat` support)
-  - **macOS 26.3** or newer is required for optional Metal TensorOps / Neural Accelerator (`NAX`) triangle attention (`backend="tensorops"`); earlier macOS versions automatically use the SIMD-group Metal kernels.
+- **Hardware**: Apple Silicon (`arm64` — M1 or later)
 - **Python**: 3.12 or newer
-- **Xcode**: Not required (kernels compile in-process via Apple's Metal framework)
-- **Non-macOS / CPU**: Pure-JAX and pure-PyTorch reference fallbacks run automatically on Linux/CPU/CUDA for portable codebases.
 
 ## Installation
 
