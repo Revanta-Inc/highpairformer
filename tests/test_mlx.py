@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 import highpairformer.mlx as hp
+from highpairformer.mlx import _tensorops
 from tests.conftest import requires_mlx_metal
 
 pytestmark = requires_mlx_metal
@@ -100,6 +101,47 @@ def test_triangle_attention_offset_and_rectangular_tail(width: int) -> None:
     reference = hp.triangle_attention(q, k, v, bias, mask, layout="BNSHD", fallback=True)
     for actual, expected in zip(metal, reference, strict=True):
         np.testing.assert_allclose(np.asarray(actual), np.asarray(expected), atol=2e-5, rtol=2e-5)
+
+
+@pytest.mark.skipif(not _tensorops.supported_os(), reason="TensorOps requires macOS 26.3 or later")
+@pytest.mark.parametrize(
+    "layout,dtype,width,sq,sk,step,masked",
+    [
+        ("BNSHD", mx.float16, 32, 96, 64, 1, True),
+        ("BNHSD", mx.float16, 32, 64, 96, 2, False),
+        ("BNSHD", mx.bfloat16, 31, 35, 69, 2, True),
+        ("BNHSD", mx.float16, 64, 49, 65, 1, True),
+    ],
+)
+def test_tensorops_softmax_tiles(
+    layout: str, dtype: mx.Dtype, width: int, sq: int, sk: int, step: int, masked: bool
+) -> None:
+    rng = np.random.default_rng(83)
+
+    def operand(length: int) -> mx.array:
+        shape = (1, 2, length, 2, width * step) if layout == "BNSHD" else (1, 2, 2, length, width * step)
+        storage = mx.array(rng.standard_normal(shape).astype(np.float32)).astype(dtype)
+        mx.eval(storage)
+        return storage[..., step - 1 :: step]
+
+    q, k, v = operand(sq), operand(sk), operand(sk)
+    bias = mx.array(rng.standard_normal((1, 1, 2, sq, sk)).astype(np.float32))
+    bias[..., -1] += 8  # Force a new softmax maximum in the final key tile.
+    bias[..., 0, 0] = float("nan")
+    mask = None
+    if masked:
+        mask = mx.array(rng.random((1, 2, 1, 1, sk)) > 0.2)
+        mask[:, 0] = False
+        mask[:, 1, ..., 0] = True
+        mask[:, 1, ..., -1] = True
+
+    actual = hp.triangle_attention(q, k, v, bias, mask, layout=layout, backend="tensorops")
+    expected = hp.triangle_attention(q, k, v, bias, mask, layout=layout, fallback=True)
+    tol = 2e-2 if dtype == mx.bfloat16 else 2e-3
+    for got, ref in zip(actual, expected, strict=True):
+        np.testing.assert_allclose(
+            np.asarray(got.astype(mx.float32)), np.asarray(ref.astype(mx.float32)), atol=tol, rtol=tol
+        )
 
 
 @pytest.mark.parametrize("masked", [False, True])

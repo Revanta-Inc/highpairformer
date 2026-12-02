@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from functools import cache, partial
-from typing import cast
+from typing import NamedTuple, cast
 
 import mlx.core as mx
 
@@ -23,6 +23,51 @@ def _attention_kernel(*, stats: bool = True) -> Callable:
     return cast(Callable, kernel)
 
 
+class _AttentionTile(NamedTuple):
+    queries_per_simdgroup: int
+    keys_per_tile: int
+    padded_head_width: int
+    simdgroups_per_threadgroup: int
+    register_q: bool = False
+
+    @property
+    def queries_per_threadgroup(self) -> int:
+        return self.queries_per_simdgroup * self.simdgroups_per_threadgroup
+
+    def full_tiles(self, width: int, sq: int, sk: int) -> bool:
+        return width == self.padded_head_width and sq % self.queries_per_simdgroup == 0 and sk % self.keys_per_tile == 0
+
+
+def _attention_tile(width: int, dtype: mx.Dtype, *, tensorops: bool, stats: bool = True) -> _AttentionTile:
+    if tensorops:
+        dp = (width + 15) // 16 * 16
+        nax = mx.metal.is_nax_available()
+        return _AttentionTile(32 if nax and dp <= 32 else 16, 32, dp, 4 if nax and dp <= 64 else 2)
+
+    dp = (width + 7) // 8 * 8
+    # Keep the query and K/V tiles within 32 KiB of threadgroup memory while
+    # limiting BK=16 for DP>=48 in half/bfloat16 to avoid register spilling on M1.
+    register_q = width == 32 and is_m1()
+    if register_q:
+        bq, bk = (32, 16) if dtype == mx.float16 else (64, 32)
+    elif not stats and dp <= 48:
+        bq, bk = (32, 16) if dtype == mx.bfloat16 and dp > 32 else (64, 32)
+    elif dp <= 32:
+        bq, bk = (64, 32) if dtype == mx.float32 else (32, 16)
+    elif dp <= 48:
+        bq, bk = (32, 16) if dtype != mx.float32 else (32, 32)
+    elif dp <= 64:
+        if dtype == mx.float16:
+            bq, bk = 32, 16
+        elif dtype == mx.bfloat16:
+            bq, bk = 32, 32
+        else:
+            bq, bk = 16, 32
+    else:
+        bq, bk = 16, 16
+    return _AttentionTile(8, bk, dp, bq // 8, register_q)
+
+
 def _simd_forward(
     q: mx.array,
     k: mx.array,
@@ -37,39 +82,20 @@ def _simd_forward(
 ) -> list[mx.array]:
     batch, rows = q.shape[:2]
     sq, heads = (q.shape[2], q.shape[3]) if sequence_major else (q.shape[3], q.shape[2])
-    dp = (q.shape[-1] + 7) // 8 * 8
-    # Keep the query and K/V tiles within 32 KiB of threadgroup memory while
-    # limiting BK=16 for DP>=48 in half/bfloat16 to avoid register spilling on M1.
-    register_q = q.shape[-1] == 32 and is_m1()
-    if register_q:
-        bq, bk = (32, 16) if q.dtype == mx.float16 else (64, 32)
-    elif not stats and dp <= 48:
-        bq, bk = (32, 16) if q.dtype == mx.bfloat16 and dp > 32 else (64, 32)
-    elif dp <= 32:
-        bq, bk = (64, 32) if q.dtype == mx.float32 else (32, 16)
-    elif dp <= 48:
-        bq, bk = (32, 16) if q.dtype != mx.float32 else (32, 32)
-    elif dp <= 64:
-        if q.dtype == mx.float16:
-            bq, bk = 32, 16
-        elif q.dtype == mx.bfloat16:
-            bq, bk = 32, 32
-        else:
-            bq, bk = 16, 32
-    else:
-        bq, bk = 16, 16
-    threads = bq * 4
+    tile = _attention_tile(q.shape[-1], q.dtype, tensorops=False, stats=stats)
+    bq = tile.queries_per_threadgroup
+    threads = tile.simdgroups_per_threadgroup * 32
     shape = (batch, rows, heads, sq, 1)
     return _attention_kernel(stats=stats)(
         inputs=[q, k, v, bias, keep, scale],
         template=[
             ("T", q.dtype),
-            ("DP", dp),
+            ("DP", tile.padded_head_width),
             ("BQ", bq),
-            ("BK", bk),
+            ("BK", tile.keys_per_tile),
             ("SequenceMajor", sequence_major),
             ("HasMask", has_mask),
-            ("RegisterQ", register_q),
+            ("RegisterQ", tile.register_q),
         ],
         grid=(threads * ((sq + bq - 1) // bq), batch * rows, heads),
         threadgroup=(threads, 1, 1),
@@ -135,44 +161,65 @@ def _reference(
     return (out.swapaxes(2, 3) if sequence_major else out), lse, amax
 
 
+def _tensorops_forward(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    bias: mx.array,
+    keep: mx.array,
+    scale: mx.array,
+    *,
+    sequence_major: bool,
+    has_mask: bool,
+    probe: bool = False,
+) -> list[mx.array]:
+    batch, rows = q.shape[:2]
+    sq, heads = (q.shape[2], q.shape[3]) if sequence_major else (q.shape[3], q.shape[2])
+    sk = k.shape[2 if sequence_major else 3]
+    tile = _attention_tile(q.shape[-1], q.dtype, tensorops=True)
+    threads = tile.simdgroups_per_threadgroup * 32
+    queries = tile.queries_per_threadgroup
+    stats = (batch, rows, heads, sq, 1)
+    return _tensorops.kernel(probe=probe)(
+        inputs=[q, k, v, bias, keep, scale],
+        template=[
+            ("T", q.dtype),
+            ("DP", tile.padded_head_width),
+            ("BQ", tile.queries_per_simdgroup),
+            ("BK", tile.keys_per_tile),
+            ("Groups", tile.simdgroups_per_threadgroup),
+            ("FullTiles", tile.full_tiles(q.shape[-1], sq, sk)),
+            ("SequenceMajor", sequence_major),
+            ("HasMask", has_mask),
+        ],
+        grid=(threads, 1, 1) if probe else (threads * ((sq + queries - 1) // queries), batch * rows, heads),
+        threadgroup=(threads, 1, 1),
+        output_shapes=[(6,)] if probe else [q.shape, stats, stats],
+        output_dtypes=[mx.int32] if probe else [q.dtype, mx.float32, mx.float32],
+    )
+
+
 @cache
 def _forward(sequence_major: bool, has_mask: bool, tensorops: bool) -> Callable:
     def metal(
         q: mx.array, k: mx.array, v: mx.array, bias: mx.array, keep: mx.array, scale: mx.array
     ) -> tuple[mx.array, mx.array, mx.array]:
-        batch, rows = q.shape[:2]
-        sq, heads = (q.shape[2], q.shape[3]) if sequence_major else (q.shape[3], q.shape[2])
-        stats = (batch, rows, heads, sq, 1)
         if tensorops:
-            dp = (q.shape[-1] + 15) // 16 * 16
-            neural_accelerator = mx.metal.is_nax_available()
-            # Use wider SIMD-group tiles for the accelerator where register pressure permits.
-            bq = 32 if neural_accelerator and dp <= 32 else 16
-            bk, groups = 32, 4 if neural_accelerator and dp <= 64 else 2
-            threads = groups * 32
-            queries = bq * groups
-            out, lse, amax = _tensorops.kernel()(
-                inputs=[q, k, v, bias, keep, scale],
-                template=[
-                    ("T", q.dtype),
-                    ("DP", dp),
-                    ("BQ", bq),
-                    ("BK", bk),
-                    ("Groups", groups),
-                    ("SequenceMajor", sequence_major),
-                    ("HasMask", has_mask),
-                ],
-                grid=(threads * ((sq + queries - 1) // queries), batch * rows, heads),
-                threadgroup=(threads, 1, 1),
-                output_shapes=[q.shape, stats, stats],
-                output_dtypes=[q.dtype, mx.float32, mx.float32],
+            out, lse, amax = _tensorops_forward(
+                q, k, v, bias, keep, scale, sequence_major=sequence_major, has_mask=has_mask
             )
             return out, lse, amax
-
         out, lse, amax = _simd_forward(q, k, v, bias, keep, scale, sequence_major=sequence_major, has_mask=has_mask)
         return out, lse, amax
 
     return with_transforms(metal, partial(_reference, sequence_major=sequence_major, has_mask=has_mask), outputs=3)
+
+
+def _use_tensorops(dtype: mx.Dtype, backend: str) -> bool:
+    supported = dtype in (mx.float16, mx.bfloat16) and _tensorops.supported_os()
+    if backend == "tensorops" and not supported:
+        raise Unavailable("TensorOps triangle attention requires FP16 or BF16 inputs and macOS 26.3 or later")
+    return backend == "tensorops" or (backend == "auto" and supported and mx.metal.is_nax_available())
 
 
 def triangle_attention(
@@ -226,11 +273,6 @@ def triangle_attention(
         reason = "attention tensor too large for Metal's 32-bit offsets"
     args = (q, k.astype(q.dtype), v.astype(q.dtype), bias, keep, logit_scale)
     if use_metal(False if backend != "auto" and fallback is None else fallback, reason):
-        tensorops_supported = q.dtype in (mx.float16, mx.bfloat16) and _tensorops.supported_os()
-        if backend == "tensorops" and not tensorops_supported:
-            raise Unavailable("TensorOps triangle attention requires FP16 or BF16 inputs and macOS 26.3 or later")
-        tensorops = backend == "tensorops" or (
-            backend == "auto" and tensorops_supported and mx.metal.is_nax_available()
-        )
+        tensorops = _use_tensorops(q.dtype, backend)
         return _forward(sequence_major, has_mask, tensorops)(*args)
     return _reference(*args, sequence_major=sequence_major, has_mask=has_mask)

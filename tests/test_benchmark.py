@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from statistics import median
 from typing import Any
 
 import pytest
@@ -148,6 +149,72 @@ def test_benchmark_cli_rejects_bfloat16(dtype: str) -> None:
     with pytest.raises(SystemExit) as error:
         benchmark.main(["--dtypes", dtype])
     assert error.value.code == 2
+
+
+def test_attention_comparison_requires_fp16(tmp_path: Path) -> None:
+    out = tmp_path / "results.jsonl"
+    with pytest.raises(SystemExit) as error:
+        benchmark.main(["--compare-attention-backends", "--dtypes", "fp32", "--output", str(out)])
+    assert error.value.code == 2
+    assert not out.exists()
+
+
+@requires_mlx_metal
+def test_attention_backend_comparison(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    import mlx.core as mx
+
+    import highpairformer.mlx as hp
+    from highpairformer.mlx._tensorops import supported_os
+
+    if not supported_os():
+        pytest.skip("TensorOps requires macOS 26.3 or later")
+    dispatch = hp.triangle_attention
+    calls = {}
+
+    def trace(q, k, v, bias, mask, **kwargs):
+        if q.dtype == mx.float16 and not kwargs["fallback"]:
+            # Retain each input set so its identity can also check the block's two attention calls.
+            tensors = (q, k, v, bias, mask)
+            _, order = calls.setdefault(tuple(map(id, tensors)), (tensors, []))
+            order.append(kwargs["backend"])
+        return dispatch(q, k, v, bias, mask, **kwargs)
+
+    monkeypatch.setattr(hp, "triangle_attention", trace)
+    out = tmp_path / "paired.jsonl"
+    assert benchmark.main([
+        "--compare-attention-backends", "--tokens", "33", "--pair-widths", "128",
+        "--warmup", "0", "--repeats", "3", "--jsonl", "--output", str(out),
+    ]) == 0
+    assert capsys.readouterr().out == out.read_text()
+    meta, *rows, summary = [json.loads(line) for line in out.read_text().splitlines()]
+    assert meta["config"]["compare_attention_backends"] and not meta["config"]["compare_reference"]
+    hashes = meta["package"]["attention_shader_sha256"]
+    assert set(hashes) == {"simd", "tensorops"} and all(len(value) == 64 for value in hashes.values())
+    assert {r["op"] for r in rows} == {"triangle_attention", "pairformer_block"}
+    assert summary["total_cases"] == len(rows) == 10
+    assert len(calls) == 5
+    alternating = ["tensorops", "simd", "simd", "tensorops", "tensorops", "simd"]
+    orders = [order for _, order in calls.values()]
+    assert sum(order[:6] == alternating for order in orders) == 4
+    assert sum(order[:12] == [name for name in alternating for _ in range(2)] for order in orders) == 1
+    for row in rows:
+        tiles = row["params"]["attention_tiles"]
+        assert tiles["simd"]["queries_per_simdgroup"] == 8
+        if row["dtype"] == "fp32":
+            assert row["backend"].endswith("metal_simd") and set(tiles) == {"simd"}
+            assert "simd" not in row and "samples_ms" not in row
+        else:
+            assert row["backend"].endswith("metal_tensorops") and not tiles["tensorops"]["full_tiles"]
+            tensor_tile = tiles["tensorops"]
+            assert tensor_tile["msl_version"] >= 400
+            assert not tensor_tile["stages_qk_inputs"] and not tensor_tile["stages_v_input"]
+            assert all(isinstance(tensor_tile[k], bool) for k in (
+                "row_max_in_registers", "rescale_in_registers", "probabilities_in_registers",
+            ))
+            assert len(row["simd"]["samples_ms"]) == len(row["samples_ms"]) == 3
+            pairs = zip(row["simd"]["samples_ms"], row["samples_ms"], strict=True)
+            assert row["paired_speedup_vs_simd"] == round(median(s / t for s, t in pairs), 3)
+            assert max(row["max_abs_diff_vs_simd"].values()) < 0.02
 
 
 @requires_mlx_metal

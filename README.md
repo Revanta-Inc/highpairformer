@@ -110,9 +110,9 @@ The yellow bars measure the complete Boltz adapter. The trunk calls highpairform
 Run the standardized Apple Silicon Metal benchmark suite directly via `uvx` / `uv tool run`:
 
 ```bash
-uv tool run --from "highpairformer[mlx]" hpfbench
+uv tool run --from "highpairformer[mlx]@latest" hpfbench
 # or:
-uvx --from "highpairformer[mlx]" hpfbench
+uvx --from "highpairformer[mlx]@latest" hpfbench
 ```
 
 The benchmark runs `fp32` and `fp16` across `N ∈ {256, 384, 512}` and `c_z ∈ {64, 128, 256}`. It covers Boltz-2 / AlphaFold3 (`c_z=128`, `H=4×32`, `c_s=384`) and ESMFold2 / Protenix-v2 (`c_z=256`, `H=8×32`, `c_token=768`) layouts (`BNSHD` and `BNHSD`), `biased_attention`, `triangle_multiplicative_update`, `swiglu_transition`, and full `pairformer_block` presets. It collects sanitized hardware metadata via `system_profiler SPHardwareDataType` (never sending serial numbers or raw UUIDs, and deriving a deterministic scrypt-hashed `hardware_uuid_hash` for deduplication) and warns if macOS Low Power Mode is enabled.
@@ -125,6 +125,13 @@ Results stay local by default.
 - `--quick` runs both precisions on a smaller grid (`N=128, 256`, `c_z=128`).
 - `--jsonl`: stream JSONL records (`meta`, `result`, `summary`) directly to stdout instead of a table.
 - `--output results.jsonl` / `--dry-run`: stream JSONL to a file or print the full JSONL report.
+
+To isolate the attention backend on a Mac running macOS 26.3 or later, run the triangle-attention and Pairformer block cases from this checkout.
+
+```sh
+uv run --extra mlx hpfbench --compare-attention-backends --tokens 256 384 512 --repeats 15 --output attention.jsonl
+```
+
 
 ## Architecture
 

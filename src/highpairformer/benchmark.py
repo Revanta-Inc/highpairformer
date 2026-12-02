@@ -28,7 +28,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, NotRequired, TypedDict, cast
 
 DEFAULT_ENDPOINT = "https://highpairformer.revanta.xyz/v1/benchmarks"
 SCHEMA_VERSION = 1
@@ -315,13 +315,22 @@ def _measure_case(
     }
 
 
+class _TimingStats(TypedDict):
+    median_ms: float
+    min_ms: float
+    p95_ms: float
+    peak_memory_mb: float
+    samples_ms: NotRequired[list[float]]
+
+
 def _measure_interleaved(
     fns: dict[str, Callable[[], Any]],
     *,
     warmup: int,
     repeats: int,
     measure_memory: set[str],
-) -> dict[str, dict[str, float]]:
+    paired: bool = False,
+) -> dict[str, _TimingStats]:
     """Interleave GPU contenders per repeat so thermal/clock drift affects all equally."""
     import mlx.core as mx
 
@@ -333,13 +342,18 @@ def _measure_interleaved(
 
     timings: dict[str, list[float]] = {name: [] for name in names}
     for idx in range(repeats):
-        shift = idx % len(names)
-        for name in names[shift:] + names[:shift]:
+        if paired:
+            # Keep the two GPU backends adjacent even when a reference is also requested.
+            order = names if idx % 2 == 0 else names[::-1]
+        else:
+            shift = idx % len(names)
+            order = names[shift:] + names[:shift]
+        for name in order:
             start = time.perf_counter()
             _evaluate(fns[name]())
             timings[name].append(1000.0 * (time.perf_counter() - start))
 
-    stats: dict[str, dict[str, float]] = {}
+    stats: dict[str, _TimingStats] = {}
     for name in names:
         peak_bytes = 0
         if name in measure_memory:
@@ -360,6 +374,8 @@ def _measure_interleaved(
             "p95_ms": round(sorted_t[p95_idx], 3),
             "peak_memory_mb": round(peak_bytes / (1024**2), 2),
         }
+        if paired:
+            stats[name]["samples_ms"] = timings[name]
     return stats
 
 
@@ -378,15 +394,18 @@ def _record_case(
     repeats: int,
     compare_cpu: bool,
     compare_reference: bool,
+    simd_fn: Callable[[], Any] | None = None,
 ) -> dict[str, Any]:
     import mlx.core as mx
 
     gpu_fns: dict[str, Callable[[], Any]] = {"metal": metal_fn}
-    mem_keys = {"metal"}
+    if simd_fn is not None:
+        gpu_fns["simd"] = simd_fn
     if compare_reference and ref_fn is not None:
         gpu_fns["ref"] = ref_fn
-        mem_keys.add("ref")
-    gpu_stats = _measure_interleaved(gpu_fns, warmup=warmup, repeats=repeats, measure_memory=mem_keys)
+    gpu_stats = _measure_interleaved(
+        gpu_fns, warmup=warmup, repeats=repeats, measure_memory=set(gpu_fns), paired=simd_fn is not None
+    )
     m_stats = gpu_stats["metal"]
     tflops = round(flops / (m_stats["median_ms"] * 1e9), 3) if m_stats["median_ms"] > 0 else 0.0
     entry: dict[str, Any] = {
@@ -399,6 +418,21 @@ def _record_case(
         **m_stats,
         "tflops": tflops,
     }
+    if simd_fn is not None:
+        simd = gpu_stats["simd"]
+        entry["simd"] = simd
+        pairs = zip(simd["samples_ms"], m_stats["samples_ms"], strict=True)
+        entry["paired_speedup_vs_simd"] = round(statistics.median(s / t for s, t in pairs), 3)
+        tensor_outputs = metal_fn()
+        mx.eval(*tensor_outputs)
+        simd_outputs = simd_fn()
+        names = ("out", "lse", "amax") if op == "triangle_attention" else ("pair", "triangle_attention", "single")
+        differences = {}
+        for name, t, s in zip(names, tensor_outputs, simd_outputs, strict=True):
+            delta = cast(float, mx.max(mx.abs(t.astype(mx.float32) - s.astype(mx.float32))).item())
+            differences[name] = delta if math.isfinite(delta) else None
+        entry["max_abs_diff_vs_simd"] = differences
+        del tensor_outputs, simd_outputs
     if "ref" in gpu_stats:
         r_stats = gpu_stats["ref"]
         entry["reference_median_ms"] = r_stats["median_ms"]
@@ -418,6 +452,17 @@ def _record_case(
     return entry
 
 
+def _check_attention_comparison(dtypes: list[str]) -> None:
+    if "fp16" not in dtypes:
+        raise ValueError("--compare-attention-backends requires fp16 in --dtypes")
+    if sys.platform == "darwin":
+        from highpairformer.mlx._tensorops import supported_os
+
+        if supported_os():
+            return
+    raise ValueError("--compare-attention-backends requires macOS 26.3 or later")
+
+
 def run_benchmarks(
     *,
     tokens: list[int],
@@ -427,6 +472,7 @@ def run_benchmarks(
     warmup: int,
     compare_cpu: bool = True,
     compare_reference: bool = True,
+    compare_attention_backends: bool = False,
     on_result: Callable[[dict[str, Any]], None] | None = None,
     quiet: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -440,22 +486,59 @@ def run_benchmarks(
         triangle_attention,
         triangle_multiplicative_update,
     )
-    from highpairformer.mlx._tensorops import supported_os
+    from highpairformer.mlx.triattn import _attention_tile, _tensorops_forward, _use_tensorops
 
     if not available():
         raise RuntimeError("highpairformer benchmark requires an active Apple Silicon Metal GPU")
+    if compare_attention_backends:
+        _check_attention_comparison(dtypes)
 
     mx.random.seed(42)
     results: list[dict[str, Any]] = []
     pairformer_block_ms: dict[str, dict[str, dict[str, float]]] = {}
 
+    def _tile_params(
+        q: mx.array, k: mx.array, v: mx.array, bias: mx.array, mask: mx.array, layout: str, backends: tuple[str, ...]
+    ) -> dict[str, Any]:
+        width = q.shape[-1]
+        axis = 2 if layout == "BNSHD" else 3
+        sq, sk = q.shape[axis], k.shape[axis]
+        tiles = {}
+        for name in backends:
+            tile = _attention_tile(width, q.dtype, tensorops=name == "tensorops")
+            info = tile._asdict()
+            if name == "tensorops":
+                info["full_tiles"] = tile.full_tiles(width, sq, sk)
+                if compare_attention_backends:
+                    flags = _tensorops_forward(
+                        q, k, v, bias[:, 0], (mask != 0).reshape(*q.shape[:2], sk), mx.array(width**-0.5, mx.float32),
+                        sequence_major=layout == "BNSHD", has_mask=True, probe=True,
+                    )[0].tolist()
+                    msl, direct, map_max, map_rescale, stage_qk, stage_v = cast(list[int], flags)
+                    info.update(
+                        msl_version=msl,
+                        probabilities_in_registers=bool(direct),
+                        row_max_in_registers=bool(map_max),
+                        rescale_in_registers=bool(map_rescale),
+                        stages_qk_inputs=bool(stage_qk),
+                        stages_v_input=bool(stage_v),
+                    )
+            tiles[name] = info
+        return tiles
+
     if not quiet:
-        cols = [f"{'op':30s}", f"{'variant':18s}", f"{'dtype':8s}", f"{'N':>4s}", f"{'metal ms':>9s}"]
+        cols = [f"{'op':30s}", f"{'variant':18s}", f"{'dtype':8s}", f"{'N':>4s}"]
+        if compare_attention_backends:
+            cols.extend([f"{'SIMD ms':>9s}", f"{'TensorOps ms':>12s}", f"{'SIMD/TO':>8s}"])
+        else:
+            cols.append(f"{'metal ms':>9s}")
         if compare_reference:
             cols.extend([f"{'ref ms':>9s}", f"{'vs ref':>8s}"])
         if compare_cpu:
             cols.extend([f"{'cpu ms':>9s}", f"{'vs cpu':>8s}"])
         cols.extend([f"{'TFLOPS':>7s}", f"{'MiB':>7s}"])
+        if compare_attention_backends:
+            cols.append("attention tiles (Q/SG x K x SG/group)")
         header = " ".join(cols)
         print(header)
         print("-" * len(header))
@@ -471,8 +554,17 @@ def run_benchmarks(
             f"{rec['variant']:18s}",
             f"{rec['dtype']:8s}",
             f"{rec['tokens']:4d}",
-            f"{rec['median_ms']:9.2f}",
         ]
+        if compare_attention_backends:
+            if "simd" in rec:
+                parts.extend([
+                    f"{rec['simd']['median_ms']:9.2f}", f"{rec['median_ms']:12.2f}",
+                    f"{rec['paired_speedup_vs_simd']:7.2f}x",
+                ])
+            else:
+                parts.extend([f"{rec['median_ms']:9.2f}", f"{'—':>12s}", f"{'—':>8s}"])
+        else:
+            parts.append(f"{rec['median_ms']:9.2f}")
         if compare_reference:
             rms = rec.get("reference_median_ms")
             rspd = rec.get("speedup_vs_reference")
@@ -484,14 +576,20 @@ def run_benchmarks(
             parts.append(f"{cms:9.2f}" if isinstance(cms, (int, float)) else f"{'—':>9s}")
             parts.append(f"{cspd:7.2f}x" if isinstance(cspd, (int, float)) else f"{'—':>8s}")
         parts.extend([f"{rec['tflops']:7.2f}", f"{rec['peak_memory_mb']:7.1f}"])
+        if compare_attention_backends:
+            for name, tile in rec["params"]["attention_tiles"].items():
+                q, k, groups = tile["queries_per_simdgroup"], tile["keys_per_tile"], tile["simdgroups_per_threadgroup"]
+                parts.append(f"{name}={q}x{k}x{groups}")
         print(" ".join(parts), flush=True)
 
     for dtype_name in dtypes:
         dtype = getattr(mx, MLX_DTYPES[dtype_name])
         pairformer_block_ms[dtype_name] = {}
-        has_nax = hasattr(mx.metal, "is_nax_available") and bool(mx.metal.is_nax_available())
-        use_nax = dtype != mx.float32 and supported_os() and has_nax
-        attn_backend = "metal_tensorops" if use_nax else "metal_simd"
+        paired = compare_attention_backends and dtype == mx.float16
+        tensorops = _use_tensorops(dtype, "tensorops" if paired else "auto")
+        attention = "tensorops" if tensorops else "simd"
+        attn_backend = f"metal_{attention}"
+        attention_backends = (attention, "simd") if paired else (attention,)
         trimul_backend = "metal_fused_fp16" if dtype == mx.float16 else "metal_pack"
         swiglu_backend = "metal_fused_fp16" if dtype == mx.float16 else "metal_gate"
 
@@ -514,9 +612,13 @@ def run_benchmarks(
                         backend=attn_backend,
                         dtype_name=dtype_name,
                         tokens=n,
-                        params={"heads": heads, "head_width": head_width, "layout": layout, "masked": True},
+                        params={
+                            "heads": heads, "head_width": head_width, "layout": layout, "masked": True,
+                            "attention_tiles": _tile_params(q, k, v, bias, mask, layout, attention_backends),
+                        },
                         flops=4.0 * (n**3) * heads * head_width,
-                        metal_fn=partial(fn, fallback=False),
+                        metal_fn=partial(fn, fallback=False, backend=attention),
+                        simd_fn=partial(fn, fallback=False, backend="simd") if paired else None,
                         ref_fn=partial(fn, fallback=True),
                         warmup=warmup,
                         repeats=repeats,
@@ -526,140 +628,143 @@ def run_benchmarks(
                 )
                 del q, k, v, bias
 
-            # 2. Biased Attention (single-stream, diffusion token transformer, MSA attention)
-            for variant, s_heads, s_dim in BIASED_ATTN_PROFILES:
-                qs, ks, vs = (mx.random.normal((1, n, s_heads, s_dim), dtype=dtype) for _ in range(3))
-                bs = mx.random.normal((1, s_heads, n, n), dtype=mx.float32)
-                ms = (mx.random.uniform(shape=(1, 1, 1, n)) > 0.1).astype(mx.float32)
-                mx.eval(qs, ks, vs, bs, ms)
-                biased_fn = partial(biased_attention, qs, ks, vs, bs, ms)
-                _emit(
-                    _record_case(
-                        op="biased_attention",
-                        variant=variant,
-                        backend="metal_simd",
-                        dtype_name=dtype_name,
-                        tokens=n,
-                        params={"heads": s_heads, "head_width": s_dim, "masked": True},
-                        flops=4.0 * (n**2) * s_heads * s_dim,
-                        metal_fn=partial(biased_fn, fallback=False),
-                        ref_fn=partial(biased_fn, fallback=True),
-                        warmup=warmup,
-                        repeats=repeats,
-                        compare_cpu=compare_cpu,
-                        compare_reference=compare_reference,
-                    )
-                )
-                del qs, ks, vs, bs, ms
-
-            # 3. Triangle Multiplicative Update & SwiGLU across real pair widths (64, 128, 256)
-            for c in pair_widths:
-                x = mx.random.normal((n, n, c), dtype=dtype)
-                nw_in, nb_in = mx.ones((c,), mx.float32), mx.zeros((c,), mx.float32)
-                nw_out, nb_out = mx.ones((c,), mx.float32), mx.zeros((c,), mx.float32)
-                wp_in = mx.random.normal((2 * c, c), dtype=dtype) * (c**-0.5)
-                wg_in = mx.random.normal((2 * c, c), dtype=dtype) * (c**-0.5)
-                wp_out = mx.random.normal((c, c), dtype=dtype) * (c**-0.5)
-                wg_out = mx.random.normal((c, c), dtype=dtype) * (c**-0.5)
-                mx.eval(x, nw_in, nb_in, nw_out, nb_out, wp_in, wg_in, wp_out, wg_out)
-
-                trimul_flops = 12.0 * (n**2) * (c**2) + 2.0 * (n**3) * c
-                for direction in ("outgoing", "incoming"):
-                    tm_fn = partial(
-                        triangle_multiplicative_update,
-                        x,
-                        direction=direction,
-                        mask=pair_mask,
-                        norm_in_weight=nw_in,
-                        norm_in_bias=nb_in,
-                        p_in_weight=wp_in,
-                        g_in_weight=wg_in,
-                        norm_out_weight=nw_out,
-                        norm_out_bias=nb_out,
-                        p_out_weight=wp_out,
-                        g_out_weight=wg_out,
-                        residual=True,
-                    )
+            if not compare_attention_backends:
+                # 2. Biased Attention (single-stream, diffusion token transformer, MSA attention)
+                for variant, s_heads, s_dim in BIASED_ATTN_PROFILES:
+                    qs, ks, vs = (mx.random.normal((1, n, s_heads, s_dim), dtype=dtype) for _ in range(3))
+                    bs = mx.random.normal((1, s_heads, n, n), dtype=mx.float32)
+                    ms = (mx.random.uniform(shape=(1, 1, 1, n)) > 0.1).astype(mx.float32)
+                    mx.eval(qs, ks, vs, bs, ms)
+                    biased_fn = partial(biased_attention, qs, ks, vs, bs, ms)
                     _emit(
                         _record_case(
-                            op="triangle_multiplicative_update",
-                            variant=f"{direction}_c{c}",
-                            backend=trimul_backend,
+                            op="biased_attention",
+                            variant=variant,
+                            backend="metal_simd",
                             dtype_name=dtype_name,
                             tokens=n,
-                            params={"pair_width": c, "direction": direction, "residual": True, "masked": True},
-                            flops=trimul_flops,
-                            metal_fn=partial(tm_fn, fallback=False),
-                            ref_fn=partial(tm_fn, fallback=True),
+                            params={"heads": s_heads, "head_width": s_dim, "masked": True},
+                            flops=4.0 * (n**2) * s_heads * s_dim,
+                            metal_fn=partial(biased_fn, fallback=False),
+                            ref_fn=partial(biased_fn, fallback=True),
                             warmup=warmup,
                             repeats=repeats,
                             compare_cpu=compare_cpu,
                             compare_reference=compare_reference,
                         )
                     )
+                    del qs, ks, vs, bs, ms
 
-                hidden = 4 * c
-                upd = mx.random.normal((n, n, c), dtype=dtype)
-                w12 = mx.random.normal((2 * hidden, c), dtype=dtype) * (c**-0.5)
-                w3 = mx.random.normal((c, hidden), dtype=dtype) * (hidden**-0.5)
-                mx.eval(upd, w12, w3)
-                sg_fn = partial(
-                    swiglu_transition,
-                    x,
-                    nw_in,
-                    nb_in,
-                    w12,
-                    w3,
-                    residual=True,
-                    update=upd,
-                    matmul_dtype=dtype,
+                # 3. Triangle Multiplicative Update & SwiGLU across real pair widths (64, 128, 256)
+                for c in pair_widths:
+                    x = mx.random.normal((n, n, c), dtype=dtype)
+                    nw_in, nb_in = mx.ones((c,), mx.float32), mx.zeros((c,), mx.float32)
+                    nw_out, nb_out = mx.ones((c,), mx.float32), mx.zeros((c,), mx.float32)
+                    wp_in = mx.random.normal((2 * c, c), dtype=dtype) * (c**-0.5)
+                    wg_in = mx.random.normal((2 * c, c), dtype=dtype) * (c**-0.5)
+                    wp_out = mx.random.normal((c, c), dtype=dtype) * (c**-0.5)
+                    wg_out = mx.random.normal((c, c), dtype=dtype) * (c**-0.5)
+                    mx.eval(x, nw_in, nb_in, nw_out, nb_out, wp_in, wg_in, wp_out, wg_out)
+
+                    trimul_flops = 12.0 * (n**2) * (c**2) + 2.0 * (n**3) * c
+                    for direction in ("outgoing", "incoming"):
+                        tm_fn = partial(
+                            triangle_multiplicative_update,
+                            x,
+                            direction=direction,
+                            mask=pair_mask,
+                            norm_in_weight=nw_in,
+                            norm_in_bias=nb_in,
+                            p_in_weight=wp_in,
+                            g_in_weight=wg_in,
+                            norm_out_weight=nw_out,
+                            norm_out_bias=nb_out,
+                            p_out_weight=wp_out,
+                            g_out_weight=wg_out,
+                            residual=True,
+                        )
+                        _emit(
+                            _record_case(
+                                op="triangle_multiplicative_update",
+                                variant=f"{direction}_c{c}",
+                                backend=trimul_backend,
+                                dtype_name=dtype_name,
+                                tokens=n,
+                                params={"pair_width": c, "direction": direction, "residual": True, "masked": True},
+                                flops=trimul_flops,
+                                metal_fn=partial(tm_fn, fallback=False),
+                                ref_fn=partial(tm_fn, fallback=True),
+                                warmup=warmup,
+                                repeats=repeats,
+                                compare_cpu=compare_cpu,
+                                compare_reference=compare_reference,
+                            )
+                        )
+
+                    hidden = 4 * c
+                    upd = mx.random.normal((n, n, c), dtype=dtype)
+                    w12 = mx.random.normal((2 * hidden, c), dtype=dtype) * (c**-0.5)
+                    w3 = mx.random.normal((c, hidden), dtype=dtype) * (hidden**-0.5)
+                    mx.eval(upd, w12, w3)
+                    sg_fn = partial(
+                        swiglu_transition,
+                        x,
+                        nw_in,
+                        nb_in,
+                        w12,
+                        w3,
+                        residual=True,
+                        update=upd,
+                        matmul_dtype=dtype,
+                    )
+                    _emit(
+                        _record_case(
+                            op="swiglu_transition",
+                            variant=f"pair_c{c}_4x",
+                            backend=swiglu_backend,
+                            dtype_name=dtype_name,
+                            tokens=n,
+                            params={"pair_width": c, "hidden_width": hidden, "residual": True, "has_update": True},
+                            flops=6.0 * (n**2) * c * hidden,
+                            metal_fn=partial(sg_fn, fallback=False),
+                            ref_fn=partial(sg_fn, fallback=True),
+                            warmup=warmup,
+                            repeats=repeats,
+                            compare_cpu=compare_cpu,
+                            compare_reference=compare_reference,
+                        )
+                    )
+                    del x, nw_in, nb_in, nw_out, nb_out, wp_in, wg_in, wp_out, wg_out, upd, w12, w3
+
+                # 4. Single-stream SwiGLU transition (Boltz-2 / AF3 / ESMFold2 c_s=384, 4x)
+                cs, hs = 384, 1536
+                xs = mx.random.normal((n, cs), dtype=dtype)
+                us = mx.random.normal((n, cs), dtype=dtype)
+                nws, nbs = mx.ones((cs,), mx.float32), mx.zeros((cs,), mx.float32)
+                w12s = mx.random.normal((2 * hs, cs), dtype=dtype) * (cs**-0.5)
+                w3s = mx.random.normal((cs, hs), dtype=dtype) * (hs**-0.5)
+                mx.eval(xs, us, nws, nbs, w12s, w3s)
+                sgs_fn = partial(
+                    swiglu_transition, xs, nws, nbs, w12s, w3s, residual=True, update=us, matmul_dtype=dtype
                 )
                 _emit(
                     _record_case(
                         op="swiglu_transition",
-                        variant=f"pair_c{c}_4x",
+                        variant="single_c384_4x",
                         backend=swiglu_backend,
                         dtype_name=dtype_name,
                         tokens=n,
-                        params={"pair_width": c, "hidden_width": hidden, "residual": True, "has_update": True},
-                        flops=6.0 * (n**2) * c * hidden,
-                        metal_fn=partial(sg_fn, fallback=False),
-                        ref_fn=partial(sg_fn, fallback=True),
+                        params={"width": cs, "hidden_width": hs, "residual": True, "has_update": True},
+                        flops=6.0 * n * cs * hs,
+                        metal_fn=partial(sgs_fn, fallback=False),
+                        ref_fn=partial(sgs_fn, fallback=True),
                         warmup=warmup,
                         repeats=repeats,
                         compare_cpu=compare_cpu,
                         compare_reference=compare_reference,
                     )
                 )
-                del x, nw_in, nb_in, nw_out, nb_out, wp_in, wg_in, wp_out, wg_out, upd, w12, w3
-
-            # 4. Single-stream SwiGLU transition (Boltz-2 / AF3 / ESMFold2 c_s=384, 4x)
-            cs, hs = 384, 1536
-            xs = mx.random.normal((n, cs), dtype=dtype)
-            us = mx.random.normal((n, cs), dtype=dtype)
-            nws, nbs = mx.ones((cs,), mx.float32), mx.zeros((cs,), mx.float32)
-            w12s = mx.random.normal((2 * hs, cs), dtype=dtype) * (cs**-0.5)
-            w3s = mx.random.normal((cs, hs), dtype=dtype) * (hs**-0.5)
-            mx.eval(xs, us, nws, nbs, w12s, w3s)
-            sgs_fn = partial(swiglu_transition, xs, nws, nbs, w12s, w3s, residual=True, update=us, matmul_dtype=dtype)
-            _emit(
-                _record_case(
-                    op="swiglu_transition",
-                    variant="single_c384_4x",
-                    backend=swiglu_backend,
-                    dtype_name=dtype_name,
-                    tokens=n,
-                    params={"width": cs, "hidden_width": hs, "residual": True, "has_update": True},
-                    flops=6.0 * n * cs * hs,
-                    metal_fn=partial(sgs_fn, fallback=False),
-                    ref_fn=partial(sgs_fn, fallback=True),
-                    warmup=warmup,
-                    repeats=repeats,
-                    compare_cpu=compare_cpu,
-                    compare_reference=compare_reference,
-                )
-            )
-            del xs, us, nws, nbs, w12s, w3s
+                del xs, us, nws, nbs, w12s, w3s
 
             # 5. Headline full Pairformer blocks (Boltz-2/AF3 c_z=128 & ESMFold2/Protenix c_z=256)
             for preset in PAIRFORMER_PRESETS:
@@ -690,6 +795,7 @@ def run_benchmarks(
                 def _block(
                     *,
                     fb: bool,
+                    backend: str = "auto",
                     z0: mx.array = z,
                     pm: mx.array = pair_mask,
                     q0: mx.array = q,
@@ -724,8 +830,8 @@ def run_benchmarks(
                         norm_out_weight=nw0, norm_out_bias=nb0, p_out_weight=wpo0, g_out_weight=wgo0,
                         residual=True, fallback=fb,
                     )
-                    a1, _, _ = triangle_attention(q0, k0, v0, bp0, am0, layout="BNSHD", fallback=fb)
-                    a2, _, _ = triangle_attention(q0, k0, v0, bp0, am0, layout="BNSHD", fallback=fb)
+                    a1, _, _ = triangle_attention(q0, k0, v0, bp0, am0, layout="BNSHD", fallback=fb, backend=backend)
+                    a2, _, _ = triangle_attention(q0, k0, v0, bp0, am0, layout="BNSHD", fallback=fb, backend=backend)
                     z3 = swiglu_transition(z2, nw0, nb0, w120, w30, residual=True, matmul_dtype=dt, fallback=fb)
                     s1 = biased_attention(qs0, ks0, vs0, bs0, ms0, fallback=fb)
                     return z3, a1 + a2, s1
@@ -749,9 +855,11 @@ def run_benchmarks(
                         "single_heads": sh,
                         "single_head_width": sd,
                         "hidden_width": hid,
+                        "attention_tiles": _tile_params(q, k, v, b_pair, mask, "BNSHD", attention_backends),
                     },
                     flops=block_flops,
-                    metal_fn=partial(_block, fb=False),
+                    metal_fn=partial(_block, fb=False, backend=attention),
+                    simd_fn=partial(_block, fb=False, backend="simd") if paired else None,
                     ref_fn=partial(_block, fb=True),
                     warmup=warmup,
                     repeats=repeats,
@@ -809,15 +917,25 @@ def build_payload(
     except Exception:
         pass
 
+    package: dict[str, Any] = {
+        "name": "highpairformer",
+        "version": _package_version(),
+        "mlx_version": mlx_version,
+        "python_version": platform.python_version(),
+    }
+    if config.get("compare_attention_backends"):
+        from highpairformer.kernels.metal._shaders import ATTENTION
+        from highpairformer.mlx import _tensorops
+
+        package["attention_shader_sha256"] = {
+            "simd": hashlib.sha256(ATTENTION.encode()).hexdigest(),
+            "tensorops": hashlib.sha256((_tensorops._HEADER + _tensorops._SOURCE).encode()).hexdigest(),
+        }
+
     return {
         "schema_version": SCHEMA_VERSION,
         "timestamp_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "package": {
-            "name": "highpairformer",
-            "version": _package_version(),
-            "mlx_version": mlx_version,
-            "python_version": platform.python_version(),
-        },
+        "package": package,
         "system": system_info,
         "config": config,
         "results": results,
@@ -909,9 +1027,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--warmup", type=int, default=None, help="Warmup iterations (default: 2; --quick: 1)")
     parser.add_argument("--quick", action="store_true", help="Use smaller defaults (N=128,256, c_z=128)")
     parser.add_argument(
+        "--compare-attention-backends",
+        action="store_true",
+        help="Interleave FP16 SIMD and TensorOps on triangle attention and Pairformer blocks. FP32 uses SIMD.",
+    )
+    parser.add_argument(
         "--compare",
-        default="reference",
-        help="Comma-separated baselines to compare against: reference, cpu, or none (default: reference)",
+        help="Comma-separated reference, cpu, or none (default: reference, or none with --compare-attention-backends)",
     )
     parser.add_argument("--endpoint", default=DEFAULT_ENDPOINT, help="Benchmark submission URL")
     parser.add_argument(
@@ -933,8 +1055,11 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("token lengths, pair widths, and repeat count must be positive")
     if args.warmup < 0:
         parser.error("warmup iterations must be non-negative")
+    compare = args.compare if args.compare is not None else ("none" if args.compare_attention_backends else "reference")
     try:
-        compare_reference, compare_cpu = parse_compare(args.compare)
+        if args.compare_attention_backends:
+            _check_attention_comparison(args.dtypes)
+        compare_reference, compare_cpu = parse_compare(compare)
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -964,6 +1089,7 @@ def main(argv: list[str] | None = None) -> int:
         "warmup": args.warmup,
         "compare_cpu": compare_cpu,
         "compare_reference": compare_reference,
+        "compare_attention_backends": args.compare_attention_backends,
     }
     meta_payload = build_payload(system_info=system_info, config=config, results=[], summary={})
     meta_line = payload_to_jsonl_lines(meta_payload)[0]
@@ -992,6 +1118,7 @@ def main(argv: list[str] | None = None) -> int:
             warmup=args.warmup,
             compare_cpu=compare_cpu,
             compare_reference=compare_reference,
+            compare_attention_backends=args.compare_attention_backends,
             on_result=_stream_result if (out_fh is not None or args.jsonl) else None,
             quiet=args.jsonl,
         )

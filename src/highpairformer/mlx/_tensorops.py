@@ -12,14 +12,22 @@ _HEADER = """
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
 
-template <typename T>
+template <bool FullTiles, int Width, int Rows, typename T>
 auto input_tile(const device T* ptr, int width, int rows, int row_stride) {
     // TensorOps requires an unqualified element type. These tensors are read-only operands.
-    return tensor(
-        const_cast<device T*>(ptr),
-        dextents<int, 2>{width, rows},
-        array<int, 2>{1, row_stride}
-    );
+    if constexpr (FullTiles) {
+        return tensor(const_cast<device T*>(ptr), extents<int, Width, Rows>{}, array<int, 2>{1, row_stride});
+    } else {
+        return tensor(const_cast<device T*>(ptr), dextents<int, 2>{width, rows}, array<int, 2>{1, row_stride});
+    }
+}
+
+template <typename Tile, typename RowReduction>
+float row_value(thread Tile& tile, uint i, thread RowReduction& rows, threadgroup const float* stored, bool mapped) {
+#if __METAL_VERSION__ >= 410
+    if (mapped) return *rows.map_iterator(tile.get_iterator(i));
+#endif
+    return stored[tile.get_multidimensional_index(i)[1]];
 }
 
 template <int Width, int Rows, typename T>
@@ -54,7 +62,7 @@ _SOURCE = """
     const bool stage_qk = q_strides[4] != 1 || k_strides[4] != 1 ||
         q_strides[seq_axis] < width || k_strides[seq_axis] < width;
     const bool stage_v = v_strides[4] != 1 || v_strides[seq_axis] < width;
-    const auto query = input_tile(query_ptr, width, query_count, int(q_strides[seq_axis]));
+    auto query = input_tile<FullTiles, DP, BQ>(query_ptr, width, query_count, int(q_strides[seq_axis]));
     const long bias_base = batch * bias_strides[0] + head * bias_strides[1];
     const long keep_base = HasMask ? batch * keep_strides[0] + row * keep_strides[1] : 0;
 
@@ -65,11 +73,12 @@ _SOURCE = """
     matmul2d<qk_desc, execution_simdgroup> qk;
     matmul2d<pv_desc, execution_simdgroup> pv;
 
-    using InputTile = remove_addrspace_t<decltype(input_tile(k, 0, 0, 1))>;
+    using QueryTile = remove_addrspace_t<decltype(query)>;
+    using KVTile = remove_addrspace_t<decltype(input_tile<FullTiles, DP, BK>(k, 0, 0, 1))>;
     using ProbabilityTile = decltype(pv.template get_left_input_cooperative_tensor<T, T, float>());
-    auto scores = qk.template get_destination_cooperative_tensor<InputTile, InputTile, float>();
+    auto scores = qk.template get_destination_cooperative_tensor<QueryTile, KVTile, float>();
 #if __METAL_VERSION__ >= 410
-    auto rounded = qk.template get_destination_cooperative_tensor<InputTile, InputTile, T>();
+    auto rounded = qk.template get_destination_cooperative_tensor<QueryTile, KVTile, T>();
     bool same_coordinates = scores.get_capacity() == rounded.get_capacity();
     #pragma clang loop unroll(full)
     for (uint i = 0; i < rounded.get_capacity(); ++i) {
@@ -83,15 +92,34 @@ _SOURCE = """
         same_coordinates &= a[0] == b[0] && a[1] == b[1];
     }
     const bool direct = simd_all(same_coordinates) && pv.template is_compatible_as_left_input<T, T, float>(rounded);
+#else
+    constexpr bool direct = false;
 #endif
-    auto tile_max = qk.template get_row_reduction_destination_cooperative_tensor<InputTile, InputTile, float>();
+    auto tile_max = qk.template get_row_reduction_destination_cooperative_tensor<QueryTile, KVTile, float>();
     auto tile_sum = tile_max;
     auto row_max = tile_max;
     auto row_sum = tile_max;
     auto rescale = tile_max;
     auto output = pv.template get_destination_cooperative_tensor<
-        remove_addrspace_t<ProbabilityTile>, InputTile, float
+        remove_addrspace_t<ProbabilityTile>, KVTile, float
     >();
+#if __METAL_VERSION__ >= 410
+    // A reduction can be read in registers when its row lives in the same lane as the tile element.
+    const bool map_max = simd_all(is_iterator_compatible(scores, row_max));
+    const bool map_rescale = simd_all(is_iterator_compatible(output, rescale));
+#else
+    constexpr bool map_max = false, map_rescale = false;
+#endif
+#ifdef HPF_TENSOROPS_LAYOUT_PROBE
+    if (group == 0 && lane == 0) {
+        layout_info[0] = __METAL_VERSION__;
+        layout_info[1] = direct;
+        layout_info[2] = map_max;
+        layout_info[3] = map_rescale;
+        layout_info[4] = stage_qk;
+        layout_info[5] = stage_v;
+    }
+#else
     #pragma clang loop unroll(full)
     for (uint i = 0; i < row_max.get_capacity(); ++i) {
         if (row_max.is_valid_element(i)) {
@@ -106,7 +134,7 @@ _SOURCE = """
     // Each SIMD group owns an independent set of rows and scratch storage.
     threadgroup float row_storage[Groups][2][BQ];
     union Scratch {
-        float probability[BQ * BK];
+        T probability[BQ * BK];
         T operands[(BQ + BK) * DP];
     };
     threadgroup Scratch scratch[Groups];
@@ -120,8 +148,8 @@ _SOURCE = """
         const int key_count = min(BK, sk - block);
         const device T* key_ptr = k + k_base + block * k_strides[seq_axis];
         const device T* value_ptr = v + v_base + block * v_strides[seq_axis];
-        auto key = input_tile(key_ptr, width, key_count, int(k_strides[seq_axis]));
-        auto value = input_tile(value_ptr, width, key_count, int(v_strides[seq_axis]));
+        auto key = input_tile<FullTiles, DP, BK>(key_ptr, width, key_count, int(k_strides[seq_axis]));
+        auto value = input_tile<FullTiles, DP, BK>(value_ptr, width, key_count, int(v_strides[seq_axis]));
         if (stage_qk) {
             // TensorOps requires a contiguous feature axis. Pack only these tiles for stepped views.
             auto q_tile = scratch[group].operands;
@@ -137,17 +165,28 @@ _SOURCE = """
             qk.run(query, key, scores);
         }
 
+        // Every query in this tile uses the same key mask. Load each key once per SIMD group.
+        constexpr uint mask_words = (BK + 31) / 32;
+        uint keep_bits[mask_words];
+        if constexpr (HasMask) {
+            #pragma clang loop unroll(full)
+            for (uint w = 0; w < mask_words; ++w) {
+                int col = int(w * 32 + lane);
+                bool kept = col < key_count && keep[keep_base + (block + col) * keep_strides[2]];
+                keep_bits[w] = simd_or(kept ? (1u << lane) : 0u);
+            }
+        }
         bool lane_nan = false;
         #pragma clang loop unroll(full)
         for (uint i = 0; i < scores.get_capacity(); ++i) {
             if (!scores.is_valid_element(i)) continue;
             const auto xy = scores.get_multidimensional_index(i);
             const int s = first_query + xy[1], key_index = block + xy[0];
-            if (s >= sq || key_index >= sk) {
+            if (!FullTiles && (s >= sq || key_index >= sk)) {
                 scores[i] = -INFINITY;
                 continue;
             }
-            const bool masked = HasMask && !keep[keep_base + key_index * keep_strides[2]];
+            const bool masked = HasMask && !(keep_bits[xy[0] / 32] & (1u << (xy[0] % 32)));
             const float b = bias[bias_base + s * bias_strides[2] + key_index * bias_strides[3]];
             scores[i] = masked ? -1e9f : fma(scores[i], scale, b);
             lane_nan |= isnan(scores[i]);
@@ -171,23 +210,26 @@ _SOURCE = """
                 row_max[i] = next;
             }
         }
-        row_max.store(maxima);
-        rescale.store(factors);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (!map_max) row_max.store(maxima);
+        if (!map_rescale) rescale.store(factors);
+        if (!map_max || !map_rescale) simdgroup_barrier(mem_flags::mem_threadgroup);
         #pragma clang loop unroll(full)
         for (uint i = 0; i < scores.get_capacity(); ++i) {
             if (!scores.is_valid_element(i)) continue;
             const auto xy = scores.get_multidimensional_index(i);
-            float top = row_storage[group][0][xy[1]];
-            scores[i] = xy[0] < key_count && top != -INFINITY ? exp(scores[i] - top) : 0.0f;
+            float top = row_value(scores, i, row_max, row_storage[group][0], map_max);
+            scores[i] = (FullTiles || xy[0] < key_count) && top != -INFINITY ? exp(scores[i] - top) : 0.0f;
+            if (!direct) scratch[group].probability[xy[1] * BK + xy[0]] = T(scores[i]);
         }
         reduce_rows(scores, tile_sum, reduction_operation::sum, 0.0f);
         #pragma clang loop unroll(full)
         for (uint i = 0; i < row_sum.get_capacity(); ++i)
             if (row_sum.is_valid_element(i)) row_sum[i] = row_sum[i] * rescale[i] + tile_sum[i];
         #pragma clang loop unroll(full)
-        for (uint i = 0; i < output.get_capacity(); ++i)
-            if (output.is_valid_element(i)) output[i] *= row_storage[group][1][output.get_multidimensional_index(i)[1]];
+        for (uint i = 0; i < output.get_capacity(); ++i) {
+            if (output.is_valid_element(i))
+                output[i] *= row_value(output, i, rescale, row_storage[group][1], map_rescale);
+        }
 
         // Keep the softmax and its sum in float, then round for the native 16-bit PV multiply.
         auto weights = pv.template get_left_input_cooperative_tensor<T, T, float>();
@@ -200,14 +242,8 @@ _SOURCE = """
         } else
 #endif
         {
-            scores.store(probabilities);
             simdgroup_barrier(mem_flags::mem_threadgroup);
-            #pragma clang loop unroll(full)
-            for (uint i = 0; i < weights.get_capacity(); ++i) {
-                if (!weights.is_valid_element(i)) continue;
-                const auto xy = weights.get_multidimensional_index(i);
-                weights[i] = T(scratch[group].probability[xy[1] * BK + xy[0]]);
-            }
+            weights.load(probabilities);
         }
         if (stage_v) {
             simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -240,6 +276,7 @@ _SOURCE = """
         amax[index] = row_storage[group][0][lane];
         lse[index] = total == 0.0f ? NAN : amax[index] + log(total);
     }
+#endif
 """
 
 
@@ -251,12 +288,12 @@ def supported_os() -> bool:
 
 
 @cache
-def kernel() -> Callable:
+def kernel(*, probe: bool = False) -> Callable:
     op = mx.fast.metal_kernel(
-        name="hpf_tensorops_triangle_attention",
+        name="hpf_tensorops_layout_probe" if probe else "hpf_tensorops_triangle_attention",
         input_names=["q", "k", "v", "bias", "keep", "scale"],
-        output_names=["out", "lse", "amax"],
-        header=_HEADER,
+        output_names=["layout_info"] if probe else ["out", "lse", "amax"],
+        header=("#define HPF_TENSOROPS_LAYOUT_PROBE\n" if probe else "") + _HEADER,
         source=_SOURCE,
         ensure_row_contiguous=False,
     )
