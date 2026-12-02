@@ -8,7 +8,7 @@ import mlx.core as mx
 
 from highpairformer.kernels.metal._shaders import ATTENTION as _ATTENTION
 from highpairformer.mlx import _tensorops
-from highpairformer.mlx._metal import Unavailable, use_metal, with_transforms
+from highpairformer.mlx._metal import Unavailable, is_m1, use_metal, with_transforms
 
 
 @cache
@@ -40,7 +40,10 @@ def _simd_forward(
     dp = (q.shape[-1] + 7) // 8 * 8
     # Keep the query and K/V tiles within 32 KiB of threadgroup memory while
     # limiting BK=16 for DP>=48 in half/bfloat16 to avoid register spilling on M1.
-    if not stats and dp <= 48:
+    register_q = q.shape[-1] == 32 and is_m1()
+    if register_q:
+        bq, bk = (32, 16) if q.dtype == mx.float16 else (64, 32)
+    elif not stats and dp <= 48:
         bq, bk = (32, 16) if q.dtype == mx.bfloat16 and dp > 32 else (64, 32)
     elif dp <= 32:
         bq, bk = (64, 32) if q.dtype == mx.float32 else (32, 16)
@@ -66,6 +69,7 @@ def _simd_forward(
             ("BK", bk),
             ("SequenceMajor", sequence_major),
             ("HasMask", has_mask),
+            ("RegisterQ", register_q),
         ],
         grid=(threads * ((sq + bq - 1) // bq), batch * rows, heads),
         threadgroup=(threads, 1, 1),

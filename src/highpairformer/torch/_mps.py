@@ -48,6 +48,7 @@ def _compile_attention(
     sequence_major: bool,
     has_mask: bool,
     stats: bool,
+    register_q: bool,
 ) -> Any:
     header = "#define HPF_OUTPUT_ONLY 1\n" if not stats else ""
     extra_outputs = (
@@ -88,6 +89,7 @@ kernel void hpf_attention(
     constexpr uint BK = {bk};
     constexpr bool SequenceMajor = {_msl_bool(sequence_major)};
     constexpr bool HasMask = {_msl_bool(has_mask)};
+    constexpr bool RegisterQ = {_msl_bool(register_q)};
     const uint q_shape[5] = {{B, N, Q2, Q3, W}};
     const uint k_shape[5] = {{B, N, K2, K3, W}};
 {ATTENTION}
@@ -307,7 +309,11 @@ def mps_attention_forward(
     _, _, k2, k3, _ = k.shape
     sq, heads = (q2, q3) if sequence_major else (q3, q2)
     dp = (width + 7) // 8 * 8
-    if not stats and dp <= 48:
+    get_name = getattr(torch.backends.mps, "get_name", None)
+    register_q = width == 32 and get_name is not None and get_name().split()[:2] == ["Apple", "M1"]
+    if register_q:
+        bq, bk = (32, 16) if q.dtype == torch.float16 else (64, 32)
+    elif not stats and dp <= 48:
         bq, bk = (32, 16) if q.dtype == torch.bfloat16 and dp > 32 else (64, 32)
     elif dp <= 32:
         bq, bk = (64, 32) if q.dtype == torch.float32 else (32, 16)
@@ -328,7 +334,7 @@ def mps_attention_forward(
     group = (threads, 1, 1)
 
     out = torch.empty_like(q)
-    kernel = _compile_attention(_DTYPE_TO_MSL[q.dtype], dp, bq, bk, sequence_major, has_mask, stats)
+    kernel = _compile_attention(_DTYPE_TO_MSL[q.dtype], dp, bq, bk, sequence_major, has_mask, stats, register_q)
     if stats:
         stat_shape = (batch, rows, heads, sq, 1)
         lse = torch.empty(stat_shape, device=q.device, dtype=torch.float32)

@@ -10,6 +10,22 @@ from highpairformer.kernels.metal._shaders import NORMALIZE as _NORMALIZE
 from highpairformer.mlx._metal import with_transforms
 
 
+def adaptive_layer_norm(x: mx.array, scale: mx.array, shift: mx.array, *, eps: float = 1e-5) -> mx.array:
+    """Normalize the last axis of x, then apply broadcastable conditioning scale and shift.
+
+    The caller supplies the multiplicative scale, including any desired activation.
+    Keeping the affine operation in the MLX graph lets a compiled caller fuse it
+    with the operations that produce or consume the conditioning.
+    """
+    if x.ndim == 0 or not x.shape[-1]:
+        raise ValueError("adaptive_layer_norm requires a nonempty feature axis")
+    if mx.broadcast_shapes(x.shape, scale.shape, shift.shape) != x.shape:
+        raise ValueError(f"scale and shift must broadcast to the input shape {x.shape}")
+    if scale.shape == shift.shape == (x.shape[-1],) and x.dtype == scale.dtype == shift.dtype == mx.float32:
+        return mx.fast.layer_norm(x, scale, shift, eps)
+    return mx.fast.layer_norm(x, None, None, eps) * scale + shift
+
+
 @cache
 def _kernel() -> Callable:
     kernel = mx.fast.metal_kernel(
@@ -21,7 +37,7 @@ def _kernel() -> Callable:
     return cast(Callable, kernel)
 
 
-def _reference(
+def normalize_reference(
     x: mx.array,
     weight: mx.array,
     bias: mx.array,
@@ -65,4 +81,4 @@ def normalize(channel_first: bool, *, out_dtype: mx.Dtype = mx.float32) -> Calla
             output_dtypes=[out_dtype],
         )[0]
 
-    return with_transforms(metal, partial(_reference, channel_first=channel_first, out_dtype=out_dtype))
+    return with_transforms(metal, partial(normalize_reference, channel_first=channel_first, out_dtype=out_dtype))

@@ -75,6 +75,8 @@ import highpairformer.mlx as hp
 out, lse, amax = hp.triangle_attention(q, k, v, bias, mask=mask)
 ```
 
+`hp.adaptive_layer_norm(x, scale, shift)` normalizes the last axis and applies a conditioning scale and shift broadcastable to `x`. A denoiser can supply `mx.sigmoid(scale_logits)` for a sigmoid gate or `1 + delta` for residual scaling. The caller can pack the conditioning projections across layers and compose this operation with `hp.biased_attention`.
+
 ## Performance Tips: Native Layouts & Fusion
 
 While `highpairformer` defaults to `cuequivariance`-compatible shapes so existing models run as a drop-in replacement, using its native layouts and fused residual options avoids redundant memory traffic on Apple Silicon's unified memory:
@@ -95,9 +97,13 @@ While `highpairformer` defaults to `cuequivariance`-compatible shapes so existin
 
 ## Benchmarks
 
-![Median Boltz-2 prediction time on Apple M1 Max. PyTorch MPS vs. highpairformer.mlx in seconds. FP32 fresh CLI, 58.79 vs. 47.77. FP32 model resident, 40.30 vs. 27.46. BF16 mixed fresh CLI, 61.73 vs. 49.30. BF16 mixed model resident, 39.19 vs. 29.82.](docs/benchmarks/boltz2-mps.svg)
+![Median resident FP32 Boltz-2 trunk and diffusion time on Apple M1 Max. For GFP, PyTorch MPS took 36.37 seconds and the MLX adapter took 21.67 seconds. For pancreatic α-amylase, they took 173.75 and 74.19 seconds, respectively.](docs/benchmarks/boltz2-mps.svg)
 
-Both backends used `--accelerator mps` to predict one 238-residue GFP monomer without an MSA. The highpairformer variant ran triangle attention and multiplication in MLX. BF16 mixed precision used a local MPS override and kept diffusion sampling in FP32. Each bar shows the median of four timings, with backend order alternated between blocks. Resident timings use two repeats in each of two loaded-model sessions per backend. [Boltz-2 revision](https://github.com/Novel-Therapeutics/boltz-community/commit/d91963a31900df736accc2eaf6e722b8ebf9f586) · [Vega source](docs/benchmarks/boltz2-mps.vg.json)
+Both backends predicted single chains of GFP (238 residues) and mature human pancreatic α-amylase (496 residues, positions 16–511 of AMY2A). Each prediction used FP32, `--accelerator mps`, three recycles, 200 denoising steps, one diffusion sample, and an empty MSA. [GFP sequence](https://www.uniprot.org/uniprotkb/P42212/entry) · [α-amylase sequence](https://www.uniprot.org/uniprotkb/P04746/entry)
+
+Each bar shows median trunk plus diffusion time with the model and input already resident. Stage lengths average the two observations that determine the median. Each backend contributed four repeats for GFP and two for α-amylase. [Boltz-2 benchmark revision](https://github.com/Novel-Therapeutics/boltz-community/commit/d91963a31900df736accc2eaf6e722b8ebf9f586) · [Vega source and all 12 timings](docs/benchmarks/boltz2-mps.vg.json)
+
+The yellow bars measure the complete Boltz adapter. The trunk calls highpairformer's triangle operations. The diffusion token stack runs in MLX with packed projections and cached attention bias. On GFP, switching from native MLX primitives to highpairformer reduced the median token-stack call from 31.80 to 30.26 ms over 20 repeats. Across four matched seeds the full sampler took 15.20 s with native MLX and 15.28 s with highpairformer. Each won two pairs. [Boltz adapter](https://github.com/monken/boltz-community/tree/feat/highpairformer-mlx)
 
 ### Kernel benchmark suite
 

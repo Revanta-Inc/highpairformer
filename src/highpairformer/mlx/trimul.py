@@ -1,4 +1,4 @@
-"""Gated triangle multiplication with fused Metal FP16 and generic packing kernels."""
+"""Gated triangle multiplication with fused Metal projections and packing."""
 
 from collections.abc import Callable
 from functools import cache, partial
@@ -11,11 +11,12 @@ from highpairformer.kernels.metal._shaders import (
     LN_CHFIRST_HALF,
     LN_HALF,
     TRIMUL_BMM_FP16_TO_FP32,
+    TRIMUL_GATED_PROJECTION,
     TRIMUL_IN_PACK_FP16,
     TRIMUL_OUT_GATE_FP16,
 )
-from highpairformer.mlx._metal import use_metal, with_transforms
-from highpairformer.mlx._normalize import normalize
+from highpairformer.mlx._metal import is_m1, use_metal, with_transforms
+from highpairformer.mlx._normalize import normalize, normalize_reference
 
 _SIMD_HEADER = "#include <metal_simdgroup_matrix>\n"
 
@@ -261,8 +262,67 @@ def _pack_reference(
 
 
 @cache
-def _is_m1() -> bool:
-    return str(mx.device_info().get("architecture", "")).startswith("applegpu_g13")
+def _projection_kernel(pack: bool) -> Callable:
+    return cast(
+        Callable,
+        mx.fast.metal_kernel(
+            name="hpf_trimul_project_pack" if pack else "hpf_trimul_norm_project",
+            input_names=["x", "wp", "wg"] + (["mask"] if pack else ["mixed", "nw", "nb", "eps"]),
+            output_names=["out"],
+            header=("#define HPF_PACK_INPUT 1\n" if pack else "") + _SIMD_HEADER,
+            source=TRIMUL_GATED_PROJECTION,
+        ),
+    )
+
+
+@cache
+def _project_pack(dtype: mx.Dtype, has_mask: bool) -> Callable:
+    def metal(x: mx.array, wp: mx.array, wg: mx.array, mask: mx.array) -> mx.array:
+        batch, positions, c = x.shape
+        return _projection_kernel(True)(
+            inputs=[x, wp.T, wg.T, mask],
+            template=[("C", c), ("T", dtype), ("HasMask", has_mask)],
+            grid=(128 * (2 * c // 32), (positions + 63) // 64, batch),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(batch, 2 * c, positions)],
+            output_dtypes=[dtype],
+        )[0]
+
+    def reference(x: mx.array, wp: mx.array, wg: mx.array, mask: mx.array) -> mx.array:
+        xf = x.astype(mx.float32)
+        values = (xf @ wp.T) * mx.sigmoid(xf @ wg.T)
+        if has_mask:
+            values = values * mask[..., None]
+        return values.astype(dtype).swapaxes(-1, -2)
+
+    return with_transforms(metal, reference)
+
+
+@cache
+def _norm_project(dtype: mx.Dtype) -> Callable:
+    def metal(
+        x: mx.array, wp: mx.array, wg: mx.array, mixed: mx.array, nw: mx.array, nb: mx.array, eps: mx.array
+    ) -> mx.array:
+        batch, positions, c = x.shape
+        # All output channel tiles for these 16 positions share one LayerNorm.
+        groups = min(c // 16, 8)
+        threads = 32 * groups
+        return _projection_kernel(False)(
+            inputs=[x, wp.T, wg.T, mixed, nw, nb, eps],
+            template=[("C", c), ("T", dtype), ("Groups", groups)],
+            grid=(threads, (positions + 15) // 16, batch),
+            threadgroup=(threads, 1, 1),
+            output_shapes=[x.shape],
+            output_dtypes=[dtype],
+        )[0]
+
+    def reference(
+        x: mx.array, wp: mx.array, wg: mx.array, mixed: mx.array, nw: mx.array, nb: mx.array, eps: mx.array
+    ) -> mx.array:
+        normalized = normalize_reference(mixed, nw, nb, eps, channel_first=True, out_dtype=mx.float32)
+        return ((normalized @ wp.T) * mx.sigmoid(x.astype(mx.float32) @ wg.T)).astype(dtype)
+
+    return with_transforms(metal, reference)
 
 
 @cache
@@ -270,7 +330,7 @@ def _pack(dtype: mx.Dtype, has_mask: bool, has_bias: bool = True) -> Callable:
     def metal(projected: mx.array, bias: mx.array, mask: mx.array) -> mx.array:
         batch, positions, width = projected.shape
         channels = width // 2
-        if positions >= 128**2 and channels >= 128 and positions % 4 == 0 and channels % 4 == 0 and _is_m1():
+        if positions >= 128**2 and channels >= 128 and positions % 4 == 0 and channels % 4 == 0 and is_m1():
             # Four adjacent lanes of data move together on both sides of the transpose.
             rows, cols, threads = (64, 32, 256) if dtype == mx.float32 else (64, 16, 128)
             vector = 4
@@ -309,21 +369,33 @@ def _weights_or_init(
     return (mx.random.truncated_normal(-2, 2, shape, key=key) * scale).astype(dtype).astype(mx.float32)
 
 
+def _norm_params(channels: int, weight: mx.array | None, bias: mx.array | None) -> tuple[mx.array, mx.array]:
+    if weight is not None and weight.shape != (channels,):
+        raise ValueError(f"expected normalization weight shape {(channels,)}, got {weight.shape}")
+    if bias is not None and bias.shape != (channels,):
+        raise ValueError(f"expected normalization bias shape {(channels,)}, got {bias.shape}")
+    norm_weight = mx.ones((channels,)) if weight is None else weight.astype(mx.float32)
+    norm_bias = mx.zeros((channels,)) if bias is None else bias.astype(mx.float32)
+    return norm_weight, norm_bias
+
+
 def _norm(
-    x: mx.array, weight: mx.array | None, bias: mx.array | None, eps: float, *, metal: bool, channel_first: bool = False
+    x: mx.array,
+    weight: mx.array | None,
+    bias: mx.array | None,
+    eps: float,
+    *,
+    metal: bool,
+    channel_first: bool = False,
+    out_dtype: mx.Dtype = mx.float32,
 ) -> mx.array:
     if metal:
         channels = x.shape[1 if channel_first else 2]
-        if weight is not None and weight.shape != (channels,):
-            raise ValueError(f"expected normalization weight shape {(channels,)}, got {weight.shape}")
-        if bias is not None and bias.shape != (channels,):
-            raise ValueError(f"expected normalization bias shape {(channels,)}, got {bias.shape}")
-        norm_weight = mx.ones((channels,)) if weight is None else weight.astype(mx.float32)
-        norm_bias = mx.zeros((channels,)) if bias is None else bias.astype(mx.float32)
-        return normalize(channel_first)(x, norm_weight, norm_bias, mx.array(eps, mx.float32))
+        norm_weight, norm_bias = _norm_params(channels, weight, bias)
+        return normalize(channel_first, out_dtype=out_dtype)(x, norm_weight, norm_bias, mx.array(eps, mx.float32))
     if channel_first:
         x = x.swapaxes(-1, -2)
-    return mx.fast.layer_norm(x.astype(mx.float32), weight, bias, eps).astype(x.dtype).astype(mx.float32)
+    return mx.fast.layer_norm(x.astype(mx.float32), weight, bias, eps).astype(x.dtype).astype(out_dtype)
 
 
 @mx.compile
@@ -443,43 +515,54 @@ def triangle_multiplicative_update(
     g_out_weight = _weights_or_init(g_out_weight, (out_width, channels), dtype, keys[3])
 
     metal_norm = metal and dtype != mx.float32 and channels <= 256
+    fused = (
+        metal
+        and dtype in (mx.float32, mx.bfloat16)
+        and channels in (64, 128, 256)
+        and out_width == channels
+        and n >= 32
+        and not has_biases
+        and is_m1()
+    )
     x_in = x.reshape(prod(batch), n * n, channels)
-    normalized = _norm(x_in, norm_in_weight, norm_in_bias, eps, metal=metal_norm)
-    in_weights = mx.concatenate([p_in_weight, g_in_weight])
-    has_in_bias = p_in_bias is not None or g_in_bias is not None
-    in_bias = mx.array([0.0])
-    if has_in_bias:
-        bias_shape = (2 * channels,)
-        biases = []
-        for bias in (p_in_bias, g_in_bias):
-            if bias is None:
-                biases.append(mx.zeros(bias_shape, mx.float32))
-            else:
-                if bias.shape != bias_shape:
-                    raise ValueError(f"expected input projection bias shape {bias_shape}, got {bias.shape}")
-                biases.append(bias.astype(mx.float32))
-        in_bias = mx.concatenate(biases)
-    projected = normalized @ in_weights.T
-    if metal:
-        packed = _pack(dtype, mask is not None, has_in_bias)(projected, in_bias, packed_mask)
+    normalized = _norm(
+        x_in, norm_in_weight, norm_in_bias, eps, metal=metal_norm, out_dtype=dtype if fused else mx.float32
+    )
+    if fused:
+        packed = _project_pack(dtype, mask is not None)(normalized, p_in_weight, g_in_weight, packed_mask)
     else:
-        packed = _pack_reference(
-            projected, in_bias, packed_mask, dtype=dtype, has_mask=mask is not None, has_bias=has_in_bias
-        )
+        has_in_bias = p_in_bias is not None or g_in_bias is not None
+        in_bias = mx.array([0.0])
+        if has_in_bias:
+            bias_shape = (2 * channels,)
+            biases = []
+            for bias in (p_in_bias, g_in_bias):
+                if bias is None:
+                    biases.append(mx.zeros(bias_shape, mx.float32))
+                else:
+                    if bias.shape != bias_shape:
+                        raise ValueError(f"expected input projection bias shape {bias_shape}, got {bias.shape}")
+                    biases.append(bias.astype(mx.float32))
+            in_bias = mx.concatenate(biases)
+        projected = normalized @ mx.concatenate([p_in_weight, g_in_weight]).T
+        if metal:
+            packed = _pack(dtype, mask is not None, has_in_bias)(projected, in_bias, packed_mask)
+        else:
+            packed = _pack_reference(
+                projected, in_bias, packed_mask, dtype=dtype, has_mask=mask is not None, has_bias=has_in_bias
+            )
 
     planes = packed.reshape(prod(batch), 2 * channels, n, n)
     a, b = mx.split(planes, 2, axis=-3)
     contracted = a @ b.swapaxes(-1, -2) if direction == "outgoing" else a.swapaxes(-1, -2) @ b
-    contracted = _norm(
-        contracted.reshape(prod(batch), channels, n * n),
-        norm_out_weight,
-        norm_out_bias,
-        eps,
-        metal=metal_norm,
-        channel_first=True,
-    )
-    p_out_bias = mx.array(0.0) if p_out_bias is None else p_out_bias.astype(mx.float32)
-    g_out_bias = mx.array(0.0) if g_out_bias is None else g_out_bias.astype(mx.float32)
-    out = _output(contracted @ p_out_weight.T, normalized @ g_out_weight.T, p_out_bias, g_out_bias, x_in)
+    mixed = contracted.reshape(prod(batch), channels, n * n)
+    if fused:
+        nw, nb = _norm_params(channels, norm_out_weight, norm_out_bias)
+        out = _norm_project(dtype)(normalized, p_out_weight, g_out_weight, mixed, nw, nb, mx.array(eps, mx.float32))
+    else:
+        contracted = _norm(mixed, norm_out_weight, norm_out_bias, eps, metal=metal_norm, channel_first=True)
+        p_out_bias = mx.array(0.0) if p_out_bias is None else p_out_bias.astype(mx.float32)
+        g_out_bias = mx.array(0.0) if g_out_bias is None else g_out_bias.astype(mx.float32)
+        out = _output(contracted @ p_out_weight.T, normalized @ g_out_weight.T, p_out_bias, g_out_bias, x_in)
     out = out.reshape(*batch, n, n, out_width)
     return x + out if residual else out

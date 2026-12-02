@@ -12,6 +12,42 @@ from tests.conftest import requires_mlx_metal
 pytestmark = requires_mlx_metal
 
 
+@pytest.mark.parametrize(
+    "dtype,scale_shape", [(mx.float32, (2, 1, 31)), (mx.bfloat16, (2, 1, 31)), (mx.float32, (31,))]
+)
+def test_adaptive_layer_norm_broadcast_conditioning(dtype, scale_shape):
+    rng = np.random.default_rng(91)
+    x = mx.array(rng.normal(size=(2, 5, 31)).astype(np.float32)).astype(dtype)
+    scale = mx.array(rng.normal(size=scale_shape).astype(np.float32))
+    shift = mx.array(rng.normal(size=31).astype(np.float32))
+    cotangent = mx.array(rng.normal(size=x.shape).astype(np.float32))
+    eps = 2e-4
+
+    def reference(x, scale, shift):
+        xf = x.astype(mx.float32)
+        centered = xf - mx.mean(xf, axis=-1, keepdims=True)
+        normalized = centered * mx.rsqrt(mx.mean(mx.square(centered), axis=-1, keepdims=True) + eps)
+        return normalized.astype(x.dtype) * scale + shift
+
+    def actual(x, scale, shift):
+        return hp.adaptive_layer_norm(x, scale, shift, eps=eps)
+
+    got, expected = actual(x, scale, shift), reference(x, scale, shift)
+    _, grad = mx.vjp(actual, (x, scale, shift), (cotangent,))
+    _, expected_grad = mx.vjp(reference, (x, scale, shift), (cotangent,))
+    assert got.shape == x.shape and got.dtype == mx.float32
+    tol = 3e-5 if dtype == mx.float32 else 2e-2
+    for a, b in zip((got, *grad), (expected, *expected_grad), strict=True):
+        np.testing.assert_allclose(
+            np.asarray(a.astype(mx.float32)), np.asarray(b.astype(mx.float32)), atol=tol, rtol=tol
+        )
+
+
+def test_adaptive_layer_norm_rejects_conditioning_that_expands_input():
+    with pytest.raises(ValueError, match="broadcast"):
+        hp.adaptive_layer_norm(mx.ones((1, 3, 8)), mx.ones((2, 3, 8)), mx.zeros((8,)))
+
+
 @pytest.mark.parametrize("layout", ["BNHSD", "BNSHD"])
 @pytest.mark.parametrize("dtype,atol", [(mx.float32, 1e-4), (mx.float16, 2e-2), (mx.bfloat16, 4e-2)])
 @pytest.mark.parametrize("masked", [False, True])
@@ -45,6 +81,25 @@ def test_triangle_attention_parity_and_vjp(layout: str, dtype: mx.Dtype, atol: f
         mx.eval(*grads_m, *grads_r)
         for gm, gr in zip(grads_m, grads_r, strict=True):
             np.testing.assert_allclose(np.asarray(gm), np.asarray(gr), atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.parametrize("width", [31, 32])
+def test_triangle_attention_offset_and_rectangular_tail(width: int) -> None:
+    rng = np.random.default_rng(81)
+
+    def tensor(length: int) -> mx.array:
+        shape = (2, 3, length, 2, width)
+        storage = mx.array(rng.standard_normal(1 + np.prod(shape)).astype(np.float32))
+        return storage[1:].reshape(shape)
+
+    q, k, v = tensor(65), tensor(35), tensor(35)
+    bias = mx.array(rng.standard_normal((1, 1, 2, 65, 35)).astype(np.float32))
+    mask = mx.array(rng.random((2, 3, 1, 1, 35)) > 0.3)
+    mask[:, 0] = False
+    metal = hp.triangle_attention(q, k, v, bias, mask, layout="BNSHD", fallback=False)
+    reference = hp.triangle_attention(q, k, v, bias, mask, layout="BNSHD", fallback=True)
+    for actual, expected in zip(metal, reference, strict=True):
+        np.testing.assert_allclose(np.asarray(actual), np.asarray(expected), atol=2e-5, rtol=2e-5)
 
 
 @pytest.mark.parametrize("masked", [False, True])
@@ -104,6 +159,37 @@ def test_trimul_parity(direction: str, dtype: mx.Dtype, atol: float, residual: b
     np.testing.assert_allclose(
         np.asarray(out.astype(mx.float32)), np.asarray(ref.astype(mx.float32)), atol=atol, rtol=atol
     )
+
+
+@pytest.mark.parametrize("dtype,c,masked", [(mx.float32, 64, True), (mx.bfloat16, 128, True), (mx.float32, 256, False)])
+def test_trimul_packed_tail_and_projection_gradients(dtype: mx.Dtype, c: int, masked: bool) -> None:
+    rng = np.random.default_rng(83)
+    n = 35
+    x = mx.array(rng.standard_normal((1, n, n, c)).astype(np.float32)).astype(dtype)
+    mask = mx.array(rng.uniform(0, 1, (2, n, n)).astype(np.float32)) if masked else None
+    wp, wg, po, go = [
+        mx.array((rng.standard_normal((out, c)) * c**-0.5).astype(np.float32)) for out in (2 * c, 2 * c, c, c)
+    ]
+    nw = mx.array(rng.uniform(0.8, 1.2, c).astype(np.float32))
+    nb = mx.array(rng.normal(0, 0.1, c).astype(np.float32))
+
+    def update(x, wp, nw, *, fallback):
+        return hp.triangle_multiplicative_update(
+            x, direction="incoming", mask=mask, p_in_weight=wp, g_in_weight=wg, p_out_weight=po, g_out_weight=go,
+            norm_out_weight=nw, norm_out_bias=nb, eps=3e-4, residual=True, fallback=fallback,
+        )
+
+    got, ref = (update(x, wp, nw, fallback=flag).astype(mx.float32) for flag in (False, True))
+    tol = 3e-2 if dtype == mx.bfloat16 else 4e-5
+    np.testing.assert_allclose(np.asarray(got), np.asarray(ref), atol=tol, rtol=tol)
+    if c == 64:
+        cotangent = mx.array(rng.standard_normal(ref.shape).astype(np.float32))
+        for got_grad, ref_grad in zip(
+            mx.vjp(lambda x, wp, nw: update(x, wp, nw, fallback=False), (x, wp, nw), (cotangent,))[1],
+            mx.vjp(lambda x, wp, nw: update(x, wp, nw, fallback=True), (x, wp, nw), (cotangent,))[1],
+            strict=True,
+        ):
+            np.testing.assert_allclose(np.asarray(got_grad), np.asarray(ref_grad), atol=2e-3, rtol=3e-4)
 
 
 def test_trimul_fp16_bmm_overflow_safe() -> None:

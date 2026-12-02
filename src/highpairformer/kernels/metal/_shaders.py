@@ -466,6 +466,136 @@ GEMM_RESIDUAL_FP16 = """
     }
 """
 
+# Both triangle projections apply a sigmoid gate. On input, SIMD groups reuse
+# the same activation fragments for both products and pack the result for BMM.
+# On output, they share a normalized tile of the channel-first BMM result.
+TRIMUL_GATED_PROJECTION = """
+    const uint lane = thread_index_in_simdgroup;
+    const uint row = ((lane >> 1) & 3) | ((lane >> 2) & 4);
+    const uint col = ((lane & 8) >> 1) + ((lane & 1) << 1);
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint batch = threadgroup_position_in_grid.z;
+    const uint positions = x_shape[1];
+#ifdef HPF_PACK_INPUT
+    constexpr bool pack = true;
+    constexpr uint col_tiles = 4;
+    constexpr uint channels = 2 * C;
+    const uint first_pos = (threadgroup_position_in_grid.y * 4 + sg) * 16;
+    const uint first_channel = threadgroup_position_in_grid.x * 32;
+#else
+    constexpr bool pack = false;
+    constexpr uint col_tiles = C / (8 * Groups);
+    constexpr uint channels = C;
+    const uint first_pos = threadgroup_position_in_grid.y * 16;
+    const uint first_channel = sg * 8 * col_tiles;
+    threadgroup float norm[16][C + 4];
+    for (uint i = thread_index_in_threadgroup; i < 16 * C; i += Groups * 32) {
+        uint r = i % 16, c = i / 16, pos = first_pos + r;
+        norm[r][c] = pos < positions ? float(mixed[(batch * C + c) * positions + pos]) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = sg; r < 16; r += Groups) {
+        float sample[C / 32], sum = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < C / 32; ++i) {
+            sample[i] = norm[r][i * 32 + lane];
+            sum += sample[i];
+        }
+        float mean = simd_sum(sum) / float(C);
+        float squares = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < C / 32; ++i) {
+            sample[i] -= mean;
+            squares += sample[i] * sample[i];
+        }
+        float inv = rsqrt(simd_sum(squares) / float(C) + eps);
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < C / 32; ++i) {
+            uint c = i * 32 + lane;
+            norm[r][c] = float(T(sample[i] * inv * nw[c] + nb[c]));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
+
+    simdgroup_float8x8 signal[2][col_tiles], gate[2][col_tiles];
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 2; ++i) {
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < col_tiles; ++j) {
+            signal[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            gate[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint k = 0; k < C; k += 8) {
+        simdgroup_float8x8 input[2], gate_input[2];
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 2; ++i) {
+            uint pos = first_pos + i * 8 + row;
+            uint offset = (batch * positions + pos) * C + k + col;
+            gate_input[i].thread_elements()[0] = pos < positions ? float(x[offset]) : 0.0f;
+            gate_input[i].thread_elements()[1] = pos < positions ? float(x[offset + 1]) : 0.0f;
+#ifdef HPF_PACK_INPUT
+            input[i] = gate_input[i];
+#else
+            input[i].thread_elements()[0] = norm[i * 8 + row][k + col];
+            input[i].thread_elements()[1] = norm[i * 8 + row][k + col + 1];
+#endif
+        }
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < col_tiles; ++j) {
+            uint offset = (k + row) * channels + first_channel + j * 8 + col;
+            simdgroup_float8x8 p, g;
+            p.thread_elements()[0] = wp[offset];
+            p.thread_elements()[1] = wp[offset + 1];
+            g.thread_elements()[0] = wg[offset];
+            g.thread_elements()[1] = wg[offset + 1];
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 2; ++i) {
+                simdgroup_multiply_accumulate(signal[i][j], input[i], p, signal[i][j]);
+                simdgroup_multiply_accumulate(gate[i][j], gate_input[i], g, gate[i][j]);
+            }
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 2; ++i) {
+        uint tile_pos = first_pos + i * 8;
+        uint pos = tile_pos + row;
+        float m = 1.0f;
+#ifdef HPF_PACK_INPUT
+        if (HasMask && pos < positions) m = mask[batch * positions + pos];
+#endif
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < col_tiles; ++j) {
+            uint channel = first_channel + j * 8;
+            simdgroup_matrix<T, 8, 8> result;
+            #pragma clang loop unroll(full)
+            for (uint t = 0; t < 2; ++t) {
+                float p = signal[i][j].thread_elements()[t], g = gate[i][j].thread_elements()[t];
+                result.thread_elements()[t] = T((p / (1.0f + exp(-g))) * m);
+            }
+            if constexpr (pack) {
+                device T* plane = out + (batch * channels + channel) * positions;
+                if (tile_pos + 8 <= positions) {
+                    simdgroup_store(result, plane + tile_pos, positions, ulong2(0), true);
+                } else if (pos < positions) {
+                    plane[col * positions + pos] = result.thread_elements()[0];
+                    plane[(col + 1) * positions + pos] = result.thread_elements()[1];
+                }
+            } else {
+                if (tile_pos + 8 <= positions) {
+                    simdgroup_store(result, out + (batch * positions + tile_pos) * C + channel, C);
+                } else if (pos < positions) {
+                    uint offset = (batch * positions + pos) * C + channel + col;
+                    out[offset] = result.thread_elements()[0];
+                    out[offset + 1] = result.thread_elements()[1];
+                }
+            }
+        }
+    }
+"""
+
 # Fused FP16 TriMul input projection + sigmoid gating + masking + transpose into [2C, N*N].
 TRIMUL_IN_PACK_FP16 = """
     const uint tid = thread_index_in_threadgroup;
@@ -714,20 +844,31 @@ ATTENTION = """
     const uint bias_base = (row / rows * heads + head) * sq * sk;
     const uint first = simd * 8;
 
-    threadgroup T queries[BQ * DP];
-    threadgroup T keys[BK * DP];
-    threadgroup T values[BK * DP];
-
-    for (uint i = tid; i < BQ * DP; i += tiles) {
-        uint s = query + i / DP, d = i % DP;
-        queries[i] = s < sq && d < width ? q[q_base + s * stride + d] : T(0);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
     // Apple SIMD matrix fragments put two consecutive columns of one row in each lane.
     // The same row's other lanes are reached by toggling bits 0 and 3.
     const uint s = query + first + (((lane >> 1) & 3) | ((lane >> 2) & 4));
     const uint col = ((lane & 8) >> 1) + ((lane & 1) << 1);
+    // Widen BF16 once while loading the tile on M1. Each query group can then
+    // reuse native FP32 matrix operands for every key/value block.
+    using TileT = conditional_t<RegisterQ && !is_same_v<T, half>, float, T>;
+    constexpr uint pitch = RegisterQ ? DP + 8 : DP;
+    threadgroup TileT queries[RegisterQ ? 1 : BQ * DP];
+    alignas(16) threadgroup TileT keys[BK * pitch], values[BK * pitch];
+    simdgroup_matrix<TileT, 8, 8> query_registers[RegisterQ ? DP / 8 : 1];
+    if constexpr (RegisterQ) {
+        #pragma clang loop unroll(full)
+        for (uint d = 0; d < DP; d += 8) {
+            uint offset = q_base + s * stride + d + col;
+            query_registers[d / 8].thread_elements()[0] = s < sq ? TileT(q[offset]) : TileT(0);
+            query_registers[d / 8].thread_elements()[1] = s < sq ? TileT(q[offset + 1]) : TileT(0);
+        }
+    } else {
+        for (uint i = tid; i < BQ * DP; i += tiles) {
+            uint pos = query + i / DP, d = i % DP;
+            queries[i] = pos < sq && d < width ? q[q_base + pos * stride + d] : T(0);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     float maximum = -INFINITY, total = 0.0f;
     simdgroup_float8x8 numerator[DP / 8];
     #pragma clang loop unroll(full)
@@ -735,11 +876,26 @@ ATTENTION = """
         numerator[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
     for (uint block = 0; block < sk; block += BK) {
-        for (uint i = tid; i < BK * DP; i += tiles) {
-            uint s = block + i / DP, d = i % DP;
-            bool valid = s < sk && d < width;
-            keys[i] = valid ? k[kv_base + s * stride + d] : T(0);
-            values[i] = valid ? v[kv_base + s * stride + d] : T(0);
+        if constexpr (RegisterQ) {
+            for (uint i = tid; i < BK * (DP / 4); i += tiles) {
+                uint r = i / (DP / 4), d = (i % (DP / 4)) * 4;
+                uint offset = kv_base + (block + r) * stride + d;
+                using Quad = vec<TileT, 4>;
+                Quad key(0), value(0);
+                if (block + r < sk) {
+                    key = Quad(k[offset], k[offset + 1], k[offset + 2], k[offset + 3]);
+                    value = Quad(v[offset], v[offset + 1], v[offset + 2], v[offset + 3]);
+                }
+                *reinterpret_cast<threadgroup Quad*>(keys + r * pitch + d) = key;
+                *reinterpret_cast<threadgroup Quad*>(values + r * pitch + d) = value;
+            }
+        } else {
+            for (uint i = tid; i < BK * DP; i += tiles) {
+                uint pos = block + i / DP, d = i % DP;
+                bool valid = pos < sk && d < width;
+                keys[i] = valid ? k[kv_base + pos * stride + d] : T(0);
+                values[i] = valid ? v[kv_base + pos * stride + d] : T(0);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -750,11 +906,12 @@ ATTENTION = """
             dots[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         #pragma clang loop unroll(full)
         for (uint d = 0; d < DP; d += 8) {
-            simdgroup_matrix<T, 8, 8> q_mat, k_mat;
-            simdgroup_load(q_mat, queries + first * DP + d, DP);
+            simdgroup_matrix<TileT, 8, 8> q_mat, k_mat;
+            if constexpr (RegisterQ) q_mat = query_registers[d / 8];
+            else simdgroup_load(q_mat, queries + first * DP + d, DP);
             #pragma clang loop unroll(full)
             for (uint i = 0; i < BK / 8; ++i) {
-                simdgroup_load(k_mat, keys + i * 8 * DP + d, DP, ulong2(0), true);
+                simdgroup_load(k_mat, keys + i * 8 * pitch + d, pitch, ulong2(0), true);
                 simdgroup_multiply_accumulate(dots[i], q_mat, k_mat, dots[i]);
             }
         }
@@ -805,8 +962,8 @@ ATTENTION = """
             numerator[d].thread_elements()[1] *= rescale;
             #pragma clang loop unroll(full)
             for (uint i = 0; i < BK / 8; ++i) {
-                simdgroup_matrix<T, 8, 8> loaded;
-                simdgroup_load(loaded, values + i * 8 * DP + d * 8, DP);
+                simdgroup_matrix<TileT, 8, 8> loaded;
+                simdgroup_load(loaded, values + i * 8 * pitch + d * 8, pitch);
                 simdgroup_float8x8 v_mat;
                 v_mat.thread_elements()[0] = float(loaded.thread_elements()[0]);
                 v_mat.thread_elements()[1] = float(loaded.thread_elements()[1]);

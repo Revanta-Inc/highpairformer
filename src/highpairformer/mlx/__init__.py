@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from highpairformer.mlx._metal import Unavailable, available
+    from highpairformer.mlx._normalize import adaptive_layer_norm
     from highpairformer.mlx.attention import biased_attention
     from highpairformer.mlx.swiglu import swiglu_transition
     from highpairformer.mlx.triattn import triangle_attention
@@ -12,6 +13,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "Unavailable",
+    "adaptive_layer_norm",
     "available",
     "biased_attention",
     "swiglu_transition",
@@ -21,6 +23,7 @@ __all__ = [
 
 _MODULES = {
     "Unavailable": "_metal",
+    "adaptive_layer_norm": "_normalize",
     "available": "_metal",
     "biased_attention": "attention",
     "swiglu_transition": "swiglu",

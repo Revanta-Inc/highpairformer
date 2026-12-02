@@ -1,8 +1,8 @@
 {
   "$schema": "https://vega.github.io/schema/vega/v6.json",
-  "description": "Boltz-2 prediction time on Apple M1 Max for one 238-residue GFP monomer. Median of four timings per backend. PyTorch MPS versus MPS with highpairformer.mlx in seconds. FP32 fresh CLI 58.79 versus 47.77. FP32 model resident 40.30 versus 27.46. BF16 mixed fresh CLI 61.73 versus 49.30. BF16 mixed model resident 39.19 versus 29.82.",
-  "width": 858,
-  "height": 418,
+  "description": "Resident FP32 Boltz-2 trunk and diffusion timings for GFP (238 residues, UniProt P42212) and mature human pancreatic alpha-amylase (496 residues, UniProt P04746 residues 16–511). Gray bars show PyTorch MPS. Yellow bars show the complete Boltz MLX adapter with highpairformer. Both ran on a 32-core Apple M1 Max. Each bar shows trunk time on the left and diffusion time on the right. Totals and speedups use median combined time, from four repeats per backend for GFP and two for alpha-amylase.",
+  "width": 910,
+  "height": 294,
   "padding": 0,
   "autosize": "none",
   "background": "#ffffff",
@@ -11,170 +11,196 @@
   },
   "data": [
     {
-      "name": "runs",
+      "name": "trials",
       "values": [
-        { "id": "fp32-cli", "precision": "FP32", "mode": "Fresh CLI", "mps": 58.79, "mlx": 47.77 },
-        { "id": "fp32-resident", "precision": "FP32", "mode": "Model resident", "mps": 40.30, "mlx": 27.46 },
-        { "id": "bf16-cli", "precision": "BF16 mixed", "mode": "Fresh CLI", "mps": 61.73, "mlx": 49.30 },
-        { "id": "bf16-resident", "precision": "BF16 mixed", "mode": "Model resident", "mps": 39.19, "mlx": 29.82 }
-      ],
-      "transform": [
-        { "type": "formula", "as": "speedup", "expr": "datum.mps / datum.mlx" }
+        {"condition": "gfp", "backend": "mps", "trial": 1, "trunk": 22.457160666, "diffusion": 14.783504209},
+        {"condition": "gfp", "backend": "mps", "trial": 2, "trunk": 21.657272, "diffusion": 14.6325755},
+        {"condition": "gfp", "backend": "mps", "trial": 3, "trunk": 21.683375292, "diffusion": 14.61592},
+        {"condition": "gfp", "backend": "mps", "trial": 4, "trunk": 21.857921667, "diffusion": 14.585570875},
+        {"condition": "gfp", "backend": "mlx", "trial": 1, "trunk": 11.520460458, "diffusion": 10.416897334},
+        {"condition": "gfp", "backend": "mlx", "trial": 2, "trunk": 11.240055041, "diffusion": 10.519594209},
+        {"condition": "gfp", "backend": "mlx", "trial": 3, "trunk": 11.077413166, "diffusion": 10.208490334},
+        {"condition": "gfp", "backend": "mlx", "trial": 4, "trunk": 11.139714625, "diffusion": 10.442828083},
+        {"condition": "amylase", "backend": "mps", "trial": 1, "trunk": 143.499233333, "diffusion": 28.021511667},
+        {"condition": "amylase", "backend": "mps", "trial": 2, "trunk": 148.252505958, "diffusion": 27.720210584},
+        {"condition": "amylase", "backend": "mlx", "trial": 1, "trunk": 53.966534458, "diffusion": 21.040554917},
+        {"condition": "amylase", "backend": "mlx", "trial": 2, "trunk": 53.135078208, "diffusion": 20.239409834}
       ]
     },
     {
-      "name": "bars",
-      "source": "runs",
+      "name": "conditions",
+      "values": [
+        { "id": "gfp", "label": "GFP", "size": "238 residues" },
+        { "id": "amylase", "label": "Pancreatic α-amylase", "size": "496 residues" }
+      ]
+    },
+    {
+      "name": "bars", "source": "trials",
       "transform": [
-        { "type": "fold", "fields": ["mps", "mlx"], "as": ["backend", "seconds"] }
+        { "type": "formula", "as": "total", "expr": "datum.trunk + datum.diffusion" },
+        {
+          "type": "window", "groupby": ["condition", "backend"],
+          "sort": { "field": ["total", "trial"], "order": ["ascending", "ascending"] },
+          "frame": [null, null], "ops": ["row_number", "count"], "as": ["rank", "count"]
+        },
+        { "type": "filter", "expr": "abs(datum.rank - (datum.count + 1) / 2) <= 0.5" },
+        {
+          "type": "aggregate", "groupby": ["condition", "backend"],
+          "ops": ["mean", "mean", "mean"], "fields": ["trunk", "diffusion", "total"],
+          "as": ["Trunk", "Diffusion", "total"]
+        },
+        { "type": "formula", "as": "label", "expr": "datum.backend === 'mps' ? 'PyTorch MPS' : 'MLX adapter with highpairformer'" },
+        { "type": "lookup", "from": "conditions", "key": "id", "fields": ["condition"], "values": ["label"], "as": ["protein"] }
+      ]
+    },
+    {
+      "name": "segments", "source": "bars",
+      "transform": [
+        { "type": "fold", "fields": ["Trunk", "Diffusion"], "as": ["stage", "seconds"] },
+        { "type": "formula", "as": "order", "expr": "datum.stage === 'Trunk' ? 0 : 1" },
+        {
+          "type": "stack", "groupby": ["condition", "backend"], "field": "seconds",
+          "sort": { "field": "order", "order": "ascending" }, "as": ["start", "end"]
+        }
+      ]
+    },
+    {
+      "name": "speedups", "source": "bars",
+      "transform": [
+        { "type": "pivot", "groupby": ["condition"], "field": "backend", "value": "total" },
+        { "type": "formula", "as": "ratio", "expr": "datum.mps / datum.mlx" },
+        { "type": "filter", "expr": "isFinite(datum.ratio)" }
       ]
     },
     {
       "name": "backends",
       "values": [
         { "id": "mps", "label": "PyTorch MPS", "x": 26 },
-        { "id": "mlx", "label": "highpairformer.mlx", "x": 158 }
+        { "id": "mlx", "label": "MLX adapter with highpairformer", "x": 160 }
       ]
     },
-    {
-      "name": "ticks",
-      "values": [0, 20, 40, 60, 80]
-    },
+    { "name": "ticks", "values": [0, 40, 80, 120, 160, 200] },
     {
       "name": "headers",
       "values": [
-        { "label": "PRECISION / RUN", "x": 26, "align": "left" },
-        { "label": "SECONDS", "x": 176, "align": "left" },
-        { "label": "SPEEDUP", "x": 795, "align": "center" }
+        { "label": "PROTEIN", "x": 26, "align": "left" },
+        { "label": "TRUNK + DIFFUSION (SECONDS)", "x": 207, "align": "left" },
+        { "label": "SPEEDUP", "x": 855, "align": "center" }
       ]
     }
   ],
   "scales": [
-    { "name": "seconds", "type": "linear", "domain": [0, 80], "range": [176, 727] },
-    { "name": "row", "type": "band", "domain": { "data": "runs", "field": "id" }, "range": [130, { "signal": "height - 56" }] },
+    { "name": "seconds", "type": "linear", "domain": [0, 200], "range": [207, 768] },
+    { "name": "row", "type": "band", "domain": { "data": "conditions", "field": "id" }, "range": [129, 261] },
     { "name": "backend", "type": "ordinal", "domain": ["mps", "mlx"], "range": ["#a0a8b4", "#f9c83e"] },
-    { "name": "barOutline", "type": "ordinal", "domain": ["mps", "mlx"], "range": ["#747f8e", "#9a6508"] }
+    { "name": "outline", "type": "ordinal", "domain": ["mps", "mlx"], "range": ["#768291", "#a87912"] }
   ],
   "marks": [
     {
       "type": "text",
       "encode": { "enter": {
-        "x": { "value": 26 }, "y": { "value": 39 },
-        "text": { "value": "Boltz-2 prediction time" },
+        "x": { "value": 26 }, "y": { "value": 38 }, "text": { "value": "Boltz-2 trunk and diffusion time" },
         "fill": { "value": "#17212f" }, "fontSize": { "value": 28 }, "fontWeight": { "value": 700 }
       } }
     },
     {
       "type": "text",
       "encode": { "enter": {
-        "x": { "value": 26 }, "y": { "value": 65 },
-        "text": { "value": "Apple M1 Max  ·  238-residue GFP monomer" },
+        "x": { "value": 26 }, "y": { "value": 64 },
+        "text": { "value": "Resident FP32 model  ·  Apple M1 Max  ·  200 denoising steps  ·  One diffusion sample" },
         "fill": { "value": "#4c596c" }, "fontSize": { "value": 14 }
       } }
     },
     {
-      "type": "rect",
-      "from": { "data": "backends" },
+      "type": "rect", "from": { "data": "backends" }, "aria": false,
       "encode": { "enter": {
-        "x": { "field": "x" }, "y": { "value": 83 },
-        "width": { "value": 13 }, "height": { "value": 13 }, "cornerRadius": { "value": 3 },
-        "fill": { "scale": "backend", "field": "id" },
-        "stroke": { "scale": "barOutline", "field": "id" }, "strokeWidth": { "value": 0.75 }
+        "x": { "field": "x" }, "y": { "value": 81 }, "width": { "value": 13 }, "height": { "value": 13 },
+        "cornerRadius": { "value": 2 }, "fill": { "scale": "backend", "field": "id" },
+        "stroke": { "scale": "outline", "field": "id" }, "strokeWidth": { "value": 0.75 }
       } }
     },
     {
-      "type": "text",
-      "from": { "data": "backends" },
+      "type": "text", "from": { "data": "backends" },
       "encode": { "enter": {
-        "x": { "field": "x", "offset": 20 }, "y": { "value": 90 },
-        "baseline": { "value": "middle" }, "text": { "field": "label" },
-        "fill": { "value": "#283547" }, "fontSize": { "value": 13 }, "fontWeight": { "value": 600 }
+        "x": { "field": "x", "offset": 20 }, "y": { "value": 88 }, "baseline": { "value": "middle" },
+        "text": { "field": "label" }, "fill": { "value": "#283547" }, "fontSize": { "value": 13 }, "fontWeight": { "value": 600 }
       } }
     },
     {
-      "type": "text",
-      "from": { "data": "headers" },
+      "type": "text", "from": { "data": "headers" },
       "encode": { "enter": {
-        "x": { "field": "x" }, "y": { "value": 122 }, "align": { "field": "align" },
-        "text": { "field": "label" }, "fill": { "value": "#4c596c" },
-        "fontSize": { "value": 11 }, "fontWeight": { "value": 700 }
+        "x": { "field": "x" }, "y": { "value": 119 }, "align": { "field": "align" },
+        "text": { "field": "label" }, "fill": { "value": "#4c596c" }, "fontSize": { "value": 11 }, "fontWeight": { "value": 700 }
       } }
     },
     {
-      "type": "rule",
-      "from": { "data": "ticks" },
+      "type": "rule", "from": { "data": "ticks" }, "aria": false,
       "encode": { "enter": {
-        "x": { "scale": "seconds", "field": "data" },
-        "y": { "value": 132 }, "y2": { "signal": "height - 57" },
+        "x": { "scale": "seconds", "field": "data" }, "y": { "value": 130 }, "y2": { "value": 260 },
         "stroke": { "signal": "datum.data === 0 ? '#a0a8b4' : '#e2e6eb'" }
       } }
     },
     {
-      "type": "text",
-      "from": { "data": "ticks" },
+      "type": "text", "from": { "data": "ticks" },
       "encode": { "enter": {
-        "x": { "scale": "seconds", "field": "data" }, "y": { "signal": "height - 40" },
-        "text": { "field": "data" }, "align": { "value": "center" },
-        "fill": { "value": "#4c596c" }, "fontSize": { "value": 11 }
+        "x": { "scale": "seconds", "field": "data" }, "y": { "value": 278 },
+        "text": { "field": "data" }, "align": { "value": "center" }, "fill": { "value": "#4c596c" }, "fontSize": { "value": 11 }
       } }
     },
     {
-      "type": "text",
-      "from": { "data": "runs" },
+      "type": "text", "from": { "data": "conditions" },
       "encode": { "enter": {
-        "x": { "value": 26 }, "y": { "scale": "row", "field": "id", "band": 0.5, "offset": -7 },
-        "baseline": { "value": "middle" }, "text": { "field": "precision" },
-        "fill": { "value": "#17212f" }, "fontSize": { "value": 15 }, "fontWeight": { "value": 700 }
+        "x": { "value": 26 }, "y": { "scale": "row", "field": "id", "band": 0.5, "offset": -8 },
+        "baseline": { "value": "middle" }, "text": { "field": "label" }, "fill": { "value": "#17212f" },
+        "fontSize": { "value": 15 }, "fontWeight": { "value": 700 }
       } }
     },
     {
-      "type": "text",
-      "from": { "data": "runs" },
+      "type": "text", "from": { "data": "conditions" },
       "encode": { "enter": {
         "x": { "value": 26 }, "y": { "scale": "row", "field": "id", "band": 0.5, "offset": 11 },
-        "baseline": { "value": "middle" }, "text": { "field": "mode" },
-        "fill": { "value": "#4c596c" }, "fontSize": { "value": 12 }
+        "baseline": { "value": "middle" }, "text": { "field": "size" }, "fill": { "value": "#4c596c" }, "fontSize": { "value": 12 }
       } }
     },
     {
-      "type": "rect",
-      "from": { "data": "bars" },
+      "name": "stageBars", "type": "rect", "from": { "data": "segments" },
       "encode": { "enter": {
-        "x": { "scale": "seconds", "value": 0 },
-        "x2": { "scale": "seconds", "field": "seconds" },
-        "y": { "signal": "scale('row', datum.id) + bandwidth('row') / 2 + (datum.backend === 'mps' ? -18 : 3)" },
-        "height": { "value": 15 }, "cornerRadiusTopRight": { "value": 4 }, "cornerRadiusBottomRight": { "value": 4 },
-        "fill": { "scale": "backend", "field": "backend" },
-        "stroke": { "scale": "barOutline", "field": "backend" }, "strokeWidth": { "value": 0.75 }
+        "x": { "scale": "seconds", "field": "start" }, "x2": { "scale": "seconds", "field": "end" },
+        "y": { "signal": "scale('row', datum.condition) + bandwidth('row') / 2 + (datum.backend === 'mps' ? -20 : 2)" },
+        "height": { "value": 18 }, "fill": { "scale": "backend", "field": "backend" },
+        "stroke": { "scale": "outline", "field": "backend" }, "strokeWidth": { "value": 0.7 },
+        "description": { "signal": "datum.protein + ', ' + datum.label + ', ' + datum.stage + ', ' + format(datum.seconds, '.2f') + ' seconds'" }
       } }
     },
     {
-      "type": "text",
-      "from": { "data": "bars" },
+      "type": "text", "from": { "data": "segments" }, "aria": false,
       "encode": { "enter": {
-        "x": { "scale": "seconds", "field": "seconds", "offset": 9 },
-        "y": { "signal": "scale('row', datum.id) + bandwidth('row') / 2 + (datum.backend === 'mps' ? -10.5 : 10.5)" },
-        "baseline": { "value": "middle" }, "text": { "signal": "format(datum.seconds, '.2f') + ' s'" },
-        "fill": { "signal": "datum.backend === 'mps' ? '#283547' : '#805308'" },
-        "fontSize": { "value": 13 }, "fontWeight": { "value": 600 }
-      } }
-    },
-    {
-      "type": "text",
-      "from": { "data": "runs" },
-      "encode": { "enter": {
-        "x": { "value": 795 }, "y": { "scale": "row", "field": "id", "band": 0.5 },
+        "x": { "signal": "scale('seconds', (datum.start + datum.end) / 2)" },
+        "y": { "signal": "scale('row', datum.condition) + bandwidth('row') / 2 + (datum.backend === 'mps' ? -11 : 11)" },
         "baseline": { "value": "middle" }, "align": { "value": "center" },
-        "text": { "signal": "format(datum.speedup, '.2f') + '×'" },
-        "fill": { "value": "#805308" }, "fontSize": { "value": 22 }, "fontWeight": { "value": 700 }
+        "text": { "signal": "scale('seconds', datum.end) - scale('seconds', datum.start) >= 25 ? format(datum.seconds, '.1f') : ''" },
+        "fill": { "value": "#202c3a" },
+        "fontSize": { "signal": "scale('seconds', datum.end) - scale('seconds', datum.start) < 37 ? 10.5 : 11.5" },
+        "fontWeight": { "value": 600 }
       } }
     },
     {
-      "type": "text",
+      "type": "text", "from": { "data": "bars" },
       "encode": { "enter": {
-        "x": { "value": 26 }, "y": { "signal": "height - 18" },
-        "text": { "value": "Fresh CLI includes setup and output. Resident runs reuse weights and input. Each bar is the median of four timings." },
-        "fill": { "value": "#4c596c" }, "fontSize": { "value": 11 }
+        "x": { "scale": "seconds", "field": "total", "offset": 8 },
+        "y": { "signal": "scale('row', datum.condition) + bandwidth('row') / 2 + (datum.backend === 'mps' ? -11 : 11)" },
+        "baseline": { "value": "middle" }, "text": { "signal": "format(datum.total, '.2f') + ' s'" },
+        "fill": { "signal": "datum.backend === 'mps' ? '#283547' : '#805308'" },
+        "fontSize": { "value": 13 }, "fontWeight": { "value": 650 }
+      } }
+    },
+    {
+      "type": "text", "from": { "data": "speedups" },
+      "encode": { "enter": {
+        "x": { "value": 855 }, "y": { "scale": "row", "field": "condition", "band": 0.5 },
+        "baseline": { "value": "middle" }, "align": { "value": "center" },
+        "text": { "signal": "format(datum.ratio, '.2f') + '×'" }, "fill": { "value": "#805308" },
+        "fontSize": { "value": 22 }, "fontWeight": { "value": 700 }
       } }
     }
   ]

@@ -1,6 +1,7 @@
 """Metal dispatch and MLX transforms for custom forward kernels."""
 
 from collections.abc import Callable
+from functools import cache
 from typing import Any
 
 import mlx.core as mx
@@ -8,6 +9,11 @@ import mlx.core as mx
 
 class Unavailable(RuntimeError):
     """A requested Metal implementation cannot run."""
+
+
+@cache
+def is_m1() -> bool:
+    return str(mx.device_info().get("architecture", "")).startswith("applegpu_g13")
 
 
 def available() -> bool:
