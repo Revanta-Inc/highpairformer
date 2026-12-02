@@ -1,6 +1,6 @@
 """CLI benchmark suite for highpairformer Metal kernels with telemetry publishing.
 
-Invoke via ``uv tool run --from highpairformer benchmark`` or ``uvx --from highpairformer benchmark``.
+Invoke via ``uvx --from "highpairformer[mlx]" hpfbench``.
 Runs an extensive grid of real-world biomolecular pairformer shapes (Boltz-2,
 AlphaFold3, ESMFold2, and Protenix-v2 templates, trunks, and diffusion layers),
 collects sanitized Apple Silicon hardware metadata via ``system_profiler``,
@@ -32,6 +32,7 @@ from typing import Any
 
 DEFAULT_ENDPOINT = "https://highpairformer.revanta.xyz/v1/benchmarks"
 SCHEMA_VERSION = 1
+MLX_DTYPES = {"fp32": "float32", "fp16": "float16"}
 
 # Real-world biomolecular pairformer profiles matching Boltz-2, AF3, ESMFold2, and Protenix-v2.
 TRIATTN_PROFILES: tuple[tuple[str, int, int, str], ...] = (
@@ -486,7 +487,7 @@ def run_benchmarks(
         print(" ".join(parts), flush=True)
 
     for dtype_name in dtypes:
-        dtype = getattr(mx, dtype_name)
+        dtype = getattr(mx, MLX_DTYPES[dtype_name])
         pairformer_block_ms[dtype_name] = {}
         has_nax = hasattr(mx.metal, "is_nax_available") and bool(mx.metal.is_nax_available())
         use_nax = dtype != mx.float32 and supported_os() and has_nax
@@ -880,7 +881,7 @@ def parse_compare(spec: str) -> tuple[bool, bool]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="highpairformer-benchmark",
+        prog="hpfbench",
         description="Benchmark highpairformer Metal kernels across pairformer profiles (opt-in --publish).",
     )
     parser.add_argument(
@@ -893,9 +894,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--dtypes",
         nargs="+",
-        choices=("float16", "bfloat16", "float32"),
-        default=None,
-        help="Dtypes to benchmark (default: float16 bfloat16; with --quick: float16)",
+        choices=MLX_DTYPES,
+        default=list(MLX_DTYPES),
+        help="Select the precisions to benchmark (defaults to both)",
     )
     parser.add_argument(
         "--pair-widths",
@@ -906,7 +907,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--repeats", type=int, default=None, help="Timed repeats per case (default: 5; --quick: 3)")
     parser.add_argument("--warmup", type=int, default=None, help="Warmup iterations (default: 2; --quick: 1)")
-    parser.add_argument("--quick", action="store_true", help="Use smaller defaults (N=128,256, float16, c_z=128)")
+    parser.add_argument("--quick", action="store_true", help="Use smaller defaults (N=128,256, c_z=128)")
     parser.add_argument(
         "--compare",
         default="reference",
@@ -924,7 +925,6 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     args.tokens = args.tokens if args.tokens is not None else ([128, 256] if args.quick else [256, 384, 512])
-    args.dtypes = args.dtypes if args.dtypes is not None else (["float16"] if args.quick else ["float16", "bfloat16"])
     args.pair_widths = args.pair_widths if args.pair_widths is not None else ([128] if args.quick else [64, 128, 256])
     args.repeats = args.repeats if args.repeats is not None else (3 if args.quick else 5)
     args.warmup = args.warmup if args.warmup is not None else (1 if args.quick else 2)

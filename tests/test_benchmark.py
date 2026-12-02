@@ -143,16 +143,29 @@ def test_publish_benchmark_posts_json(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "serial_number" not in json.dumps(captured["body"])
 
 
+@pytest.mark.parametrize("dtype", ["bf16", "bfloat16"])
+def test_benchmark_cli_rejects_bfloat16(dtype: str) -> None:
+    with pytest.raises(SystemExit) as error:
+        benchmark.main(["--dtypes", dtype])
+    assert error.value.code == 2
+
+
 @requires_mlx_metal
-def test_benchmark_cli_smoke_end_to_end(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("args", "expected_dtypes"),
+    [
+        ([], ["fp32", "fp16"]),
+        (["--quick"], ["fp32", "fp16"]),
+        (["--dtypes", "fp16"], ["fp16"]),
+    ],
+)
+def test_benchmark_cli_smoke_end_to_end(tmp_path: Path, args: list[str], expected_dtypes: list[str]) -> None:
     out_file = tmp_path / "bench.jsonl"
     rc = benchmark.main(
         [
-            "--quick",
+            *args,
             "--tokens",
             "64",
-            "--dtypes",
-            "float16",
             "--pair-widths",
             "128",
             "--repeats",
@@ -172,6 +185,9 @@ def test_benchmark_cli_smoke_end_to_end(tmp_path: Path) -> None:
     assert all(r["type"] == "result" for r in results)
     assert meta["schema_version"] == benchmark.SCHEMA_VERSION
     assert meta["config"]["tokens"] == [64]
+    assert meta["config"]["dtypes"] == expected_dtypes
+    assert {r["dtype"] for r in results} == set(expected_dtypes)
+    assert list(records[-1]["pairformer_block_ms"]) == expected_dtypes
     assert meta["system"]["chip"]
     assert "hardware_profiler" not in meta["system"]
     hw_uuid_hash = meta["system"]["hardware_uuid_hash"]
