@@ -1,0 +1,181 @@
+{
+  "$schema": "https://vega.github.io/schema/vega/v6.json",
+  "description": "Boltz-2 prediction time on Apple M1 Max for one 238-residue GFP monomer. PyTorch MPS versus MPS with highpairformer.mlx in seconds. FP32 fresh CLI 105.77 versus 64.42. FP32 with the model resident 40.83 versus 38.38. BF16 mixed fresh CLI 73.58 versus 56.52. BF16 mixed with the model resident 60.90 versus 38.66.",
+  "width": 858,
+  "height": 418,
+  "padding": 0,
+  "autosize": "none",
+  "background": "#ffffff",
+  "config": {
+    "text": { "font": "system-ui, -apple-system, BlinkMacSystemFont, sans-serif" }
+  },
+  "data": [
+    {
+      "name": "runs",
+      "values": [
+        { "id": "fp32-cli", "precision": "FP32", "mode": "Fresh CLI", "mps": 105.77, "mlx": 64.42 },
+        { "id": "fp32-resident", "precision": "FP32", "mode": "Model resident", "mps": 40.83, "mlx": 38.38 },
+        { "id": "bf16-cli", "precision": "BF16 mixed", "mode": "Fresh CLI", "mps": 73.58, "mlx": 56.52 },
+        { "id": "bf16-resident", "precision": "BF16 mixed", "mode": "Model resident", "mps": 60.90, "mlx": 38.66 }
+      ],
+      "transform": [
+        { "type": "formula", "as": "speedup", "expr": "datum.mps / datum.mlx" }
+      ]
+    },
+    {
+      "name": "bars",
+      "source": "runs",
+      "transform": [
+        { "type": "fold", "fields": ["mps", "mlx"], "as": ["backend", "seconds"] }
+      ]
+    },
+    {
+      "name": "backends",
+      "values": [
+        { "id": "mps", "label": "PyTorch MPS", "x": 26 },
+        { "id": "mlx", "label": "highpairformer.mlx", "x": 158 }
+      ]
+    },
+    {
+      "name": "ticks",
+      "values": [0, 20, 40, 60, 80, 100, 120]
+    },
+    {
+      "name": "headers",
+      "values": [
+        { "label": "PRECISION / RUN", "x": 26, "align": "left" },
+        { "label": "SECONDS", "x": 176, "align": "left" },
+        { "label": "SPEEDUP", "x": 795, "align": "center" }
+      ]
+    }
+  ],
+  "scales": [
+    { "name": "seconds", "type": "linear", "domain": [0, 120], "range": [176, 727] },
+    { "name": "row", "type": "band", "domain": { "data": "runs", "field": "id" }, "range": [130, { "signal": "height - 56" }] },
+    { "name": "backend", "type": "ordinal", "domain": ["mps", "mlx"], "range": ["#a0a8b4", "#f9c83e"] },
+    { "name": "barOutline", "type": "ordinal", "domain": ["mps", "mlx"], "range": ["#747f8e", "#9a6508"] }
+  ],
+  "marks": [
+    {
+      "type": "text",
+      "encode": { "enter": {
+        "x": { "value": 26 }, "y": { "value": 39 },
+        "text": { "value": "Boltz-2 prediction time" },
+        "fill": { "value": "#17212f" }, "fontSize": { "value": 28 }, "fontWeight": { "value": 700 }
+      } }
+    },
+    {
+      "type": "text",
+      "encode": { "enter": {
+        "x": { "value": 26 }, "y": { "value": 65 },
+        "text": { "value": "Apple M1 Max  ·  238-residue GFP monomer" },
+        "fill": { "value": "#4c596c" }, "fontSize": { "value": 14 }
+      } }
+    },
+    {
+      "type": "rect",
+      "from": { "data": "backends" },
+      "encode": { "enter": {
+        "x": { "field": "x" }, "y": { "value": 83 },
+        "width": { "value": 13 }, "height": { "value": 13 }, "cornerRadius": { "value": 3 },
+        "fill": { "scale": "backend", "field": "id" },
+        "stroke": { "scale": "barOutline", "field": "id" }, "strokeWidth": { "value": 0.75 }
+      } }
+    },
+    {
+      "type": "text",
+      "from": { "data": "backends" },
+      "encode": { "enter": {
+        "x": { "field": "x", "offset": 20 }, "y": { "value": 90 },
+        "baseline": { "value": "middle" }, "text": { "field": "label" },
+        "fill": { "value": "#283547" }, "fontSize": { "value": 13 }, "fontWeight": { "value": 600 }
+      } }
+    },
+    {
+      "type": "text",
+      "from": { "data": "headers" },
+      "encode": { "enter": {
+        "x": { "field": "x" }, "y": { "value": 122 }, "align": { "field": "align" },
+        "text": { "field": "label" }, "fill": { "value": "#4c596c" },
+        "fontSize": { "value": 11 }, "fontWeight": { "value": 700 }
+      } }
+    },
+    {
+      "type": "rule",
+      "from": { "data": "ticks" },
+      "encode": { "enter": {
+        "x": { "scale": "seconds", "field": "data" },
+        "y": { "value": 132 }, "y2": { "signal": "height - 57" },
+        "stroke": { "signal": "datum.data === 0 ? '#a0a8b4' : '#e2e6eb'" }
+      } }
+    },
+    {
+      "type": "text",
+      "from": { "data": "ticks" },
+      "encode": { "enter": {
+        "x": { "scale": "seconds", "field": "data" }, "y": { "signal": "height - 40" },
+        "text": { "field": "data" }, "align": { "value": "center" },
+        "fill": { "value": "#4c596c" }, "fontSize": { "value": 11 }
+      } }
+    },
+    {
+      "type": "text",
+      "from": { "data": "runs" },
+      "encode": { "enter": {
+        "x": { "value": 26 }, "y": { "scale": "row", "field": "id", "band": 0.5, "offset": -7 },
+        "baseline": { "value": "middle" }, "text": { "field": "precision" },
+        "fill": { "value": "#17212f" }, "fontSize": { "value": 15 }, "fontWeight": { "value": 700 }
+      } }
+    },
+    {
+      "type": "text",
+      "from": { "data": "runs" },
+      "encode": { "enter": {
+        "x": { "value": 26 }, "y": { "scale": "row", "field": "id", "band": 0.5, "offset": 11 },
+        "baseline": { "value": "middle" }, "text": { "field": "mode" },
+        "fill": { "value": "#4c596c" }, "fontSize": { "value": 12 }
+      } }
+    },
+    {
+      "type": "rect",
+      "from": { "data": "bars" },
+      "encode": { "enter": {
+        "x": { "scale": "seconds", "value": 0 },
+        "x2": { "scale": "seconds", "field": "seconds" },
+        "y": { "signal": "scale('row', datum.id) + bandwidth('row') / 2 + (datum.backend === 'mps' ? -18 : 3)" },
+        "height": { "value": 15 }, "cornerRadiusTopRight": { "value": 4 }, "cornerRadiusBottomRight": { "value": 4 },
+        "fill": { "scale": "backend", "field": "backend" },
+        "stroke": { "scale": "barOutline", "field": "backend" }, "strokeWidth": { "value": 0.75 }
+      } }
+    },
+    {
+      "type": "text",
+      "from": { "data": "bars" },
+      "encode": { "enter": {
+        "x": { "scale": "seconds", "field": "seconds", "offset": 9 },
+        "y": { "signal": "scale('row', datum.id) + bandwidth('row') / 2 + (datum.backend === 'mps' ? -10.5 : 10.5)" },
+        "baseline": { "value": "middle" }, "text": { "signal": "format(datum.seconds, '.2f') + ' s'" },
+        "fill": { "signal": "datum.backend === 'mps' ? '#283547' : '#805308'" },
+        "fontSize": { "value": 13 }, "fontWeight": { "value": 600 }
+      } }
+    },
+    {
+      "type": "text",
+      "from": { "data": "runs" },
+      "encode": { "enter": {
+        "x": { "value": 795 }, "y": { "scale": "row", "field": "id", "band": 0.5 },
+        "baseline": { "value": "middle" }, "align": { "value": "center" },
+        "text": { "signal": "format(datum.speedup, '.2f') + '×'" },
+        "fill": { "value": "#805308" }, "fontSize": { "value": 22 }, "fontWeight": { "value": 700 }
+      } }
+    },
+    {
+      "type": "text",
+      "encode": { "enter": {
+        "x": { "value": 26 }, "y": { "signal": "height - 18" },
+        "text": { "value": "Fresh CLI includes setup and file output. Model resident measures inference with the weights and input already loaded." },
+        "fill": { "value": "#4c596c" }, "fontSize": { "value": 11 }
+      } }
+    }
+  ]
+}
