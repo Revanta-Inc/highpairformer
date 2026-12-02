@@ -1,6 +1,6 @@
 {
   "$schema": "https://vega.github.io/schema/vega/v6.json",
-  "description": "Boltz-2 prediction time on Apple M1 Max for one 238-residue GFP monomer. PyTorch MPS versus MPS with highpairformer.mlx in seconds. FP32 fresh CLI 105.77 versus 64.42. FP32 with the model resident 40.83 versus 38.38. BF16 mixed fresh CLI 73.58 versus 56.52. BF16 mixed with the model resident 60.90 versus 38.66.",
+  "description": "Boltz-2 prediction time on Apple M1 Max for one 238-residue GFP monomer. Median of four timings per backend. PyTorch MPS versus MPS with highpairformer.mlx in seconds. FP32 fresh CLI 58.79 versus 47.77. FP32 model resident 40.30 versus 27.46. BF16 mixed fresh CLI 61.73 versus 49.30. BF16 mixed model resident 39.19 versus 29.82.",
   "width": 858,
   "height": 418,
   "padding": 0,
@@ -13,10 +13,10 @@
     {
       "name": "runs",
       "values": [
-        { "id": "fp32-cli", "precision": "FP32", "mode": "Fresh CLI", "mps": 105.77, "mlx": 64.42 },
-        { "id": "fp32-resident", "precision": "FP32", "mode": "Model resident", "mps": 40.83, "mlx": 38.38 },
-        { "id": "bf16-cli", "precision": "BF16 mixed", "mode": "Fresh CLI", "mps": 73.58, "mlx": 56.52 },
-        { "id": "bf16-resident", "precision": "BF16 mixed", "mode": "Model resident", "mps": 60.90, "mlx": 38.66 }
+        { "id": "fp32-cli", "precision": "FP32", "mode": "Fresh CLI", "mps": 58.79, "mlx": 47.77 },
+        { "id": "fp32-resident", "precision": "FP32", "mode": "Model resident", "mps": 40.30, "mlx": 27.46 },
+        { "id": "bf16-cli", "precision": "BF16 mixed", "mode": "Fresh CLI", "mps": 61.73, "mlx": 49.30 },
+        { "id": "bf16-resident", "precision": "BF16 mixed", "mode": "Model resident", "mps": 39.19, "mlx": 29.82 }
       ],
       "transform": [
         { "type": "formula", "as": "speedup", "expr": "datum.mps / datum.mlx" }
@@ -38,7 +38,7 @@
     },
     {
       "name": "ticks",
-      "values": [0, 20, 40, 60, 80, 100, 120]
+      "values": [0, 20, 40, 60, 80]
     },
     {
       "name": "headers",
@@ -50,7 +50,7 @@
     }
   ],
   "scales": [
-    { "name": "seconds", "type": "linear", "domain": [0, 120], "range": [176, 727] },
+    { "name": "seconds", "type": "linear", "domain": [0, 80], "range": [176, 727] },
     { "name": "row", "type": "band", "domain": { "data": "runs", "field": "id" }, "range": [130, { "signal": "height - 56" }] },
     { "name": "backend", "type": "ordinal", "domain": ["mps", "mlx"], "range": ["#a0a8b4", "#f9c83e"] },
     { "name": "barOutline", "type": "ordinal", "domain": ["mps", "mlx"], "range": ["#747f8e", "#9a6508"] }
@@ -173,7 +173,7 @@
       "type": "text",
       "encode": { "enter": {
         "x": { "value": 26 }, "y": { "signal": "height - 18" },
-        "text": { "value": "Fresh CLI includes setup and file output. Model resident measures inference with the weights and input already loaded." },
+        "text": { "value": "Fresh CLI includes setup and output. Resident runs reuse weights and input. Each bar is the median of four timings." },
         "fill": { "value": "#4c596c" }, "fontSize": { "value": 11 }
       } }
     }

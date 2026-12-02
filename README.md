@@ -101,9 +101,9 @@ While `highpairformer` defaults to `cuequivariance`-compatible shapes so existin
 
 ## Benchmarks
 
-![Boltz-2 prediction time on Apple M1 Max. PyTorch MPS vs. highpairformer.mlx in seconds. FP32 fresh CLI, 105.77 vs. 64.42. FP32 with the model resident, 40.83 vs. 38.38. BF16 mixed fresh CLI, 73.58 vs. 56.52. BF16 mixed with the model resident, 60.90 vs. 38.66.](docs/benchmarks/boltz2-mps.svg)
+![Median Boltz-2 prediction time on Apple M1 Max. PyTorch MPS vs. highpairformer.mlx in seconds. FP32 fresh CLI, 58.79 vs. 47.77. FP32 model resident, 40.30 vs. 27.46. BF16 mixed fresh CLI, 61.73 vs. 49.30. BF16 mixed model resident, 39.19 vs. 29.82.](docs/benchmarks/boltz2-mps.svg)
 
-Both backends used `--accelerator mps` to predict one 238-residue GFP monomer without an MSA. The highpairformer variant ran triangle attention and multiplication in MLX. BF16 mixed precision used a local MPS override and kept diffusion sampling in FP32. Each row shows one timed comparison. [Boltz-2 revision](https://github.com/Novel-Therapeutics/boltz-community/commit/d91963a31900df736accc2eaf6e722b8ebf9f586) · [Vega source](docs/benchmarks/boltz2-mps.vg.json)
+Both backends used `--accelerator mps` to predict one 238-residue GFP monomer without an MSA. The highpairformer variant ran triangle attention and multiplication in MLX. BF16 mixed precision used a local MPS override and kept diffusion sampling in FP32. Each bar shows the median of four timings, with backend order alternated between blocks. Resident timings use two repeats in each of two loaded-model sessions per backend. [Boltz-2 revision](https://github.com/Novel-Therapeutics/boltz-community/commit/d91963a31900df736accc2eaf6e722b8ebf9f586) · [Vega source](docs/benchmarks/boltz2-mps.vg.json)
 
 ### Kernel benchmark suite
 
