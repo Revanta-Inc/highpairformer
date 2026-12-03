@@ -12,6 +12,7 @@ from typing import Any
 
 import torch
 
+from highpairformer.kernels.metal._attention import simd_attention_tile
 from highpairformer.kernels.metal._shaders import (
     ATTENTION,
     GEMM_RESIDUAL_FP16,
@@ -308,33 +309,17 @@ def mps_attention_forward(
     batch, rows, q2, q3, width = q.shape
     _, _, k2, k3, _ = k.shape
     sq, heads = (q2, q3) if sequence_major else (q3, q2)
-    dp = (width + 7) // 8 * 8
+    dtype_name = _DTYPE_TO_MSL[q.dtype]
     get_name = getattr(torch.backends.mps, "get_name", None)
     register_q = width == 32 and get_name is not None and get_name().split()[:2] == ["Apple", "M1"]
-    if register_q:
-        bq, bk = (32, 16) if q.dtype == torch.float16 else (64, 32)
-    elif not stats and dp <= 48:
-        bq, bk = (32, 16) if q.dtype == torch.bfloat16 and dp > 32 else (64, 32)
-    elif dp <= 32:
-        bq, bk = (64, 32) if q.dtype == torch.float32 else (32, 16)
-    elif dp <= 48:
-        bq, bk = (32, 16) if q.dtype != torch.float32 else (32, 32)
-    elif dp <= 64:
-        if q.dtype == torch.float16:
-            bq, bk = 32, 16
-        elif q.dtype == torch.bfloat16:
-            bq, bk = 32, 32
-        else:
-            bq, bk = 16, 32
-    else:
-        bq, bk = 16, 16
-
-    threads = bq * 4
+    tile = simd_attention_tile(width, dtype_name, sq, stats=stats, register_q=register_q)
+    bq, bk, dp = tile.queries_per_threadgroup, tile.keys_per_tile, tile.padded_head_width
+    threads = tile.simdgroups_per_threadgroup * 32
     grid = (threads * ((sq + bq - 1) // bq), batch * rows, heads)
     group = (threads, 1, 1)
 
     out = torch.empty_like(q)
-    kernel = _compile_attention(_DTYPE_TO_MSL[q.dtype], dp, bq, bk, sequence_major, has_mask, stats, register_q)
+    kernel = _compile_attention(dtype_name, dp, bq, bk, sequence_major, has_mask, stats, tile.register_q)
     if stats:
         stat_shape = (batch, rows, heads, sq, 1)
         lse = torch.empty(stat_shape, device=q.device, dtype=torch.float32)

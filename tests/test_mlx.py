@@ -84,21 +84,22 @@ def test_triangle_attention_parity_and_vjp(layout: str, dtype: mx.Dtype, atol: f
             np.testing.assert_allclose(np.asarray(gm), np.asarray(gr), atol=1e-3, rtol=1e-3)
 
 
-@pytest.mark.parametrize("width", [31, 32])
-def test_triangle_attention_offset_and_rectangular_tail(width: int) -> None:
+@pytest.mark.parametrize(("width", "layout"), [(31, "BNSHD"), (32, "BNSHD"), (64, "BNSHD"), (64, "BNHSD")])
+def test_triangle_attention_offset_and_rectangular_tail(width: int, layout: str) -> None:
     rng = np.random.default_rng(81)
 
     def tensor(length: int) -> mx.array:
         shape = (2, 3, length, 2, width)
         storage = mx.array(rng.standard_normal(1 + np.prod(shape)).astype(np.float32))
-        return storage[1:].reshape(shape)
+        array = storage[1:].reshape(shape)
+        return array if layout == "BNSHD" else array.swapaxes(2, 3)
 
     q, k, v = tensor(65), tensor(35), tensor(35)
     bias = mx.array(rng.standard_normal((1, 1, 2, 65, 35)).astype(np.float32))
     mask = mx.array(rng.random((2, 3, 1, 1, 35)) > 0.3)
     mask[:, 0] = False
-    metal = hp.triangle_attention(q, k, v, bias, mask, layout="BNSHD", fallback=False)
-    reference = hp.triangle_attention(q, k, v, bias, mask, layout="BNSHD", fallback=True)
+    metal = hp.triangle_attention(q, k, v, bias, mask, layout=layout, fallback=False)
+    reference = hp.triangle_attention(q, k, v, bias, mask, layout=layout, fallback=True)
     for actual, expected in zip(metal, reference, strict=True):
         np.testing.assert_allclose(np.asarray(actual), np.asarray(expected), atol=2e-5, rtol=2e-5)
 

@@ -1,8 +1,8 @@
 """highpairformer: Apple Silicon Metal/MLX drop-in for cuEquivariance across JAX, PyTorch, and MLX.
 
 - ``import highpairformer as cueq`` or ``import highpairformer.jax as cueq``:
-  drop-in for ``cuequivariance_jax`` plus a zero-patch Jaxpr-to-MLX GPU runtime
-  (``jit``, ``filter_jit``, ``grad``, ``value_and_grad``, ``compile_stage``).
+  drop-in for ``cuequivariance_jax`` plus GPU runtime dispatch
+  (``jit``, ``filter_jit``, ``grad``, ``value_and_grad``).
 - ``import highpairformer.torch as cueq``:
   drop-in for ``cuequivariance_torch`` with ``torch.mps.compile_shader`` Metal kernels.
 - ``import highpairformer.mlx as hpf``:
@@ -17,9 +17,9 @@ from highpairformer._precision import Precision
 if TYPE_CHECKING:
     from highpairformer import jax, mlx, torch
     from highpairformer.jax import (
+        active_backend,
         available,
         biased_attention,
-        compile_stage,
         filter_jit,
         grad,
         jit,
@@ -31,9 +31,9 @@ if TYPE_CHECKING:
 
 __all__ = [
     "Precision",
+    "active_backend",
     "available",
     "biased_attention",
-    "compile_stage",
     "filter_jit",
     "grad",
     "jax",
@@ -49,9 +49,9 @@ __all__ = [
 _SUBMODULES = frozenset({"jax", "mlx", "torch"})
 _JAX_EXPORTS = frozenset(
     {
+        "active_backend",
         "available",
         "biased_attention",
-        "compile_stage",
         "filter_jit",
         "grad",
         "jit",

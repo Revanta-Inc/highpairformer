@@ -12,14 +12,20 @@ from tests.conftest import requires_torch_mps
 
 @requires_torch_mps
 @pytest.mark.parametrize("layout", ["BNHSD", "BNSHD"])
-@pytest.mark.parametrize("dtype,atol", [(torch.float32, 1e-4), (torch.float16, 2e-2), (torch.bfloat16, 4e-2)])
+@pytest.mark.parametrize(
+    "dtype,atol,s,d",
+    [
+        (torch.float32, 1e-4, 19, 32), (torch.float16, 2e-2, 19, 32),
+        (torch.bfloat16, 4e-2, 19, 32), (torch.float32, 1e-4, 65, 64),
+    ],
+)
 @pytest.mark.parametrize("masked", [False, True])
 def test_triangle_attention_mps_parity_and_backward(
-    layout: str, dtype: torch.dtype, atol: float, masked: bool
+    layout: str, dtype: torch.dtype, atol: float, s: int, d: int, masked: bool
 ) -> None:
     torch.manual_seed(11)
     dev = torch.device("mps")
-    b, n, h, s, d = 1, 4, 2, 19, 32
+    b, n, h = 1, 4, 2
     shape = (b, n, h, s, d) if layout == "BNHSD" else (b, n, s, h, d)
     q = torch.randn(shape, device=dev, dtype=dtype)
     k = torch.randn(shape, device=dev, dtype=dtype)

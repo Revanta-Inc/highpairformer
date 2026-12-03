@@ -129,6 +129,31 @@ def triangle_multiplicative_update(
         )
     )
     precision = Precision(int(precision))
+    if fallback is not True and not _runtime.is_mlx_tracing():
+        backend = _runtime.active_kernel_backend()
+        if backend is not None and hasattr(backend, "triangle_multiplicative_update"):
+            return backend.triangle_multiplicative_update(
+                x,
+                direction=direction,
+                key=key,
+                mask=mask,
+                norm_in_weight=norm_in_weight,
+                norm_in_bias=norm_in_bias,
+                p_in_weight=p_in_weight,
+                p_in_bias=p_in_bias,
+                g_in_weight=g_in_weight,
+                g_in_bias=g_in_bias,
+                norm_out_weight=norm_out_weight,
+                norm_out_bias=norm_out_bias,
+                p_out_weight=p_out_weight,
+                p_out_bias=p_out_bias,
+                g_out_weight=g_out_weight,
+                g_out_bias=g_out_bias,
+                eps=eps,
+                precision=precision,
+                fallback=fallback,
+            )
+
     dt = x.dtype
     keys = jax.random.split(key, 4) if key is not None else (None, None, None, None)
 
@@ -142,9 +167,10 @@ def triangle_multiplicative_update(
     wg_out = g_out_weight if g_out_weight is not None else _lecun_normal((d_out, d_in), keys[3], dt)
 
     has_bias = any(b is not None for b in (p_in_bias, g_in_bias, p_out_bias, g_out_bias))
+
     if (
         fallback is not True
-        and _runtime.is_tracing()
+        and _runtime.is_mlx_tracing()
         and precision == Precision.DEFAULT
         and not has_bias
         and x.ndim == 3
@@ -153,7 +179,9 @@ def triangle_multiplicative_update(
         and d_in <= 512
         and dt in (jnp.bfloat16, jnp.float16)
     ):
-        return _runtime.mark_trimul(
+        from highpairformer.jax import _mlx
+
+        return _mlx.mark_trimul(
             x,
             mask,
             (nw_in, nb_in, wp_in, wg_in, nw_out, nb_out, wp_out, wg_out),
@@ -246,13 +274,30 @@ def triangle_attention(
     scale_f = 1.0 / math.sqrt(d) if scale is None else float(scale)
     prec = Precision.DEFAULT if precision is None else Precision(int(precision))
 
+    if fallback is not True and not _runtime.is_mlx_tracing():
+        backend = _runtime.active_kernel_backend()
+        if backend is not None and hasattr(backend, "triangle_attention"):
+            return backend.triangle_attention(
+                q,
+                k,
+                v,
+                bias,
+                mask=mask,
+                scale=scale_f,
+                precision=precision,
+                layout=layout,
+                fallback=fallback,
+            )
+
     if (
         fallback is not True
-        and _runtime.is_tracing()
+        and _runtime.is_mlx_tracing()
         and d <= 128
         and q.dtype in (jnp.float16, jnp.bfloat16, jnp.float32)
     ):
-        return _runtime.mark_triattn(
+        from highpairformer.jax import _mlx
+
+        return _mlx.mark_triattn(
             q,
             k,
             v,
@@ -305,8 +350,44 @@ def biased_attention(
     bias_b = jnp.broadcast_to(bias, (*batch, h, sq, sk))
     mask_b = None if mask is None else jnp.broadcast_to(mask, (*batch, 1, 1, sk))
     scale_f = 1.0 / math.sqrt(d) if scale is None else float(scale)
-    if fallback is not True and _runtime.is_tracing() and q.ndim == 4 and d <= 128:
-        return _runtime.mark_attention(
+    if fallback is not True and not _runtime.is_mlx_tracing():
+        backend = _runtime.active_kernel_backend()
+        if backend is not None:
+            if hasattr(backend, "biased_attention"):
+                return backend.biased_attention(
+                    q,
+                    k,
+                    v,
+                    bias_b,
+                    mask=mask_b,
+                    scale=scale_f,
+                    fallback=fallback,
+                )
+            if hasattr(backend, "triangle_attention"):
+                size = math.prod(batch) if batch else 1
+                supports = getattr(backend, "supports_triangle_attention", None)
+                if size > 0 and sq > 0 and (fallback is False or supports is None or supports(q.dtype, d)):
+                    q5 = q.reshape(size, 1, sq, h, d)
+                    k5 = k.astype(q.dtype).reshape(size, 1, sk, h, d)
+                    v5 = v.astype(q.dtype).reshape(size, 1, sk, h, d)
+                    bias5 = bias_b.reshape(size, 1, h, sq, sk)
+                    mask5 = None if mask_b is None else mask_b.reshape(size, 1, 1, 1, sk)
+                    out = backend.triangle_attention(
+                        q5,
+                        k5,
+                        v5,
+                        bias5,
+                        mask=mask5,
+                        scale=scale_f,
+                        layout="BNSHD",
+                        fallback=fallback,
+                    )[0]
+                    return out.reshape(q.shape)
+
+    if fallback is not True and _runtime.is_mlx_tracing() and q.ndim == 4 and d <= 128:
+        from highpairformer.jax import _mlx
+
+        return _mlx.mark_attention(
             q,
             k,
             v,
@@ -355,21 +436,63 @@ def swiglu_transition(
 ) -> jax.Array:
     """Normalized SwiGLU transition with optional fused preceding residual update."""
     comp = x.dtype if matmul_dtype is None else jnp.dtype(matmul_dtype)
-    if fallback is not True and _runtime.supports_swiglu(comp, int(x.shape[-1]), w12, w3):
-        return _runtime.mark_swiglu(
-            x,
-            norm_weight,
-            norm_bias,
-            w12,
-            w3,
-            eps=eps,
-            residual=residual,
-            update=update,
-            matmul_dtype=comp,
-            fallback=lambda a, nw, nb, m12, m3, update=None: _swiglu_reference(
-                a, nw, nb, m12, m3, eps=eps, residual=residual, update=update, matmul_dtype=comp
-            ),
-        )
+    if fallback is not True and not _runtime.is_mlx_tracing():
+        backend = _runtime.active_kernel_backend()
+        if backend is not None:
+            if hasattr(backend, "swiglu_transition"):
+                return backend.swiglu_transition(
+                    x,
+                    norm_weight,
+                    norm_bias,
+                    w12,
+                    w3,
+                    eps=eps,
+                    residual=residual,
+                    update=update,
+                    matmul_dtype=comp,
+                    fallback=fallback,
+                )
+            swiglu_bf16 = getattr(backend, "swiglu_bf16", None)
+            swiglu_supported = getattr(backend, "swiglu_bf16_supported", None)
+            stream_dtype = x.dtype if update is None else jnp.result_type(x.dtype, update.dtype)
+            if (
+                swiglu_bf16 is not None
+                and swiglu_supported is not None
+                and x.ndim >= 2
+                and (update is None or update.shape == x.shape)
+                and jnp.dtype(stream_dtype) in (jnp.bfloat16, jnp.float32)
+                and jax.config.jax_default_matmul_precision is None
+                and swiglu_supported(int(x.shape[-1]), w12, w3, matmul_dtype=comp)
+            ):
+                out = swiglu_bf16(
+                    x,
+                    norm_weight,
+                    norm_bias,
+                    w12,
+                    w3,
+                    eps=eps,
+                    residual=residual,
+                    update=update,
+                )
+                return out if residual or out.dtype == stream_dtype else out.astype(stream_dtype)
+    if fallback is not True and _runtime.is_mlx_tracing():
+        from highpairformer.jax import _mlx
+
+        if _mlx.supports_swiglu(comp, int(x.shape[-1]), w12, w3):
+            return _mlx.mark_swiglu(
+                x,
+                norm_weight,
+                norm_bias,
+                w12,
+                w3,
+                eps=eps,
+                residual=residual,
+                update=update,
+                matmul_dtype=comp,
+                fallback=lambda a, nw, nb, m12, m3, update=None: _swiglu_reference(
+                    a, nw, nb, m12, m3, eps=eps, residual=residual, update=update, matmul_dtype=comp
+                ),
+            )
     return _swiglu_reference(
         x, norm_weight, norm_bias, w12, w3, eps=eps, residual=residual, update=update, matmul_dtype=comp
     )
