@@ -159,6 +159,70 @@ def test_attention_comparison_requires_fp16(tmp_path: Path) -> None:
     assert not out.exists()
 
 
+def test_d64_fp32_simd_dispatch() -> None:
+    from highpairformer.kernels.metal._attention import simd_attention_tile
+
+    for stats in (False, True):
+        for width, dtype, sq, expected in [
+            (64, "float", 64, 64), (64, "float", 512, 64),
+            (64, "float", 63, 16), (63, "float", 512, 16), (64, "half", 512, 32), (64, "bfloat", 512, 32),
+        ]:
+            tile = simd_attention_tile(width, dtype, sq, stats=stats)
+            assert (tile.queries_per_threadgroup, tile.keys_per_tile) == (expected, 16 if dtype == "half" else 32)
+
+
+@pytest.mark.parametrize("other", [["--dtypes", "fp16"], ["--compare-attention-backends"]])
+def test_query_tile_comparison_rejects_incompatible_modes(tmp_path: Path, other: list[str]) -> None:
+    out = tmp_path / "results.jsonl"
+    with pytest.raises(SystemExit) as error:
+        benchmark.main(["--compare-query-tiles", *other, "--output", str(out)])
+    assert error.value.code == 2
+    assert not out.exists()
+
+
+@requires_mlx_metal
+def test_query_tile_comparison(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    from highpairformer.mlx import triattn
+
+    original = triattn._attention_kernel
+    calls = []
+
+    def kernel(*, stats=True):
+        dispatch = original(stats=stats)
+
+        def trace(*, inputs, template, **kwargs):
+            geometry = dict(template)
+            calls.append((tuple(map(id, inputs)), geometry["BQ"], geometry["BK"]))
+            return dispatch(inputs=inputs, template=template, **kwargs)
+
+        return trace
+
+    monkeypatch.setattr(triattn, "_attention_kernel", kernel)
+    out = tmp_path / "tiles.jsonl"
+    assert benchmark.main([
+        "--compare-query-tiles", "--tokens", "65", "--warmup", "0", "--repeats", "3", "--jsonl", "--output", str(out),
+    ]) == 0
+    assert capsys.readouterr().out == out.read_text()
+    meta, row, summary = [json.loads(line) for line in out.read_text().splitlines()]
+    assert meta["config"]["dtypes"] == ["fp32"] and meta["config"]["compare_query_tiles"]
+    assert meta["config"]["compare_reference"] is False
+    assert summary["total_cases"] == 1 and row["variant"] == "d64_bnshd" and row["dtype"] == "fp32"
+    assert row["params"]["heads"] == 4 and row["params"]["head_width"] == 64
+    assert {key for _, _, key in calls} == {32}
+    assert len({inputs for inputs, _, _ in calls}) == 1
+    assert [bq for _, bq, _ in calls[:9]] == [16, 32, 64, 32, 64, 16, 64, 16, 32]
+    timings = row["query_tiles"]
+    selected = row["params"]["attention_tiles"]["simd"]["queries_per_threadgroup"]
+    assert selected == 64
+    assert row["median_ms"] == timings[str(selected)]["median_ms"]
+    assert set(timings) == {"16", "32", "64"}
+    for result in timings.values():
+        assert len(result["samples_ms"]) == 3
+        pairs = zip(timings["16"]["samples_ms"], result["samples_ms"], strict=True)
+        assert result["paired_speedup_vs_bq16"] == round(median(old / new for old, new in pairs), 3)
+        assert max(result["max_abs_diff_vs_bq16"].values()) < 1e-5
+
+
 @requires_mlx_metal
 def test_attention_comparison_reports_os_minimum(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
     from highpairformer.mlx import _tensorops

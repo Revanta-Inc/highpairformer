@@ -13,18 +13,18 @@
     {
       "name": "trials",
       "values": [
-        {"condition": "gfp", "backend": "mps", "trial": 1, "trunk": 22.457160666, "diffusion": 14.783504209},
-        {"condition": "gfp", "backend": "mps", "trial": 2, "trunk": 21.657272, "diffusion": 14.6325755},
-        {"condition": "gfp", "backend": "mps", "trial": 3, "trunk": 21.683375292, "diffusion": 14.61592},
-        {"condition": "gfp", "backend": "mps", "trial": 4, "trunk": 21.857921667, "diffusion": 14.585570875},
-        {"condition": "gfp", "backend": "mlx", "trial": 1, "trunk": 11.520460458, "diffusion": 10.416897334},
-        {"condition": "gfp", "backend": "mlx", "trial": 2, "trunk": 11.240055041, "diffusion": 10.519594209},
-        {"condition": "gfp", "backend": "mlx", "trial": 3, "trunk": 11.077413166, "diffusion": 10.208490334},
-        {"condition": "gfp", "backend": "mlx", "trial": 4, "trunk": 11.139714625, "diffusion": 10.442828083},
-        {"condition": "amylase", "backend": "mps", "trial": 1, "trunk": 143.499233333, "diffusion": 28.021511667},
-        {"condition": "amylase", "backend": "mps", "trial": 2, "trunk": 148.252505958, "diffusion": 27.720210584},
-        {"condition": "amylase", "backend": "mlx", "trial": 1, "trunk": 53.966534458, "diffusion": 21.040554917},
-        {"condition": "amylase", "backend": "mlx", "trial": 2, "trunk": 53.135078208, "diffusion": 20.239409834}
+        {"condition": "gfp", "backend": "mps", "trial": 1, "trunk": 20.629891709, "diffusion": 14.597141416},
+        {"condition": "gfp", "backend": "mps", "trial": 2, "trunk": 22.731116334, "diffusion": 14.692009125},
+        {"condition": "gfp", "backend": "mps", "trial": 3, "trunk": 21.714689083, "diffusion": 14.8652555},
+        {"condition": "gfp", "backend": "mps", "trial": 4, "trunk": 21.935181375, "diffusion": 14.755013375},
+        {"condition": "gfp", "backend": "mlx", "trial": 1, "trunk": 11.291602708, "diffusion": 10.655367917},
+        {"condition": "gfp", "backend": "mlx", "trial": 2, "trunk": 11.415178917, "diffusion": 10.748724416},
+        {"condition": "gfp", "backend": "mlx", "trial": 3, "trunk": 11.060902959, "diffusion": 10.263491083},
+        {"condition": "gfp", "backend": "mlx", "trial": 4, "trunk": 11.428666166, "diffusion": 10.315165834},
+        {"condition": "amylase", "backend": "mps", "trial": 1, "trunk": 137.87590625, "diffusion": 27.763138834},
+        {"condition": "amylase", "backend": "mps", "trial": 2, "trunk": 137.553064208, "diffusion": 29.675180708},
+        {"condition": "amylase", "backend": "mlx", "trial": 1, "trunk": 52.148740708, "diffusion": 20.120635792},
+        {"condition": "amylase", "backend": "mlx", "trial": 2, "trunk": 53.179346666, "diffusion": 19.706745875}
       ]
     },
     {

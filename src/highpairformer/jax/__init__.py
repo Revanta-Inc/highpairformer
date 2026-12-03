@@ -1,8 +1,7 @@
-"""JAX frontend and zero-patch Jaxpr-to-MLX runtime for Apple Silicon.
+"""JAX frontend and backend-agnostic dispatch for highpairformer.
 
 Drop-in replacement for ``cuequivariance_jax`` triangle ops plus ``jit``,
-``filter_jit``, ``grad``, ``value_and_grad``, and ``compile_stage`` backed by
-MLX and fused Metal kernels.
+``filter_jit``, ``grad``, and ``value_and_grad``.
 """
 
 from highpairformer._precision import Precision
@@ -13,50 +12,24 @@ from highpairformer.jax._ops import (
     triangle_multiplicative_update,
 )
 from highpairformer.jax._runtime import (
-    MlxStageExecutable,
+    active_backend,
     available,
-    compile_stage,
     filter_jit,
     grad,
-    is_m1_gpu,
-    is_tracing,
     jit,
-    mark,
-    mark_attention,
-    mark_layer_norm,
-    mark_swiglu,
-    mark_triattn,
-    mark_trimul,
-    register_custom,
-    supports_swiglu,
-    tracing,
-    use_fp16_compute,
     value_and_grad,
 )
 
 __all__ = [
-    "MlxStageExecutable",
     "Precision",
+    "active_backend",
     "available",
     "biased_attention",
-    "compile_stage",
     "filter_jit",
     "grad",
-    "is_m1_gpu",
-    "is_tracing",
     "jit",
-    "mark",
-    "mark_attention",
-    "mark_layer_norm",
-    "mark_swiglu",
-    "mark_triattn",
-    "mark_trimul",
-    "register_custom",
-    "supports_swiglu",
     "swiglu_transition",
-    "tracing",
     "triangle_attention",
     "triangle_multiplicative_update",
-    "use_fp16_compute",
     "value_and_grad",
 ]

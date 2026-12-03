@@ -353,6 +353,7 @@ def _measure_interleaved(
     repeats: int,
     measure_memory: set[str],
     paired: bool = False,
+    keep_samples: bool = False,
 ) -> dict[str, _TimingStats]:
     """Interleave GPU contenders per repeat so thermal/clock drift affects all equally."""
     import mlx.core as mx
@@ -396,9 +397,19 @@ def _measure_interleaved(
             "p95_ms": round(sorted_t[p95_idx], 3),
             "peak_memory_mb": round(peak_bytes / (1024**2), 2),
         }
-        if paired:
+        if paired or keep_samples:
             stats[name]["samples_ms"] = timings[name]
     return stats
+
+
+def _max_abs_differences(names: tuple[str, ...], actual: Any, reference: Any) -> dict[str, float | None]:
+    import mlx.core as mx
+
+    differences = {}
+    for name, x, y in zip(names, actual, reference, strict=True):
+        delta = cast(float, mx.max(mx.abs(x.astype(mx.float32) - y.astype(mx.float32))).item())
+        differences[name] = delta if math.isfinite(delta) else None
+    return differences
 
 
 def _record_case(
@@ -417,18 +428,25 @@ def _record_case(
     compare_cpu: bool,
     compare_reference: bool,
     simd_fn: Callable[[], Any] | None = None,
+    query_tile_fns: dict[int, Callable[[], Any]] | None = None,
 ) -> dict[str, Any]:
     import mlx.core as mx
 
-    gpu_fns: dict[str, Callable[[], Any]] = {backend: metal_fn}
+    if query_tile_fns is None:
+        primary = backend
+        gpu_fns = {primary: metal_fn}
+    else:
+        primary = f"BQ{params['attention_tiles']['simd']['queries_per_threadgroup']}"
+        gpu_fns = {f"BQ{bq}": fn for bq, fn in query_tile_fns.items()}
     if simd_fn is not None:
         gpu_fns["simd"] = simd_fn
     if compare_reference and ref_fn is not None:
         gpu_fns["ref"] = ref_fn
     gpu_stats = _measure_interleaved(
-        gpu_fns, warmup=warmup, repeats=repeats, measure_memory=set(gpu_fns), paired=simd_fn is not None
+        gpu_fns, warmup=warmup, repeats=repeats, measure_memory=set(gpu_fns),
+        paired=simd_fn is not None, keep_samples=query_tile_fns is not None,
     )
-    m_stats = gpu_stats[backend]
+    m_stats = gpu_stats[primary]
     tflops = round(flops / (m_stats["median_ms"] * 1e9), 3) if m_stats["median_ms"] > 0 else 0.0
     entry: dict[str, Any] = {
         "op": op,
@@ -449,12 +467,22 @@ def _record_case(
         mx.eval(*tensor_outputs)
         simd_outputs = simd_fn()
         names = ("out", "lse", "amax") if op == "triangle_attention" else ("pair", "triangle_attention", "single")
-        differences = {}
-        for name, t, s in zip(names, tensor_outputs, simd_outputs, strict=True):
-            delta = cast(float, mx.max(mx.abs(t.astype(mx.float32) - s.astype(mx.float32))).item())
-            differences[name] = delta if math.isfinite(delta) else None
-        entry["max_abs_diff_vs_simd"] = differences
+        entry["max_abs_diff_vs_simd"] = _max_abs_differences(names, tensor_outputs, simd_outputs)
         del tensor_outputs, simd_outputs
+    if query_tile_fns is not None:
+        baseline = query_tile_fns[16]()
+        mx.eval(*baseline)
+        entry["query_tiles"] = {}
+        for bq, fn in query_tile_fns.items():
+            timing = gpu_stats[f"BQ{bq}"]
+            pairs = zip(gpu_stats["BQ16"]["samples_ms"], timing["samples_ms"], strict=True)
+            outputs = baseline if bq == 16 else fn()
+            entry["query_tiles"][str(bq)] = {
+                **timing,
+                "paired_speedup_vs_bq16": round(statistics.median(old / new for old, new in pairs), 3),
+                "max_abs_diff_vs_bq16": _max_abs_differences(("out", "lse", "amax"), outputs, baseline),
+            }
+        del baseline, outputs
     if "ref" in gpu_stats:
         r_stats = gpu_stats["ref"]
         entry["reference_median_ms"] = r_stats["median_ms"]
@@ -496,6 +524,7 @@ def run_benchmarks(
     compare_cpu: bool = True,
     compare_reference: bool = True,
     compare_attention_backends: bool = False,
+    compare_query_tiles: bool = False,
     on_result: Callable[[dict[str, Any]], None] | None = None,
     quiet: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -509,12 +538,14 @@ def run_benchmarks(
         triangle_attention,
         triangle_multiplicative_update,
     )
-    from highpairformer.mlx.triattn import _attention_tile, _tensorops_forward, _use_tensorops
+    from highpairformer.mlx.triattn import _attention_tile, _simd_forward, _tensorops_forward, _use_tensorops
 
     if not available():
         raise RuntimeError("highpairformer benchmark requires an active Apple Silicon Metal GPU")
     if compare_attention_backends:
         _check_attention_comparison(dtypes)
+    if compare_query_tiles and (dtypes != ["fp32"] or compare_attention_backends):
+        raise ValueError("--compare-query-tiles requires an FP32 SIMD tile comparison")
 
     mx.random.seed(42)
     results: list[dict[str, Any]] = []
@@ -528,8 +559,9 @@ def run_benchmarks(
         sq, sk = q.shape[axis], k.shape[axis]
         tiles = {}
         for name in backends:
-            tile = _attention_tile(width, q.dtype, tensorops=name == "tensorops")
+            tile = _attention_tile(width, q.dtype, sq, tensorops=name == "tensorops")
             info = tile._asdict()
+            info["queries_per_threadgroup"] = tile.queries_per_threadgroup
             if name == "tensorops":
                 info["full_tiles"] = tile.full_tiles(width, sq, sk)
                 if compare_attention_backends:
@@ -557,6 +589,8 @@ def run_benchmarks(
         cols = [f"{'op':30s}", f"{'variant':18s}", f"{'dtype':8s}", f"{'N':>4s}"]
         if compare_attention_backends:
             cols.extend([f"{'SIMD ms':>9s}", f"{'TensorOps ms':>12s}", f"{'SIMD/TO':>8s}"])
+        elif compare_query_tiles:
+            cols.extend([f"{'BQ16 ms':>9s}", f"{'BQ32 ms':>9s}", f"{'BQ64 ms':>9s}", f"{'16/64':>8s}", "default BQ"])
         else:
             cols.append(f"{'metal ms':>9s}")
         if compare_reference:
@@ -590,6 +624,11 @@ def run_benchmarks(
                 ])
             else:
                 parts.extend([f"{rec['median_ms']:9.2f}", f"{'—':>12s}", f"{'—':>8s}"])
+        elif compare_query_tiles:
+            tiles = rec["query_tiles"]
+            parts.extend(f"{tiles[str(bq)]['median_ms']:9.2f}" for bq in (16, 32, 64))
+            parts.append(f"{tiles['64']['paired_speedup_vs_bq16']:7.2f}x")
+            parts.append(f"{rec['params']['attention_tiles']['simd']['queries_per_threadgroup']:10d}")
         else:
             parts.append(f"{rec['median_ms']:9.2f}")
         if compare_reference:
@@ -627,11 +666,26 @@ def run_benchmarks(
 
             # 1. Triangle Attention across Boltz-2/AF3, ESMFold2/Protenix, BNSHD vs BNHSD, and D=64
             for variant, heads, head_width, layout in TRIATTN_PROFILES:
+                if compare_query_tiles and variant != "d64_bnshd":
+                    continue
                 q_shape = (1, n, n, heads, head_width) if layout == "BNSHD" else (1, n, heads, n, head_width)
                 q, k, v = (mx.random.normal(q_shape, dtype=dtype) for _ in range(3))
                 bias = mx.random.normal((1, 1, heads, n, n), dtype=mx.float32)
                 mx.eval(q, k, v, bias)
                 fn = partial(triangle_attention, q, k, v, bias, mask, layout=layout)
+                tile_fns: dict[int, Callable[[], Any]] | None = None
+                if compare_query_tiles:
+                    simd_tile = _attention_tile(head_width, dtype, n, tensorops=False)
+                    operands = (q, k, v, bias[:, 0], (mask != 0).reshape(1, n, n), mx.array(head_width**-0.5, dtype))
+                    mx.eval(*operands)
+                    tile_fns = {
+                        bq: partial(
+                            _simd_forward, *operands, sequence_major=True, has_mask=True,
+                            tile=simd_tile._replace(simdgroups_per_threadgroup=bq // simd_tile.queries_per_simdgroup),
+                        )
+                        for bq in (16, 32, 64)
+                    }
+                    del operands
                 _emit(
                     _record_case(
                         op="triangle_attention",
@@ -646,6 +700,7 @@ def run_benchmarks(
                         flops=4.0 * (n**3) * heads * head_width,
                         metal_fn=partial(fn, fallback=False, backend=attention),
                         simd_fn=partial(fn, fallback=False, backend="simd") if paired else None,
+                        query_tile_fns=tile_fns,
                         ref_fn=partial(fn, fallback=True),
                         warmup=warmup,
                         repeats=repeats,
@@ -653,7 +708,12 @@ def run_benchmarks(
                         compare_reference=compare_reference,
                     )
                 )
-                del q, k, v, bias
+                del q, k, v, bias, fn, tile_fns
+
+            if compare_query_tiles:
+                del mask, pair_mask
+                mx.clear_cache()
+                continue
 
             if not compare_attention_backends:
                 # 2. Biased Attention (single-stream, diffusion token transformer, MSA attention)
@@ -950,14 +1010,15 @@ def build_payload(
         "mlx_version": mlx_version,
         "python_version": platform.python_version(),
     }
-    if config.get("compare_attention_backends"):
+    if config.get("compare_attention_backends") or config.get("compare_query_tiles"):
         from highpairformer.kernels.metal._shaders import ATTENTION
-        from highpairformer.mlx import _tensorops
 
-        package["attention_shader_sha256"] = {
-            "simd": hashlib.sha256(ATTENTION.encode()).hexdigest(),
-            "tensorops": hashlib.sha256((_tensorops._HEADER + _tensorops._SOURCE).encode()).hexdigest(),
-        }
+        hashes = {"simd": hashlib.sha256(ATTENTION.encode()).hexdigest()}
+        if config.get("compare_attention_backends"):
+            from highpairformer.mlx import _tensorops
+
+            hashes["tensorops"] = hashlib.sha256((_tensorops._HEADER + _tensorops._SOURCE).encode()).hexdigest()
+        package["attention_shader_sha256"] = hashes
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -1040,8 +1101,7 @@ def main(argv: list[str] | None = None) -> int:
         "--dtypes",
         nargs="+",
         choices=MLX_DTYPES,
-        default=list(MLX_DTYPES),
-        help="Select the precisions to benchmark (defaults to both)",
+        help="Select the precisions to benchmark (defaults to both, or fp32 with --compare-query-tiles)",
     )
     parser.add_argument(
         "--pair-widths",
@@ -1053,14 +1113,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repeats", type=int, default=None, help="Timed repeats per case (default: 5; --quick: 3)")
     parser.add_argument("--warmup", type=int, default=None, help="Warmup iterations (default: 2; --quick: 1)")
     parser.add_argument("--quick", action="store_true", help="Use smaller defaults (N=128,256, c_z=128)")
-    parser.add_argument(
+    comparisons = parser.add_mutually_exclusive_group()
+    comparisons.add_argument(
         "--compare-attention-backends",
         action="store_true",
         help="Compare FP16 SIMD and TensorOps on macOS 26.3 or later for triangle attention and Pairformer blocks.",
     )
+    comparisons.add_argument(
+        "--compare-query-tiles",
+        action="store_true",
+        help="Interleave 16-, 32- and 64-row FP32 SIMD tiles at head width 64 with a fixed 32-key tile",
+    )
     parser.add_argument(
         "--compare",
-        help="Comma-separated reference, cpu, or none (default: reference, or none with --compare-attention-backends)",
+        help="Comma-separated reference, cpu, or none (defaults to reference, or none for tile/backend comparisons)",
     )
     parser.add_argument("--endpoint", default=DEFAULT_ENDPOINT, help="Benchmark submission URL")
     parser.add_argument(
@@ -1073,6 +1139,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", type=Path, default=None, help="Optional path to stream JSONL results locally")
     args = parser.parse_args(argv)
 
+    if args.dtypes is None:
+        args.dtypes = ["fp32"] if args.compare_query_tiles else list(MLX_DTYPES)
+    if args.compare_query_tiles and args.dtypes != ["fp32"]:
+        parser.error("--compare-query-tiles requires --dtypes fp32")
     args.tokens = args.tokens if args.tokens is not None else ([128, 256] if args.quick else [256, 384, 512])
     args.pair_widths = args.pair_widths if args.pair_widths is not None else ([128] if args.quick else [64, 128, 256])
     args.repeats = args.repeats if args.repeats is not None else (3 if args.quick else 5)
@@ -1082,7 +1152,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("token lengths, pair widths, and repeat count must be positive")
     if args.warmup < 0:
         parser.error("warmup iterations must be non-negative")
-    compare = args.compare if args.compare is not None else ("none" if args.compare_attention_backends else "reference")
+    diagnostic = args.compare_attention_backends or args.compare_query_tiles
+    compare = args.compare if args.compare is not None else ("none" if diagnostic else "reference")
     try:
         if args.compare_attention_backends:
             _check_attention_comparison(args.dtypes)
@@ -1117,6 +1188,7 @@ def main(argv: list[str] | None = None) -> int:
         "compare_cpu": compare_cpu,
         "compare_reference": compare_reference,
         "compare_attention_backends": args.compare_attention_backends,
+        "compare_query_tiles": args.compare_query_tiles,
     }
     meta_payload = build_payload(system_info=system_info, config=config, results=[], summary={})
     meta_line = payload_to_jsonl_lines(meta_payload)[0]
@@ -1147,6 +1219,7 @@ def main(argv: list[str] | None = None) -> int:
                 compare_cpu=compare_cpu,
                 compare_reference=compare_reference,
                 compare_attention_backends=args.compare_attention_backends,
+                compare_query_tiles=args.compare_query_tiles,
                 on_result=_stream_result if (out_fh is not None or args.jsonl) else None,
                 quiet=args.jsonl,
             )

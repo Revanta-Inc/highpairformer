@@ -2,13 +2,16 @@
 
 from collections.abc import Callable
 from functools import cache, partial
-from typing import NamedTuple, cast
+from typing import cast
 
 import mlx.core as mx
 
+from highpairformer.kernels.metal._attention import AttentionTile, simd_attention_tile
 from highpairformer.kernels.metal._shaders import ATTENTION as _ATTENTION
 from highpairformer.mlx import _tensorops
 from highpairformer.mlx._metal import Unavailable, is_m1, use_metal, with_transforms
+
+_MSL_DTYPE = {mx.float32: "float", mx.float16: "half", mx.bfloat16: "bfloat"}
 
 
 @cache
@@ -23,49 +26,12 @@ def _attention_kernel(*, stats: bool = True) -> Callable:
     return cast(Callable, kernel)
 
 
-class _AttentionTile(NamedTuple):
-    queries_per_simdgroup: int
-    keys_per_tile: int
-    padded_head_width: int
-    simdgroups_per_threadgroup: int
-    register_q: bool = False
-
-    @property
-    def queries_per_threadgroup(self) -> int:
-        return self.queries_per_simdgroup * self.simdgroups_per_threadgroup
-
-    def full_tiles(self, width: int, sq: int, sk: int) -> bool:
-        return width == self.padded_head_width and sq % self.queries_per_simdgroup == 0 and sk % self.keys_per_tile == 0
-
-
-def _attention_tile(width: int, dtype: mx.Dtype, *, tensorops: bool, stats: bool = True) -> _AttentionTile:
+def _attention_tile(width: int, dtype: mx.Dtype, sq: int, *, tensorops: bool, stats: bool = True) -> AttentionTile:
     if tensorops:
         dp = (width + 15) // 16 * 16
         nax = mx.metal.is_nax_available()
-        return _AttentionTile(32 if nax and dp <= 32 else 16, 32, dp, 4 if nax and dp <= 64 else 2)
-
-    dp = (width + 7) // 8 * 8
-    # Keep the query and K/V tiles within 32 KiB of threadgroup memory while
-    # limiting BK=16 for DP>=48 in half/bfloat16 to avoid register spilling on M1.
-    register_q = width == 32 and is_m1()
-    if register_q:
-        bq, bk = (32, 16) if dtype == mx.float16 else (64, 32)
-    elif not stats and dp <= 48:
-        bq, bk = (32, 16) if dtype == mx.bfloat16 and dp > 32 else (64, 32)
-    elif dp <= 32:
-        bq, bk = (64, 32) if dtype == mx.float32 else (32, 16)
-    elif dp <= 48:
-        bq, bk = (32, 16) if dtype != mx.float32 else (32, 32)
-    elif dp <= 64:
-        if dtype == mx.float16:
-            bq, bk = 32, 16
-        elif dtype == mx.bfloat16:
-            bq, bk = 32, 32
-        else:
-            bq, bk = 16, 32
-    else:
-        bq, bk = 16, 16
-    return _AttentionTile(8, bk, dp, bq // 8, register_q)
+        return AttentionTile(32 if nax and dp <= 32 else 16, 32, dp, 4 if nax and dp <= 64 else 2)
+    return simd_attention_tile(width, _MSL_DTYPE[dtype], sq, stats=stats, register_q=width == 32 and is_m1())
 
 
 def _simd_forward(
@@ -79,10 +45,12 @@ def _simd_forward(
     sequence_major: bool,
     has_mask: bool,
     stats: bool = True,
+    tile: AttentionTile | None = None,
 ) -> list[mx.array]:
     batch, rows = q.shape[:2]
     sq, heads = (q.shape[2], q.shape[3]) if sequence_major else (q.shape[3], q.shape[2])
-    tile = _attention_tile(q.shape[-1], q.dtype, tensorops=False, stats=stats)
+    if tile is None:
+        tile = _attention_tile(q.shape[-1], q.dtype, sq, tensorops=False, stats=stats)
     bq = tile.queries_per_threadgroup
     threads = tile.simdgroups_per_threadgroup * 32
     shape = (batch, rows, heads, sq, 1)
@@ -176,7 +144,7 @@ def _tensorops_forward(
     batch, rows = q.shape[:2]
     sq, heads = (q.shape[2], q.shape[3]) if sequence_major else (q.shape[3], q.shape[2])
     sk = k.shape[2 if sequence_major else 3]
-    tile = _attention_tile(q.shape[-1], q.dtype, tensorops=True)
+    tile = _attention_tile(q.shape[-1], q.dtype, sq, tensorops=True)
     threads = tile.simdgroups_per_threadgroup * 32
     queries = tile.queries_per_threadgroup
     stats = (batch, rows, heads, sq, 1)
