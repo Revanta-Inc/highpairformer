@@ -44,8 +44,7 @@ void stage_tile(
 _SOURCE = """
     constexpr int seq_axis = SequenceMajor ? 2 : 3;
     constexpr int head_axis = SequenceMajor ? 3 : 2;
-    const int rows = q_shape[1], heads = q_shape[head_axis];
-    const int sq = q_shape[seq_axis], sk = k_shape[seq_axis], width = q_shape[4];
+    const int rows = q_shape[1], sq = q_shape[seq_axis], width = q_shape[4];
     const uint pair = threadgroup_position_in_grid.y;
     const uint batch = pair / rows, row = pair % rows;
     const uint head = threadgroup_position_in_grid.z;
@@ -56,15 +55,11 @@ _SOURCE = """
 
     const int query_count = min(BQ, sq - first_query);
     const long q_base = batch * q_strides[0] + row * q_strides[1] + head * q_strides[head_axis];
-    const long k_base = batch * k_strides[0] + row * k_strides[1] + head * k_strides[head_axis];
-    const long v_base = batch * v_strides[0] + row * v_strides[1] + head * v_strides[head_axis];
     const device T* query_ptr = q + q_base + first_query * q_strides[seq_axis];
     const bool stage_qk = q_strides[4] != 1 || k_strides[4] != 1 ||
         q_strides[seq_axis] < width || k_strides[seq_axis] < width;
     const bool stage_v = v_strides[4] != 1 || v_strides[seq_axis] < width;
     auto query = input_tile<FullTiles, DP, BQ>(query_ptr, width, query_count, int(q_strides[seq_axis]));
-    const long bias_base = batch * bias_strides[0] + head * bias_strides[1];
-    const long keep_base = HasMask ? batch * keep_strides[0] + row * keep_strides[1] : 0;
 
     constexpr auto qk_desc = matmul2d_descriptor(BQ, BK, DP, false, true, false);
     constexpr auto pv_desc = matmul2d_descriptor(
@@ -95,11 +90,11 @@ _SOURCE = """
 #else
     constexpr bool direct = false;
 #endif
-    auto tile_max = qk.template get_row_reduction_destination_cooperative_tensor<QueryTile, KVTile, float>();
-    auto tile_sum = tile_max;
-    auto row_max = tile_max;
-    auto row_sum = tile_max;
-    auto rescale = tile_max;
+    // Construct each accumulator independently. macOS 26 MPP headers reject cooperative tensor copies.
+    using RowReduction = decltype(
+        qk.template get_row_reduction_destination_cooperative_tensor<QueryTile, KVTile, float>()
+    );
+    RowReduction row_max, rescale;
     auto output = pv.template get_destination_cooperative_tensor<
         remove_addrspace_t<ProbabilityTile>, KVTile, float
     >();
@@ -120,6 +115,12 @@ _SOURCE = """
         layout_info[5] = stage_v;
     }
 #else
+    const int heads = q_shape[head_axis], sk = k_shape[seq_axis];
+    const long k_base = batch * k_strides[0] + row * k_strides[1] + head * k_strides[head_axis];
+    const long v_base = batch * v_strides[0] + row * v_strides[1] + head * v_strides[head_axis];
+    const long bias_base = batch * bias_strides[0] + head * bias_strides[1];
+    const long keep_base = HasMask ? batch * keep_strides[0] + row * keep_strides[1] : 0;
+    RowReduction tile_max, tile_sum, row_sum;
     #pragma clang loop unroll(full)
     for (uint i = 0; i < row_max.get_capacity(); ++i) {
         if (row_max.is_valid_element(i)) {
@@ -193,10 +194,10 @@ _SOURCE = """
         }
         reduce_rows(scores, tile_max, reduction_operation::max, -INFINITY);
         if (simd_any(lane_nan)) {
-            auto bad = scores;
+            decltype(scores) bad;
             #pragma clang loop unroll(full)
             for (uint i = 0; i < bad.get_capacity(); ++i)
-                if (bad.is_valid_element(i)) bad[i] = isnan(bad[i]) ? 1.0f : 0.0f;
+                if (bad.is_valid_element(i)) bad[i] = isnan(scores[i]) ? 1.0f : 0.0f;
             reduce_rows(bad, tile_sum, reduction_operation::max, 0.0f);
             #pragma clang loop unroll(full)
             for (uint i = 0; i < tile_max.get_capacity(); ++i)

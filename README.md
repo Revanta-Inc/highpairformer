@@ -97,7 +97,7 @@ While `highpairformer` defaults to `cuequivariance`-compatible shapes so existin
 
 ## Benchmarks
 
-![Median resident FP32 Boltz-2 trunk and diffusion time on Apple M1 Max. For GFP, PyTorch MPS took 36.37 seconds and the MLX adapter took 21.67 seconds. For pancreatic α-amylase, they took 173.75 and 74.19 seconds, respectively.](docs/benchmarks/boltz2-mps.svg)
+![Median resident FP32 Boltz-2 trunk and diffusion time on Apple M1 Max. For GFP, PyTorch MPS took 36.37 seconds and the MLX adapter took 21.67 seconds. For pancreatic α-amylase, they took 173.75 and 74.19 seconds, respectively.](https://raw.githubusercontent.com/Revanta-Inc/highpairformer/main/docs/benchmarks/boltz2-mps.svg)
 
 Both backends predicted single chains of GFP (238 residues) and mature human pancreatic α-amylase (496 residues, positions 16–511 of AMY2A). Each prediction used FP32, `--accelerator mps`, three recycles, 200 denoising steps, one diffusion sample, and an empty MSA. [GFP sequence](https://www.uniprot.org/uniprotkb/P42212/entry) · [α-amylase sequence](https://www.uniprot.org/uniprotkb/P04746/entry)
 
@@ -132,6 +132,7 @@ To isolate the attention backend on a Mac running macOS 26.3 or later, run the t
 uv run --extra mlx hpfbench --compare-attention-backends --tokens 256 384 512 --repeats 15 --output attention.jsonl
 ```
 
+Metal 4.0 passes softmax row values and probabilities through shared memory. Metal 4.1 can keep them in registers when the tensor layouts match.
 
 ## Architecture
 

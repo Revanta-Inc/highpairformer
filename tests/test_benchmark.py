@@ -160,7 +160,32 @@ def test_attention_comparison_requires_fp16(tmp_path: Path) -> None:
 
 
 @requires_mlx_metal
-def test_attention_backend_comparison(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+def test_attention_comparison_reports_os_minimum(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    from highpairformer.mlx import _tensorops
+
+    monkeypatch.setattr(_tensorops, "supported_os", lambda: False)
+    monkeypatch.setattr(benchmark.platform, "mac_ver", lambda: ("26.2", ("", "", ""), "arm64"))
+    with pytest.raises(SystemExit) as error:
+        benchmark.main(["--compare-attention-backends"])
+    assert error.value.code == 2
+    message = capsys.readouterr().err
+    assert "requires macOS 26.3 or later" in message and "detected macOS 26.2" in message
+
+
+def test_kernel_errors_other_than_compilation_propagate() -> None:
+    failure = RuntimeError("device out of memory")
+
+    def fail():
+        raise failure
+
+    with pytest.raises(RuntimeError) as error:
+        benchmark._evaluate_kernel("metal_tensorops", fail)
+    assert error.value is failure
+
+
+@requires_mlx_metal
+@pytest.mark.parametrize("tokens", [32, 33])
+def test_attention_backend_comparison(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, tokens: int) -> None:
     import mlx.core as mx
 
     import highpairformer.mlx as hp
@@ -182,7 +207,7 @@ def test_attention_backend_comparison(tmp_path: Path, monkeypatch: pytest.Monkey
     monkeypatch.setattr(hp, "triangle_attention", trace)
     out = tmp_path / "paired.jsonl"
     assert benchmark.main([
-        "--compare-attention-backends", "--tokens", "33", "--pair-widths", "128",
+        "--compare-attention-backends", "--tokens", str(tokens), "--pair-widths", "128",
         "--warmup", "0", "--repeats", "3", "--jsonl", "--output", str(out),
     ]) == 0
     assert capsys.readouterr().out == out.read_text()
@@ -204,7 +229,7 @@ def test_attention_backend_comparison(tmp_path: Path, monkeypatch: pytest.Monkey
             assert row["backend"].endswith("metal_simd") and set(tiles) == {"simd"}
             assert "simd" not in row and "samples_ms" not in row
         else:
-            assert row["backend"].endswith("metal_tensorops") and not tiles["tensorops"]["full_tiles"]
+            assert row["backend"].endswith("metal_tensorops") and tiles["tensorops"]["full_tiles"] == (tokens == 32)
             tensor_tile = tiles["tensorops"]
             assert tensor_tile["msl_version"] >= 400
             assert not tensor_tile["stages_qk_inputs"] and not tensor_tile["stages_v_input"]
@@ -215,6 +240,45 @@ def test_attention_backend_comparison(tmp_path: Path, monkeypatch: pytest.Monkey
             pairs = zip(row["simd"]["samples_ms"], row["samples_ms"], strict=True)
             assert row["paired_speedup_vs_simd"] == round(median(s / t for s, t in pairs), 3)
             assert max(row["max_abs_diff_vs_simd"].values()) < 0.02
+
+
+@requires_mlx_metal
+@pytest.mark.parametrize(("fail_probe", "label"), [(True, "TensorOps layout probe"), (False, "metal_tensorops")])
+def test_attention_comparison_explains_metal_compile_failure(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], fail_probe: bool, label: str
+) -> None:
+    import mlx.core as mx
+
+    from highpairformer.mlx import _tensorops
+
+    if not _tensorops.supported_os():
+        pytest.skip("TensorOps requires macOS 26.3 or later")
+    original = _tensorops.kernel
+
+    def kernel(*, probe: bool = False):
+        if probe != fail_probe:
+            return original(probe=probe)
+        return mx.fast.metal_kernel(
+            name="hpf_test_compile_failure",
+            input_names=["q", "k", "v", "bias", "keep", "scale"],
+            output_names=["layout_info"] if probe else ["out", "lse", "amax"],
+            source="#warning hpf_test_unused\n#error hpf_test_compiler_error\n",
+        )
+
+    monkeypatch.setattr(_tensorops, "kernel", kernel)
+    monkeypatch.setattr(benchmark, "collect_system_info", lambda: {
+        "chip": "Apple M3", "os_version": "26.7", "nax_available": False,
+    })
+    rc = benchmark.main([
+        "--compare-attention-backends", "--dtypes", "fp16", "--tokens", "32",
+        "--warmup", "0", "--repeats", "1", "--jsonl",
+    ])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "Apple M3 (macOS 26.7)" in captured.err and label in captured.err
+    assert "hpf_test_compiler_error" in captured.err and "hpfbench --dtypes fp16" in captured.err
+    assert "hpf_test_unused" not in captured.err and "Traceback" not in captured.err
+    assert [json.loads(line)["type"] for line in captured.out.splitlines()] == ["meta"]
 
 
 @requires_mlx_metal

@@ -272,6 +272,29 @@ def _evaluate(output: Any) -> None:
     mx.eval(*(output if isinstance(output, tuple) else (output,)))
 
 
+class _MetalCompileError(RuntimeError):
+    """A shader failed to compile while running the named benchmark operation."""
+
+    def __init__(self, kernel: str, reason: str) -> None:
+        self.kernel = kernel
+        super().__init__(f"{kernel}: {reason}")
+
+
+def _evaluate_kernel(name: str, fn: Callable[[], Any]) -> Any:
+    try:
+        output = fn()
+        _evaluate(output)
+    except RuntimeError as exc:
+        log = str(exc)
+        if "unable to build metal library" not in log.lower():
+            raise
+        # Clang can emit many warnings before the diagnostic that stopped compilation.
+        error = re.search(r"\b(?:fatal )?error:[ \t]*([^\n]+)", log, re.IGNORECASE)
+        reason = error[1].strip() if error else log.strip()
+        raise _MetalCompileError(name, reason) from exc
+    return output
+
+
 def _measure_case(
     fn: Callable[[], Any],
     *,
@@ -335,9 +358,9 @@ def _measure_interleaved(
     import mlx.core as mx
 
     names = tuple(fns)
-    for fn in fns.values():
+    for name, fn in fns.items():
         for _ in range(warmup):
-            _evaluate(fn())
+            _evaluate_kernel(name, fn)
     mx.synchronize()
 
     timings: dict[str, list[float]] = {name: [] for name in names}
@@ -350,7 +373,7 @@ def _measure_interleaved(
             order = names[shift:] + names[:shift]
         for name in order:
             start = time.perf_counter()
-            _evaluate(fns[name]())
+            _evaluate_kernel(name, fns[name])
             timings[name].append(1000.0 * (time.perf_counter() - start))
 
     stats: dict[str, _TimingStats] = {}
@@ -360,8 +383,7 @@ def _measure_interleaved(
             mx.synchronize()
             baseline = mx.get_active_memory()
             mx.reset_peak_memory()
-            out = fns[name]()
-            _evaluate(out)
+            out = _evaluate_kernel(name, fns[name])
             peak_bytes = max(0, max(mx.get_peak_memory(), mx.get_active_memory()) - baseline)
             del out
             mx.synchronize()
@@ -398,7 +420,7 @@ def _record_case(
 ) -> dict[str, Any]:
     import mlx.core as mx
 
-    gpu_fns: dict[str, Callable[[], Any]] = {"metal": metal_fn}
+    gpu_fns: dict[str, Callable[[], Any]] = {backend: metal_fn}
     if simd_fn is not None:
         gpu_fns["simd"] = simd_fn
     if compare_reference and ref_fn is not None:
@@ -406,7 +428,7 @@ def _record_case(
     gpu_stats = _measure_interleaved(
         gpu_fns, warmup=warmup, repeats=repeats, measure_memory=set(gpu_fns), paired=simd_fn is not None
     )
-    m_stats = gpu_stats["metal"]
+    m_stats = gpu_stats[backend]
     tflops = round(flops / (m_stats["median_ms"] * 1e9), 3) if m_stats["median_ms"] > 0 else 0.0
     entry: dict[str, Any] = {
         "op": op,
@@ -455,12 +477,13 @@ def _record_case(
 def _check_attention_comparison(dtypes: list[str]) -> None:
     if "fp16" not in dtypes:
         raise ValueError("--compare-attention-backends requires fp16 in --dtypes")
-    if sys.platform == "darwin":
-        from highpairformer.mlx._tensorops import supported_os
+    requirement = "--compare-attention-backends requires macOS 26.3 or later for Metal TensorOps"
+    if sys.platform != "darwin":
+        raise ValueError(requirement)
+    from highpairformer.mlx._tensorops import supported_os
 
-        if supported_os():
-            return
-    raise ValueError("--compare-attention-backends requires macOS 26.3 or later")
+    if not supported_os():
+        raise ValueError(f"{requirement} (detected macOS {platform.mac_ver()[0] or 'unknown'})")
 
 
 def run_benchmarks(
@@ -510,10 +533,14 @@ def run_benchmarks(
             if name == "tensorops":
                 info["full_tiles"] = tile.full_tiles(width, sq, sk)
                 if compare_attention_backends:
-                    flags = _tensorops_forward(
-                        q, k, v, bias[:, 0], (mask != 0).reshape(*q.shape[:2], sk), mx.array(width**-0.5, mx.float32),
-                        sequence_major=layout == "BNSHD", has_mask=True, probe=True,
-                    )[0].tolist()
+                    def probe() -> mx.array:
+                        return _tensorops_forward(
+                            q, k, v, bias[:, 0], (mask != 0).reshape(*q.shape[:2], sk),
+                            mx.array(width**-0.5, mx.float32), sequence_major=layout == "BNSHD",
+                            has_mask=True, probe=True,
+                        )[0]
+
+                    flags = _evaluate_kernel(f"TensorOps layout probe ({layout}, head width {width})", probe).tolist()
                     msl, direct, map_max, map_rescale, stage_qk, stage_v = cast(list[int], flags)
                     info.update(
                         msl_version=msl,
@@ -1029,7 +1056,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--compare-attention-backends",
         action="store_true",
-        help="Interleave FP16 SIMD and TensorOps on triangle attention and Pairformer blocks. FP32 uses SIMD.",
+        help="Compare FP16 SIMD and TensorOps on macOS 26.3 or later for triangle attention and Pairformer blocks.",
     )
     parser.add_argument(
         "--compare",
@@ -1110,18 +1137,28 @@ def main(argv: list[str] | None = None) -> int:
             if args.jsonl:
                 print(line, flush=True)
 
-        results, summary = run_benchmarks(
-            tokens=args.tokens,
-            dtypes=args.dtypes,
-            pair_widths=args.pair_widths,
-            repeats=args.repeats,
-            warmup=args.warmup,
-            compare_cpu=compare_cpu,
-            compare_reference=compare_reference,
-            compare_attention_backends=args.compare_attention_backends,
-            on_result=_stream_result if (out_fh is not None or args.jsonl) else None,
-            quiet=args.jsonl,
-        )
+        try:
+            results, summary = run_benchmarks(
+                tokens=args.tokens,
+                dtypes=args.dtypes,
+                pair_widths=args.pair_widths,
+                repeats=args.repeats,
+                warmup=args.warmup,
+                compare_cpu=compare_cpu,
+                compare_reference=compare_reference,
+                compare_attention_backends=args.compare_attention_backends,
+                on_result=_stream_result if (out_fh is not None or args.jsonl) else None,
+                quiet=args.jsonl,
+            )
+        except _MetalCompileError as exc:
+            print(
+                f"hpfbench: Metal compilation failed on {chip} (macOS {system_info['os_version']}).\n{exc}",
+                file=sys.stderr,
+            )
+            if "tensorops" in exc.kernel.lower():
+                dtype = "fp16" if system_info.get("nax_available") is False else "fp32"
+                print(f"For SIMD triangle attention on this Mac, run `hpfbench --dtypes {dtype}`.", file=sys.stderr)
+            return 1
 
         summary_line = json.dumps({"type": "summary", **summary}, separators=(",", ":"))
         if out_fh is not None:
