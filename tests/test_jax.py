@@ -315,3 +315,51 @@ def test_ops_dispatch_to_active_kernel_backend(monkeypatch: pytest.MonkeyPatch) 
     out_sw = cueq.swiglu_transition(x32, nw, nb, w12, w3, residual=False, matmul_dtype=jnp.bfloat16)
     assert out_sw.dtype == jnp.float32
     assert calls[-1] == ("swiglu_bf16", {"residual": False, "has_update": False})
+
+
+@requires_mlx_metal
+def test_scalar_random_bits_and_batched_dynamic_loop():
+    def run(key, limits):
+        bits = jax.random.bits(key, (), dtype=jnp.uint32)
+
+        def one(limit):
+            return jax.lax.fori_loop(0, limit, lambda i, x: x + jnp.arcsinh(i.astype(jnp.float32)), 0.0)
+
+        return bits, jax.vmap(one)(limits)
+
+    args = jax.random.key(42), jnp.array([0, 2, 4])
+    got_bits, got_loop = cueq.jit(run)(*args)
+    bits, loop = run(*args)
+    np.testing.assert_array_equal(got_bits, bits)
+    np.testing.assert_allclose(got_loop, loop, rtol=1e-6, atol=1e-6)
+
+
+@requires_mlx_metal
+def test_gather_retains_unit_slice_dimensions():
+    def run(x, i):
+        dims = jax.lax.GatherDimensionNumbers(offset_dims=(0, 1), collapsed_slice_dims=(), start_index_map=(1,))
+        return jax.lax.gather(x, i, dims, (1, 1)) + jnp.empty((1, 1), x.dtype)
+
+    args = jnp.arange(6).reshape(1, 6), jnp.array([3])
+    np.testing.assert_array_equal(cueq.jit(run)(*args), run(*args))
+
+
+@requires_mlx_metal
+def test_gather_windows_with_nonzero_start_and_clipping():
+    dims = jax.lax.GatherDimensionNumbers(offset_dims=(1, 2), collapsed_slice_dims=(), start_index_map=(0, 1))
+
+    def read(x, starts):
+        return jax.lax.gather(x, starts, dims, (1, 3), mode="clip")
+
+    args = jnp.arange(20).reshape(4, 5), jnp.array([[1, 1], [9, 4], [-2, -1]])
+    np.testing.assert_array_equal(cueq.jit(read)(*args), read(*args))
+
+
+@requires_mlx_metal
+def test_scaled_bessel_value_and_gradient_across_series_boundary():
+    x = jnp.array([-1000.0, -16.01, -15.99, -1.0, 0.0, 1.0, 16.0, 1000.0])
+    fn = jax.value_and_grad(lambda a: jax.scipy.special.i0e(a).sum())
+    actual = cueq.jit(fn)(x)
+    ref = fn(x)
+    for got, expected in zip(actual, ref, strict=True):
+        np.testing.assert_allclose(got, expected, rtol=2e-6, atol=2e-7)

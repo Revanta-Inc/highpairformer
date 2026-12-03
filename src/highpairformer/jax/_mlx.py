@@ -521,7 +521,7 @@ def _prng_bits(key: Any, bit_width: int, shape: tuple[int, ...]) -> Any:
             out = word.astype(mx.uint8)
         else:
             raise ValueError(f"unsupported random_bits width: {bit_width}")
-    return out.reshape(*lead, *shape)
+    return out.reshape((*lead, *shape))
 
 
 # ---------------------------------------------------------------------------
@@ -663,7 +663,7 @@ def _gather(
         out = mx.take(operand, idx.reshape(-1), axis=axis)
         # out shape: operand[:axis] + (idx.size,) + operand[axis+1:]
         # Expand idx_shape into axis position
-        reshaped = out.reshape(*operand.shape[:axis], *idx_shape, *operand.shape[axis + 1 :])
+        reshaped = out.reshape(operand.shape[:axis] + idx_shape + operand.shape[axis + 1 :])
         # Build target axis order matching offset_dims
         n_idx = len(idx_shape)
         out_ndim = len(offset_dims) + n_idx
@@ -708,8 +708,11 @@ def _gather(
             operand = mx.transpose(operand, tuple(fancy_dims + other_dims))
         fancy_idx = tuple(indices[d] for d in fancy_dims)
         gathered = operand[fancy_idx]  # shape: (*idx_shape, *(operand.shape[d] for d in other_dims))
-        # Now permute axes to match (batch_out_dims, offset_dims)
-        # Note: `other_dims` corresponds to `non_collapsed` in order
+        # Advanced indexing removes all indexed axes. XLA retains size-one
+        # slice axes unless they are explicitly collapsed or used for batching.
+        window = tuple(size for d, size in enumerate(slice_sizes) if d not in collapsed and d not in op_batch)
+        gathered = gathered.reshape(idx_shape + window)
+        # Now permute axes to match (batch_out_dims, offset_dims).
         perm = [0] * out_ndim
         for dst, src in zip(batch_out_dims, range(n_idx), strict=True):
             perm[dst] = src
@@ -719,7 +722,33 @@ def _gather(
             gathered = mx.transpose(gathered, tuple(perm))
         return gathered
 
-    raise NotImplementedError(f"unsupported gather config: {dimension_numbers}, slice_sizes={slice_sizes}")
+    # Windowed gather: broadcast start coordinates over the retained window axes.
+    window_dims = [d for d in range(operand.ndim) if d not in collapsed and d not in op_batch]
+    batch_shape = [1] * out_ndim
+    for axis, size in zip(batch_out_dims, idx_shape, strict=True):
+        batch_shape[axis] = size
+    flat_index = mx.array(0, dtype=mx.int32)
+    valid = mx.array(True)
+    for dim, extent in enumerate(operand.shape):
+        coord = mx.array(0, dtype=mx.int32)
+        if dim in start_map:
+            start = start_indices[..., start_map.index(dim)].reshape(tuple(batch_shape))
+            limit = extent - slice_sizes[dim]
+            valid = valid & (start >= 0) & (start <= limit)
+            coord = mx.clip(start, 0, limit)
+        if dim in op_batch or dim in window_dims:
+            if dim in op_batch:
+                axis, size = batch_out_dims[idx_batch[op_batch.index(dim)]], extent
+            else:
+                axis, size = offset_dims[window_dims.index(dim)], slice_sizes[dim]
+            shape = [1] * out_ndim
+            shape[axis] = size
+            coord = coord + mx.arange(size, dtype=mx.int32).reshape(tuple(shape))
+        flat_index = flat_index * extent + coord
+    out = mx.take(operand.reshape(-1), flat_index)
+    if getattr(mode, "name", "") == "FILL_OR_DROP" and fill_value is not None:
+        out = mx.where(valid, out, mx.array(fill_value, dtype=operand.dtype))
+    return out
 
 
 def _scatter(
@@ -816,6 +845,31 @@ def _top_k(x: Any, *, k: int) -> list[Any]:
     else:
         idx = mx.argsort(mx.negative(x), axis=-1)[..., :k].astype(mx.int32)
     return [mx.take_along_axis(x, idx, axis=-1), idx]
+
+
+def _scaled_bessel_i(x: Any, order: int) -> Any:
+    """Exponentially scaled I0/I1, using a power series near zero and the large-x expansion above 16."""
+    magnitude = mx.abs(x.astype(mx.float32))
+    small = mx.minimum(magnitude, 16.0)
+    term = mx.ones_like(small)
+    series = term
+    quarter_square = small * small * 0.25
+    for k in range(1, 26):
+        term = term * quarter_square / (k * (k + order))
+        series = series + term
+    low = mx.exp(-small) * series
+    if order == 1:
+        low = low * (0.5 * small)
+
+    large = mx.maximum(magnitude, 16.0)
+    term = mx.ones_like(large)
+    series = term
+    for k in range(1, 9):
+        term = term * (((2 * k - 1) ** 2 - 4 * order**2) / (8 * k)) / large
+        series = series + term
+    high = series * mx.rsqrt(large) / math.sqrt(2 * math.pi)
+    result = mx.where(magnitude <= 16.0, low, high)
+    return (result if order == 0 else mx.sign(x) * result).astype(x.dtype)
 
 
 def _svd(x: Any, *, compute_uv: bool = True, full_matrices: bool = True) -> list[Any]:
@@ -985,6 +1039,8 @@ def _eval_eqn(
         return [mx.arccos(vals[0])]
     if name == "atan":
         return [mx.arctan(vals[0])]
+    if name == "asinh":
+        return [mx.arcsinh(vals[0])]
     if name == "sinh":
         return [mx.sinh(vals[0])]
     if name == "cosh":
@@ -997,6 +1053,8 @@ def _eval_eqn(
         return [mx.zeros_like(vals[0])]
     if name == "logistic":
         return [mx.sigmoid(vals[0])]
+    if name in ("bessel_i0e", "bessel_i1e"):
+        return [_scaled_bessel_i(vals[0], 0 if name == "bessel_i0e" else 1)]
     if name == "erf":
         return [mx.erf(vals[0])]
     if name == "erf_inv":
@@ -1185,6 +1243,8 @@ def _eval_eqn(
             sl[ax] = slice(None, None, -1)
             x = x[tuple(sl)]
         return [x]
+    if name == "empty":
+        return [mx.zeros(p["shape"], dtype=_to_mx_dtype(p["dtype"]))]
     if name == "iota":
         dt = _to_mx_dtype(p["dtype"])
         dim = p["dimension"]
@@ -1293,6 +1353,22 @@ def _eval_eqn(
         consts = sub.consts if isinstance(sub, ClosedJaxpr) else ()
         inner = sub.jaxpr if isinstance(sub, ClosedJaxpr) else sub
         return _eval_jaxpr(inner, consts, vals, scan_depth=scan_depth, in_compile=in_compile, cache=cache)
+
+    if name == "while":
+        nc, nb = p["cond_nconsts"], p["body_nconsts"]
+        cond, body = p["cond_jaxpr"], p["body_jaxpr"]
+        cond_args, body_args, carry = vals[:nc], vals[nc : nc + nb], vals[nc + nb :]
+        while True:
+            (pred,) = _eval_jaxpr(cond.jaxpr, cond.consts, [*cond_args, *carry], scan_depth=scan_depth, cache=cache)
+            if not mx.any(pred).item():
+                return carry
+            updated = _eval_jaxpr(body.jaxpr, body.consts, [*body_args, *carry], scan_depth=scan_depth, cache=cache)
+            if pred.ndim:
+                updated = [
+                    mx.where(pred.reshape(pred.shape + (1,) * (x.ndim - pred.ndim)), y, x)
+                    for x, y in zip(carry, updated, strict=True)
+                ]
+            carry = updated
 
     if name == "scan":
         return _eval_scan(p, vals, scan_depth=scan_depth, in_compile=in_compile, cache=cache)
