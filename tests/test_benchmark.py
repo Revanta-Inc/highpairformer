@@ -106,7 +106,17 @@ def test_low_power_mode_parsing_and_warning(
     assert "Low Power Mode is ON" in captured.err
 
 
-def test_publish_benchmark_posts_json(monkeypatch: pytest.MonkeyPatch) -> None:
+def _decompress_zstd(data: bytes) -> bytes:
+    try:
+        import compression.zstd as std_zstd  # type: ignore[import-not-found]
+    except ImportError:
+        import zstandard
+
+        return bytes(zstandard.ZstdDecompressor().decompress(data))
+    return bytes(std_zstd.decompress(data))
+
+
+def test_publish_benchmark_posts_jsonl(monkeypatch: pytest.MonkeyPatch) -> None:
     captured: dict[str, Any] = {}
 
     class _FakeResp:
@@ -119,13 +129,20 @@ def test_publish_benchmark_posts_json(monkeypatch: pytest.MonkeyPatch) -> None:
             pass
 
         def read(self) -> bytes:
-            return json.dumps({"id": "abc123", "url": "https://highpairformer.revanta.xyz/benchmarks/abc123"}).encode()
+            return json.dumps(
+                {
+                    "id": "b-01hxyz00000000000000000000",
+                    "key": "highpairformer/b-01hxyz00000000000000000000.jsonl",
+                }
+            ).encode()
 
     def _fake_urlopen(req: Any, timeout: float = 0.0) -> _FakeResp:
         captured["url"] = req.full_url
         captured["method"] = req.get_method()
-        captured["headers"] = dict(req.header_items())
-        captured["body"] = json.loads(req.data.decode("utf-8"))
+        captured["headers"] = {k.lower(): v for k, v in req.header_items()}
+        text = _decompress_zstd(req.data).decode("utf-8")
+        captured["raw_text"] = text
+        captured["lines"] = [json.loads(line) for line in text.splitlines()]
         captured["timeout"] = timeout
         return _FakeResp()
 
@@ -133,15 +150,20 @@ def test_publish_benchmark_posts_json(monkeypatch: pytest.MonkeyPatch) -> None:
     payload = benchmark.build_payload(
         system_info={"chip": "Apple M1 Max", "hardware_profiler": {"chip_type": "Apple M1 Max"}},
         config={"tokens": [128]},
-        results=[],
+        results=[{"op": "triangle_attention", "median_ms": 1.25}],
         summary={"geometric_mean_speedup": 2.5},
     )
     resp = benchmark.publish_benchmark(payload)
-    assert resp["id"] == "abc123"
-    assert captured["url"] == benchmark.DEFAULT_ENDPOINT
+    assert resp["id"] == "b-01hxyz00000000000000000000"
+    assert captured["url"] == "https://bench.revanta.xyz/v1/highpairformer"
     assert captured["method"] == "POST"
-    assert captured["body"]["schema_version"] == benchmark.SCHEMA_VERSION
-    assert "serial_number" not in json.dumps(captured["body"])
+    assert captured["headers"]["content-encoding"] == "zstd"
+    assert captured["headers"]["content-type"] == "application/x-ndjson"
+    assert [line["type"] for line in captured["lines"]] == ["meta", "result", "summary"]
+    assert captured["lines"][0]["schema_version"] == benchmark.SCHEMA_VERSION
+    assert captured["lines"][1]["op"] == "triangle_attention"
+    assert captured["lines"][2]["geometric_mean_speedup"] == 2.5
+    assert "serial_number" not in captured["raw_text"]
 
 
 def test_benchmark_cli_rejects_unknown_dtype() -> None:

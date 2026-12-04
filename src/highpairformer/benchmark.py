@@ -5,7 +5,7 @@ Runs an extensive grid of real-world biomolecular pairformer shapes (Boltz-2,
 AlphaFold3, ESMFold2, and Protenix-v2 templates, trunks, and diffusion layers),
 collects sanitized Apple Silicon hardware metadata via ``system_profiler``,
 warns when macOS Low Power Mode is enabled, and publishes results to
-``https://highpairformer.revanta.xyz/v1/benchmarks``.
+``https://bench.revanta.xyz/v1/highpairformer``.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import importlib
 import importlib.metadata
 import json
 import math
@@ -30,7 +31,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, NotRequired, TypedDict, cast
 
-DEFAULT_ENDPOINT = "https://highpairformer.revanta.xyz/v1/benchmarks"
+DEFAULT_ENDPOINT = "https://bench.revanta.xyz/v1/highpairformer"
 SCHEMA_VERSION = 1
 MLX_DTYPES = {"fp32": "float32", "fp16": "float16", "bf16": "bfloat16"}
 DEFAULT_DTYPES = ("fp32", "fp16")
@@ -1126,16 +1127,28 @@ def payload_to_jsonl_lines(payload: dict[str, Any]) -> list[str]:
     return lines
 
 
+def _compress_zstd(data: bytes) -> bytes:
+    """Compress *data* with zstd (stdlib ``compression.zstd`` on Python 3.14+, else ``zstandard``)."""
+    try:
+        std_zstd = importlib.import_module("compression.zstd")
+    except ImportError:
+        zstandard = importlib.import_module("zstandard")
+        return bytes(zstandard.ZstdCompressor().compress(data))
+    return bytes(std_zstd.compress(data))
+
+
 def publish_benchmark(
     payload: dict[str, Any], endpoint: str = DEFAULT_ENDPOINT, *, timeout: float = 20.0
 ) -> dict[str, Any]:
-    """POST the sanitized benchmark payload to the remote leaderboard endpoint."""
-    body = json.dumps(payload).encode("utf-8")
+    """POST the zstd-compressed sanitized JSONL payload to the remote endpoint."""
+    jsonl = "\n".join(payload_to_jsonl_lines(payload)) + "\n"
+    body = _compress_zstd(jsonl.encode("utf-8"))
     req = urllib.request.Request(
         endpoint,
         data=body,
         headers={
-            "Content-Type": "application/json",
+            "Content-Type": "application/x-ndjson",
+            "Content-Encoding": "zstd",
             "Accept": "application/json",
             "User-Agent": f"highpairformer/{payload['package']['version']}",
         },

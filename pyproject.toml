@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "highpairformer"
-version = "0.4.1"
+version = "0.4.2"
 description = "Drop-in Apple Silicon Metal/MLX replacement for cuEquivariance triangle operations across JAX, PyTorch, and MLX."
 readme = "README.md"
 license = "Apache-2.0"
@@ -23,6 +23,7 @@ classifiers = [
 ]
 dependencies = [
     "numpy>=2.0",
+    "zstandard>=0.23; python_version < '3.14'",
 ]
 
 [project.scripts]
