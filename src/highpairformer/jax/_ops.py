@@ -109,8 +109,8 @@ def triangle_multiplicative_update(
     if direction not in ("outgoing", "incoming"):
         raise ValueError("direction must be either 'outgoing' or 'incoming'")
     n, n_other, d_in = x.shape[-3:]
-    if n != n_other:
-        raise ValueError(f"x must be [..., N, N, D], got {x.shape}")
+    if n != n_other or not n or not d_in:
+        raise ValueError(f"x must be nonempty [..., N, N, D], got {x.shape}")
     batch_dims = tuple(x.shape[:-3])
     if mask is not None:
         if mask.shape[-2:] != (n, n):
@@ -177,7 +177,7 @@ def triangle_multiplicative_update(
         and d_in == d_hid == d_out
         and d_in % 64 == 0
         and d_in <= 512
-        and dt in (jnp.bfloat16, jnp.float16)
+        and dt in (jnp.bfloat16, jnp.float16, jnp.float32)
     ):
         from highpairformer.jax import _mlx
 

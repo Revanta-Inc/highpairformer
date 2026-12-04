@@ -246,3 +246,31 @@ def test_swiglu_mps_mixed_stream_dtype_backward(residual: bool) -> None:
     out.sum().backward()
     assert x.grad is not None and x.grad.dtype == torch.float32 and torch.isfinite(x.grad).all()
     assert upd.grad is not None and upd.grad.dtype == torch.float32 and torch.isfinite(upd.grad).all()
+
+
+@requires_torch_mps
+def test_mps_attention_register_q_follows_gpu_generation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from highpairformer.torch import _mps
+
+    seen: list[bool] = []
+    orig_tile = _mps.simd_attention_tile
+
+    def spy_tile(*args, **kwargs):
+        seen.append(bool(kwargs.get("register_q", False)))
+        return orig_tile(*args, **kwargs)
+
+    monkeypatch.setattr(_mps, "simd_attention_tile", spy_tile)
+    dev = torch.device("mps")
+    q = torch.randn((1, 1, 16, 2, 32), device=dev, dtype=torch.bfloat16)
+    bias = torch.randn((1, 2, 16, 16), device=dev, dtype=torch.float32)
+
+    for chip_name, expected in (("Apple M1 Max", True), ("Apple M2", True), ("Apple M3 Pro", False), (None, False)):
+        if chip_name is None:
+            monkeypatch.delattr(torch.backends.mps, "get_name", raising=False)
+        else:
+            monkeypatch.setattr(torch.backends.mps, "get_name", lambda c=chip_name: c)
+        keep = torch.ones((1, 1, 1), dtype=torch.bool, device=dev)
+        _mps.mps_attention_forward(
+            q, q, q, bias, keep, 1.0, sequence_major=True, has_mask=False, stats=False
+        )
+        assert seen[-1] is expected

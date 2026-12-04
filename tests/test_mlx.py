@@ -326,3 +326,81 @@ def test_swiglu_transition_parity_and_vjp(dtype: mx.Dtype, atol: float, with_upd
             np.testing.assert_allclose(
                 np.asarray(a.astype(mx.float32)), np.asarray(b_.astype(mx.float32)), atol=1e-1, rtol=5e-2
             )
+
+
+@pytest.mark.parametrize(("m", "c", "h", "expect_fused"), [(1024, 256, 512, False), (2048, 128, 512, True)])
+def test_swiglu_fp16_dispatch_parity_and_vjp(
+    monkeypatch: pytest.MonkeyPatch, m: int, c: int, h: int, expect_fused: bool
+) -> None:
+    from highpairformer.mlx import swiglu as swiglu_mod
+
+    calls = 0
+    orig = swiglu_mod._fused_fp16_swiglu
+
+    def spy(has_update: bool, residual: bool):
+        nonlocal calls
+        calls += 1
+        return orig(has_update, residual)
+
+    monkeypatch.setattr(swiglu_mod, "_fused_fp16_swiglu", spy)
+    rng = np.random.default_rng(71 + c)
+    scale = 1.0 / np.sqrt(c)
+    x = mx.array(rng.standard_normal((m, c)).astype(np.float32)).astype(mx.float16)
+    upd = mx.array(rng.standard_normal((m, c)).astype(np.float32)).astype(mx.float16)
+    nw = mx.array(rng.uniform(0.8, 1.2, (c,)).astype(np.float32))
+    nb = mx.array(rng.standard_normal((c,)).astype(np.float32) * 0.1)
+    w12 = mx.array((rng.standard_normal((2 * h, c)) * scale).astype(np.float32)).astype(mx.float16)
+    w3 = mx.array((rng.standard_normal((c, h)) * (1.0 / np.sqrt(h))).astype(np.float32)).astype(mx.float16)
+
+    out = hp.swiglu_transition(x, nw, nb, w12, w3, residual=True, update=upd, fallback=False)
+    ref = hp.swiglu_transition(x, nw, nb, w12, w3, residual=True, update=upd, fallback=True)
+    mx.eval(out, ref)
+    assert calls == (1 if expect_fused else 0)
+    np.testing.assert_allclose(
+        np.asarray(out.astype(mx.float32)), np.asarray(ref.astype(mx.float32)), atol=4e-2, rtol=4e-2
+    )
+
+    def loss(a: mx.array, m12: mx.array, m3: mx.array, *, fb: bool) -> mx.array:
+        return mx.sum(hp.swiglu_transition(a, nw, nb, m12, m3, fallback=fb).astype(mx.float32))
+
+    gm = mx.grad(lambda a, m12, m3: loss(a, m12, m3, fb=False), argnums=(0, 1, 2))(x, w12, w3)
+    gr = mx.grad(lambda a, m12, m3: loss(a, m12, m3, fb=True), argnums=(0, 1, 2))(x, w12, w3)
+    mx.eval(*gm, *gr)
+    for a, b_ in zip(gm, gr, strict=True):
+        np.testing.assert_allclose(
+            np.asarray(a.astype(mx.float32)), np.asarray(b_.astype(mx.float32)), atol=1e-1, rtol=5e-2
+        )
+
+
+def test_trimul_dynamic_caching_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    from highpairformer.kernels.metal._device import apple_gpu_capabilities
+    from highpairformer.mlx import _metal, trimul
+
+    project_calls = 0
+    orig_project = trimul._project_pack
+
+    def spy_project(*args, **kwargs):
+        nonlocal project_calls
+        project_calls += 1
+        return orig_project(*args, **kwargs)
+
+    monkeypatch.setattr(trimul, "_project_pack", spy_project)
+    rng = np.random.default_rng(79)
+    n, c = 32, 64
+    x = mx.array(rng.standard_normal((n, n, c)).astype(np.float32))
+    scale = 1.0 / np.sqrt(c)
+    ws = {
+        "p_in_weight": mx.array((rng.standard_normal((2 * c, c)) * scale).astype(np.float32)),
+        "g_in_weight": mx.array((rng.standard_normal((2 * c, c)) * scale).astype(np.float32)),
+        "p_out_weight": mx.array((rng.standard_normal((c, c)) * scale).astype(np.float32)),
+        "g_out_weight": mx.array((rng.standard_normal((c, c)) * scale).astype(np.float32)),
+    }
+
+    monkeypatch.setattr(_metal, "gpu_capabilities", lambda: apple_gpu_capabilities("applegpu_g14g"))
+    out_m2 = hp.triangle_multiplicative_update(x, **ws, fallback=False)
+    assert project_calls == 1
+    monkeypatch.setattr(_metal, "gpu_capabilities", lambda: apple_gpu_capabilities("applegpu_g15s"))
+    out_m3 = hp.triangle_multiplicative_update(x, **ws, fallback=False)
+    assert project_calls == 1
+    mx.eval(out_m2, out_m3)
+    np.testing.assert_allclose(np.asarray(out_m2), np.asarray(out_m3), atol=1e-4, rtol=1e-4)

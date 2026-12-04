@@ -171,6 +171,67 @@ def test_d64_fp32_simd_dispatch() -> None:
             assert (tile.queries_per_threadgroup, tile.keys_per_tile) == (expected, 16 if dtype == "half" else 32)
 
 
+def test_apple_gpu_capability_classification() -> None:
+    from highpairformer.kernels.metal._device import apple_gpu_capabilities, apple_gpu_generation
+
+    assert apple_gpu_generation("applegpu_g13s") == 1
+    assert apple_gpu_generation("applegpu_g14g") == 2
+    assert apple_gpu_generation("applegpu_g15s") == 3
+    assert apple_gpu_generation("Apple M1 Max") == 1
+    assert apple_gpu_generation("Apple M2 Pro") == 2
+    assert apple_gpu_generation("Apple M4") == 4
+    assert apple_gpu_generation("") is None
+    assert apple_gpu_generation("unknown") is None
+
+    for name in ("applegpu_g13s", "applegpu_g14g", "Apple M1", "Apple M2 Max", None):
+        caps = apple_gpu_capabilities(name)
+        assert not caps.dynamic_caching
+
+    for name in ("applegpu_g15s", "applegpu_g17g", "Apple M3", "Apple M5"):
+        caps = apple_gpu_capabilities(name)
+        assert caps.dynamic_caching
+
+
+@requires_mlx_metal
+def test_triattn_dispatch_policies(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import mlx.core as mx
+
+    from highpairformer.kernels.metal._device import apple_gpu_capabilities
+    from highpairformer.mlx import _metal, _tensorops, triattn, trimul
+    from highpairformer.mlx.swiglu import _swiglu_backend
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_tensorops, "supported_os", lambda: True)
+        patch.setattr(mx.metal, "is_nax_available", lambda: True)
+        assert not triattn._use_tensorops(mx.float16, "auto", 32)
+        assert triattn._use_tensorops(mx.float16, "auto", 48)
+        assert triattn._use_tensorops(mx.float16, "auto", 64)
+        assert triattn._use_tensorops(mx.float16, "tensorops", 32)
+        with pytest.raises(TypeError):
+            triattn._use_tensorops(mx.float16, "auto")  # type: ignore[call-arg]
+
+        cases = (("applegpu_g13s", True), ("applegpu_g14g", True), ("applegpu_g15s", False), (None, False))
+        for arch, expect_reg_q in cases:
+            patch.setattr(_metal, "gpu_capabilities", lambda a=arch: apple_gpu_capabilities(a))
+            tile = triattn._attention_tile(32, mx.bfloat16, 64, tensorops=False)
+            assert tile.register_q is expect_reg_q
+            expected_tm = "metal_fused_project" if expect_reg_q else "metal_pack"
+            assert trimul._trimul_backend(mx.float32, 64, 128) == expected_tm
+
+    assert _swiglu_backend(mx.float16, 32 * 32, 64, 256) == "metal_gate"
+    assert _swiglu_backend(mx.float16, 256 * 256, 128, 512) == "metal_fused_fp16"
+    assert _swiglu_backend(mx.float16, 256 * 256, 256, 1024) == "metal_gate"
+
+    out = tmp_path / "small.jsonl"
+    assert benchmark.main([
+        "--tokens", "32", "--pair-widths", "64", "--dtypes", "fp16",
+        "--warmup", "0", "--repeats", "1", "--compare", "none", "--jsonl", "--output", str(out),
+    ]) == 0
+    rows = [record for line in out.read_text().splitlines() if (record := json.loads(line))["type"] == "result"]
+    swiglu_rows = [r for r in rows if r["op"] == "swiglu_transition"]
+    assert swiglu_rows and all(r["backend"] == "metal_gate" for r in swiglu_rows)
+
+
 @pytest.mark.parametrize("other", [["--dtypes", "fp16"], ["--compare-attention-backends"]])
 def test_query_tile_comparison_rejects_incompatible_modes(tmp_path: Path, other: list[str]) -> None:
     out = tmp_path / "results.jsonl"
