@@ -153,7 +153,7 @@ def _trimul_out_gate_fp16_kernel() -> Callable:
     )
 
 
-def _fused_fp16_trimul_ref(
+def _fused_16bit_trimul_ref(
     x: mx.array,
     mask: mx.array,
     nw_in: mx.array,
@@ -172,23 +172,24 @@ def _fused_fp16_trimul_ref(
 ) -> mx.array:
     n, _, c = x.shape
     rows = n * n
+    dtype = x.dtype
     eps_val = float(cast(float, eps.item()))
-    xn = mx.fast.layer_norm(x.astype(mx.float32), nw_in, nb_in, eps_val).astype(mx.float16)
+    xn = mx.fast.layer_norm(x.astype(mx.float32), nw_in, nb_in, eps_val).astype(dtype)
     p = xn @ wp_in.T
     g = mx.sigmoid(xn @ wg_in.T)
     ab = p * g
     if has_mask:
-        ab = ab * mask[..., None]
+        ab = ab * mask.reshape(n, n, 1)
     ab = ab.reshape(rows, 2 * c).T.reshape(2 * c, n, n)
     a, b = mx.split(ab, 2, axis=0)
     mixed = (a @ b.swapaxes(-1, -2)) if outgoing else (a.swapaxes(-1, -2) @ b)
-    mn = mx.fast.layer_norm(mixed.reshape(c, rows).T.astype(mx.float32), nw_out, nb_out, eps_val).astype(mx.float16)
+    mn = mx.fast.layer_norm(mixed.reshape(c, rows).T.astype(mx.float32), nw_out, nb_out, eps_val).astype(dtype)
     out = ((mn @ wp_out.T) * mx.sigmoid(xn.reshape(rows, c) @ wg_out.T)).reshape(n, n, c)
     return x + out if residual else out
 
 
 @cache
-def _fused_fp16_trimul(outgoing: bool, has_mask: bool, residual: bool) -> Callable:
+def _fused_16bit_trimul(dtype: mx.Dtype, outgoing: bool, has_mask: bool, residual: bool) -> Callable:
     def metal(
         x: mx.array,
         mask: mx.array,
@@ -205,26 +206,26 @@ def _fused_fp16_trimul(outgoing: bool, has_mask: bool, residual: bool) -> Callab
         n, _, c = x.shape
         rows = n * n
         x2d = x.reshape(rows, c)
-        dummy = mx.zeros((1,), dtype=mx.float16)
+        dummy = mx.zeros((1,), dtype=dtype)
         xn = _ln_half_kernel()(
             inputs=[x2d, dummy, nw_in, nb_in, eps],
-            template=[("C", c), ("HasUpdate", False)],
+            template=[("T", dtype), ("C", c), ("HasUpdate", False)],
             grid=(128 * ((rows + 3) // 4), 1, 1),
             threadgroup=(128, 1, 1),
             output_shapes=[(rows, c)],
-            output_dtypes=[mx.float16],
+            output_dtypes=[dtype],
         )[0]
         packed = _trimul_in_pack_fp16_kernel()(
             inputs=[xn, wp_in, wg_in, mask.reshape(rows) if has_mask else dummy],
-            template=[("K_DIM", c), ("HasMask", has_mask)],
+            template=[("T", dtype), ("K_DIM", c), ("HasMask", has_mask)],
             grid=(128 * ((rows + 63) // 64), 2 * c // 32, 1),
             threadgroup=(128, 1, 1),
             output_shapes=[(2 * c, n, n)],
-            output_dtypes=[mx.float16],
+            output_dtypes=[dtype],
         )[0]
         mixed = _trimul_bmm_fp16_to_fp32_kernel()(
             inputs=[packed],
-            template=[("Outgoing", outgoing)],
+            template=[("T", dtype), ("Outgoing", outgoing)],
             grid=(128 * ((n + 31) // 32), (n + 31) // 32, c),
             threadgroup=(128, 1, 1),
             output_shapes=[(c, n, n)],
@@ -232,23 +233,23 @@ def _fused_fp16_trimul(outgoing: bool, has_mask: bool, residual: bool) -> Callab
         )[0]
         mn = _ln_chfirst_half_kernel()(
             inputs=[mixed.reshape(c, rows), nw_out, nb_out, eps],
-            template=[("C", c)],
+            template=[("T", dtype), ("C", c)],
             grid=(((rows + 31) // 32) * 32, 4, 1),
             threadgroup=(32, 4, 1),
             output_shapes=[(rows, c)],
-            output_dtypes=[mx.float16],
+            output_dtypes=[dtype],
         )[0]
         return _trimul_out_gate_fp16_kernel()(
             inputs=[mn, xn, wp_out, wg_out, x2d if residual else dummy],
-            template=[("K_DIM", c), ("HasResidual", residual)],
+            template=[("T", dtype), ("K_DIM", c), ("HasResidual", residual)],
             grid=(128 * ((rows + 63) // 64), c // 64, 1),
             threadgroup=(128, 1, 1),
             output_shapes=[(n, n, c)],
-            output_dtypes=[mx.float16],
+            output_dtypes=[dtype],
         )[0]
 
     return with_transforms(
-        metal, partial(_fused_fp16_trimul_ref, outgoing=outgoing, has_mask=has_mask, residual=residual)
+        metal, partial(_fused_16bit_trimul_ref, outgoing=outgoing, has_mask=has_mask, residual=residual)
     )
 
 
@@ -417,11 +418,11 @@ def _static_register_gpu() -> bool:
     return caps.generation is not None and not caps.dynamic_caching
 
 
-def _uses_fused_fp16_trimul(
+def _uses_fused_16bit_trimul(
     dtype: mx.Dtype, batch_size: int, channels: int, out_width: int, *, has_biases: bool, has_weights: bool
 ) -> bool:
     return (
-        dtype == mx.float16
+        (dtype == mx.float16 or (dtype == mx.bfloat16 and _metal.gpu_capabilities().dynamic_caching))
         and batch_size == 1
         and channels % 64 == 0
         and channels <= 512
@@ -445,8 +446,8 @@ def _uses_fused_project_trimul(
 
 
 def _trimul_backend(dtype: mx.Dtype, n: int, channels: int) -> str:
-    if _uses_fused_fp16_trimul(dtype, 1, channels, channels, has_biases=False, has_weights=True):
-        return "metal_fused_fp16"
+    if _uses_fused_16bit_trimul(dtype, 1, channels, channels, has_biases=False, has_weights=True):
+        return "metal_fused_fp16" if dtype == mx.float16 else "metal_fused_bf16"
     if _uses_fused_project_trimul(dtype, n, channels, channels, has_biases=False):
         return "metal_fused_project"
     return "metal_pack"
@@ -505,7 +506,7 @@ def triangle_multiplicative_update(
 
     has_biases = any(b is not None for b in (p_in_bias, g_in_bias, p_out_bias, g_out_bias))
     has_weights = all(w is not None for w in (p_in_weight, g_in_weight, p_out_weight, g_out_weight))
-    if metal and _uses_fused_fp16_trimul(
+    if metal and _uses_fused_16bit_trimul(
         dtype, prod(batch), channels, out_width, has_biases=has_biases, has_weights=has_weights
     ):
         assert p_in_weight is not None
@@ -534,17 +535,17 @@ def triangle_multiplicative_update(
         nb_in = mx.zeros((channels,), mx.float32) if norm_in_bias is None else norm_in_bias.astype(mx.float32)
         nw_out = mx.ones((channels,), mx.float32) if norm_out_weight is None else norm_out_weight.astype(mx.float32)
         nb_out = mx.zeros((channels,), mx.float32) if norm_out_bias is None else norm_out_bias.astype(mx.float32)
-        out = _fused_fp16_trimul(direction == "outgoing", mask is not None, residual)(
+        out = _fused_16bit_trimul(dtype, direction == "outgoing", mask is not None, residual)(
             x.reshape(n, n, channels),
-            packed_mask.astype(mx.float16),
+            packed_mask.astype(dtype),
             nw_in,
             nb_in,
-            p_in_weight.astype(mx.float16),
-            g_in_weight.astype(mx.float16),
+            p_in_weight.astype(dtype),
+            g_in_weight.astype(dtype),
             nw_out,
             nb_out,
-            p_out_weight.astype(mx.float16),
-            g_out_weight.astype(mx.float16),
+            p_out_weight.astype(dtype),
+            g_out_weight.astype(dtype),
             mx.array([eps], mx.float32),
         )
         return out.reshape(*batch, n, n, out_width)

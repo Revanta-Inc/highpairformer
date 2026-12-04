@@ -65,7 +65,7 @@ SWIGLU_GATE = """
     out[i] = T(float(silu) * float(ab[base + hidden]));
 """
 
-# Fast FP16 LayerNorm (exact FP32 statistics) with optional fused residual update.
+# Fast 16-bit LayerNorm (exact FP32 statistics) with optional fused residual update.
 # Supports any C divisible by 32 (4 simdgroups = 128 threads, 4 rows per threadgroup).
 LN_HALF = """
     const uint sg = simdgroup_index_in_threadgroup;
@@ -96,11 +96,11 @@ LN_HALF = """
     #pragma clang loop unroll(full)
     for (uint i = 0; i < K; ++i) {
         uint c = lane + i * 32;
-        out[base + c] = half(vals[i] * inv * nw[c] + nb[c]);
+        out[base + c] = T(vals[i] * inv * nw[c] + nb[c]);
     }
 """
 
-# Coalesced channel-first LayerNorm ([C, M] InT -> [M, C] half) using a 32x32 threadgroup transpose.
+# Coalesced channel-first LayerNorm ([C, M] InT -> [M, C] T) using a 32x32 threadgroup transpose.
 LN_CHFIRST_HALF = """
     const uint pos0 = threadgroup_position_in_grid.x * 32;
     const uint lx = thread_position_in_threadgroup.x;
@@ -110,7 +110,7 @@ LN_CHFIRST_HALF = """
     const uint pos = pos0 + lx;
     constexpr uint K = C / 4;
     threadgroup float partial[4][32];
-    threadgroup half tile[32][36];
+    threadgroup T tile[32][36];
     float vals[K];
     float sum = 0.0f;
     if (pos < M) {
@@ -146,7 +146,7 @@ LN_CHFIRST_HALF = """
         for (uint j = 0; j < 8; ++j) {
             uint i = (cb / 4) + j;
             uint c = cb + ly + j * 4;
-            tile[lx][ly + j * 4] = half(vals[i] * inv * nw[c] + nb[c]);
+            tile[lx][ly + j * 4] = T(vals[i] * inv * nw[c] + nb[c]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma clang loop unroll(full)
@@ -155,15 +155,15 @@ LN_CHFIRST_HALF = """
             uint r = idx / 32, c = idx % 32;
             uint gp = pos0 + r;
             if (gp < M)
-                *reinterpret_cast<device half4*>(out + gp * C + cb + c) =
-                    *reinterpret_cast<threadgroup half4*>(tile[r] + c);
+                *reinterpret_cast<device vec<T, 4>*>(out + gp * C + cb + c) =
+                    *reinterpret_cast<threadgroup vec<T, 4>*>(tile[r] + c);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 """
 
-# Batched FP16->FP32 triangle contraction: A[C, N, N] @ B[C, N, N]^T (outgoing) or A^T @ B (incoming).
-# Accumulates and stores in FP32 so sums over N cannot overflow FP16 before LayerNorm.
+# Batched 16-bit->FP32 triangle contraction: A[C, N, N] @ B[C, N, N]^T (outgoing) or A^T @ B (incoming).
+# Accumulates and stores in FP32 so sums over N cannot overflow 16-bit before LayerNorm.
 TRIMUL_BMM_FP16_TO_FP32 = """
     const uint tid = thread_index_in_threadgroup;
     const uint sg = simdgroup_index_in_threadgroup;
@@ -174,17 +174,17 @@ TRIMUL_BMM_FP16_TO_FP32 = """
     const uint C_HALF = packed_shape[0] / 2;
     const uint sg_r = (sg / 2) * 16;
     const uint sg_c = (sg % 2) * 16;
-    const device half* A = packed + ch * N * N;
-    const device half* B = packed + (C_HALF + ch) * N * N;
+    const device T* A = packed + ch * N * N;
+    const device T* B = packed + (C_HALF + ch) * N * N;
     device float* O = out + ch * N * N;
 
     union Smem {
-        half ab[2][32 * 40];
+        T ab[2][32 * 40];
         float os[32 * 32];
     };
     threadgroup Smem smem;
-    threadgroup half* As = smem.ab[0];
-    threadgroup half* Bs = smem.ab[1];
+    threadgroup T* As = smem.ab[0];
+    threadgroup T* Bs = smem.ab[1];
 
     simdgroup_matrix<float, 8, 8> acc[2][2];
     acc[0][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -199,15 +199,15 @@ TRIMUL_BMM_FP16_TO_FP32 = """
     for (uint k = 0; k < N; k += 32) {
         const bool full_k = (k + 32 <= N);
         if (Outgoing && full_r && full_c && full_k && n_div4) {
-            // Fast vectorized half4 loads (1024 halfs = 256 half4 -> 128 threads x 2 half4).
+            // Fast vectorized 16-bit vec<T, 4> loads (1024 elems = 256 vec4 -> 128 threads x 2).
             #pragma clang loop unroll(full)
             for (uint t = 0; t < 2; ++t) {
                 uint idx = (tid + t * 128) * 4;
                 uint r = idx / 32, c = idx % 32;
-                *reinterpret_cast<threadgroup half4*>(As + r * 40 + c) =
-                    *reinterpret_cast<const device half4*>(A + (tg_r + r) * N + k + c);
-                *reinterpret_cast<threadgroup half4*>(Bs + r * 40 + c) =
-                    *reinterpret_cast<const device half4*>(B + (tg_c + r) * N + k + c);
+                *reinterpret_cast<threadgroup vec<T, 4>*>(As + r * 40 + c) =
+                    *reinterpret_cast<const device vec<T, 4>*>(A + (tg_r + r) * N + k + c);
+                *reinterpret_cast<threadgroup vec<T, 4>*>(Bs + r * 40 + c) =
+                    *reinterpret_cast<const device vec<T, 4>*>(B + (tg_c + r) * N + k + c);
             }
         } else if (!Outgoing && full_r && full_c && full_k && n_div4) {
             // Incoming: load A[k+r, tg_r+c] coalesced into As_t, B[k+r, tg_c+c] coalesced into Bs!
@@ -215,10 +215,10 @@ TRIMUL_BMM_FP16_TO_FP32 = """
             for (uint t = 0; t < 2; ++t) {
                 uint idx = (tid + t * 128) * 4;
                 uint r = idx / 32, c = idx % 32;
-                *reinterpret_cast<threadgroup half4*>(As + r * 40 + c) =
-                    *reinterpret_cast<const device half4*>(A + (k + r) * N + tg_r + c);
-                *reinterpret_cast<threadgroup half4*>(Bs + r * 40 + c) =
-                    *reinterpret_cast<const device half4*>(B + (k + r) * N + tg_c + c);
+                *reinterpret_cast<threadgroup vec<T, 4>*>(As + r * 40 + c) =
+                    *reinterpret_cast<const device vec<T, 4>*>(A + (k + r) * N + tg_r + c);
+                *reinterpret_cast<threadgroup vec<T, 4>*>(Bs + r * 40 + c) =
+                    *reinterpret_cast<const device vec<T, 4>*>(B + (k + r) * N + tg_c + c);
             }
         } else {
             #pragma clang loop unroll(full)
@@ -227,14 +227,14 @@ TRIMUL_BMM_FP16_TO_FP32 = """
                 uint r = idx / 32, c = idx % 32;
                 if constexpr (Outgoing) {
                     uint ar = tg_r + r, ac = k + c;
-                    As[r * 40 + c] = (ar < N && ac < N) ? A[ar * N + ac] : half(0);
+                    As[r * 40 + c] = (ar < N && ac < N) ? A[ar * N + ac] : T(0);
                     uint br = tg_c + r, bc = k + c;
-                    Bs[r * 40 + c] = (br < N && bc < N) ? B[br * N + bc] : half(0);
+                    Bs[r * 40 + c] = (br < N && bc < N) ? B[br * N + bc] : T(0);
                 } else {
                     uint ar = k + r, ac = tg_r + c;
-                    As[r * 40 + c] = (ar < N && ac < N) ? A[ar * N + ac] : half(0);
+                    As[r * 40 + c] = (ar < N && ac < N) ? A[ar * N + ac] : T(0);
                     uint br = k + r, bc = tg_c + c;
-                    Bs[r * 40 + c] = (br < N && bc < N) ? B[br * N + bc] : half(0);
+                    Bs[r * 40 + c] = (br < N && bc < N) ? B[br * N + bc] : T(0);
                 }
             }
         }
@@ -242,7 +242,7 @@ TRIMUL_BMM_FP16_TO_FP32 = """
 
         #pragma clang loop unroll(full)
         for (uint kk = 0; kk < 32; kk += 8) {
-            simdgroup_matrix<half, 8, 8> a_m[2], b_m[2];
+            simdgroup_matrix<T, 8, 8> a_m[2], b_m[2];
             if constexpr (Outgoing) {
                 simdgroup_load(a_m[0], As + (sg_r + 0) * 40 + kk, 40);
                 simdgroup_load(a_m[1], As + (sg_r + 8) * 40 + kk, 40);
@@ -596,7 +596,7 @@ TRIMUL_GATED_PROJECTION = """
     }
 """
 
-# Fused FP16 TriMul input projection + sigmoid gating + masking + transpose into [2C, N*N].
+# Fused 16-bit TriMul input projection + sigmoid gating + masking + transpose into [2C, N*N].
 TRIMUL_IN_PACK_FP16 = """
     const uint tid = thread_index_in_threadgroup;
     const uint sg = simdgroup_index_in_threadgroup;
@@ -606,9 +606,9 @@ TRIMUL_IN_PACK_FP16 = """
     const uint sg_r = (sg / 2) * 32;
     const uint sg_c = (sg % 2) * 16;
 
-    threadgroup half As[64 * 40];
-    threadgroup half Wps[32 * 40];
-    threadgroup half Wgs[32 * 40];
+    threadgroup T As[64 * 40];
+    threadgroup T Wps[32 * 40];
+    threadgroup T Wgs[32 * 40];
 
     simdgroup_matrix<float, 8, 8> acc_p[4][2];
     simdgroup_matrix<float, 8, 8> acc_g[4][2];
@@ -625,23 +625,23 @@ TRIMUL_IN_PACK_FP16 = """
             uint idx = (tid + t * 128) * 4;
             uint r = idx / 32, c = idx % 32;
             uint gr = tg_m + r;
-            *reinterpret_cast<threadgroup half4*>(As + r * 40 + c) =
-                gr < M ? *reinterpret_cast<const device half4*>(X + gr * K_DIM + k + c) : half4(0);
+            *reinterpret_cast<threadgroup vec<T, 4>*>(As + r * 40 + c) =
+                gr < M ? *reinterpret_cast<const device vec<T, 4>*>(X + gr * K_DIM + k + c) : vec<T, 4>(0);
         }
         #pragma clang loop unroll(full)
         for (uint t = 0; t < 2; ++t) {
             uint idx = (tid + t * 128) * 4;
             uint r = idx / 32, c = idx % 32;
-            *reinterpret_cast<threadgroup half4*>(Wps + r * 40 + c) =
-                *reinterpret_cast<const device half4*>(Wp + (tg_c + r) * K_DIM + k + c);
-            *reinterpret_cast<threadgroup half4*>(Wgs + r * 40 + c) =
-                *reinterpret_cast<const device half4*>(Wg + (tg_c + r) * K_DIM + k + c);
+            *reinterpret_cast<threadgroup vec<T, 4>*>(Wps + r * 40 + c) =
+                *reinterpret_cast<const device vec<T, 4>*>(Wp + (tg_c + r) * K_DIM + k + c);
+            *reinterpret_cast<threadgroup vec<T, 4>*>(Wgs + r * 40 + c) =
+                *reinterpret_cast<const device vec<T, 4>*>(Wg + (tg_c + r) * K_DIM + k + c);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         #pragma clang loop unroll(full)
         for (uint kk = 0; kk < 32; kk += 8) {
-            simdgroup_matrix<half, 8, 8> x_m[4], wp_m[2], wg_m[2];
+            simdgroup_matrix<T, 8, 8> x_m[4], wp_m[2], wg_m[2];
             #pragma clang loop unroll(full)
             for (int i = 0; i < 4; ++i)
                 simdgroup_load(x_m[i], As + (sg_r + i * 8) * 40 + kk, 40);
@@ -663,18 +663,18 @@ TRIMUL_IN_PACK_FP16 = """
     #pragma clang loop unroll(full)
     for (int i = 0; i < 4; ++i)
         for (int j = 0; j < 2; ++j) {
-            simdgroup_matrix<half, 8, 8> v_m;
+            simdgroup_matrix<T, 8, 8> v_m;
             float p0 = acc_p[i][j].thread_elements()[0];
             float p1 = acc_p[i][j].thread_elements()[1];
             float g0 = acc_g[i][j].thread_elements()[0];
             float g1 = acc_g[i][j].thread_elements()[1];
-            v_m.thread_elements()[0] = half(p0 / (1.0f + exp(-g0)));
-            v_m.thread_elements()[1] = half(p1 / (1.0f + exp(-g1)));
+            v_m.thread_elements()[0] = T(p0 / (1.0f + exp(-g0)));
+            v_m.thread_elements()[1] = T(p1 / (1.0f + exp(-g1)));
             simdgroup_store(v_m, As + (sg_r + i * 8) * 36 + sg_c + j * 8, 36);
         }
     if (HasMask && tid < 64) {
         uint gr = tg_m + tid;
-        Wps[tid] = gr < M ? half(mask[gr]) : half(0);
+        Wps[tid] = gr < M ? T(mask[gr]) : T(0);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -685,13 +685,13 @@ TRIMUL_IN_PACK_FP16 = """
         uint p4 = (idx % 16) * 4;
         uint gp = tg_m + p4;
         if ((M & 3) == 0 && gp + 4 <= M) {
-            half4 vals = half4(As[(p4+0)*36 + c], As[(p4+1)*36 + c], As[(p4+2)*36 + c], As[(p4+3)*36 + c]);
-            if (HasMask) vals *= *reinterpret_cast<threadgroup half4*>(Wps + p4);
-            *reinterpret_cast<device half4*>(packed + (tg_c + c) * M + gp) = vals;
+            vec<T, 4> vals = vec<T, 4>(As[(p4+0)*36 + c], As[(p4+1)*36 + c], As[(p4+2)*36 + c], As[(p4+3)*36 + c]);
+            if (HasMask) vals *= *reinterpret_cast<threadgroup vec<T, 4>*>(Wps + p4);
+            *reinterpret_cast<device vec<T, 4>*>(packed + (tg_c + c) * M + gp) = vals;
         } else {
             for (uint d = 0; d < 4; ++d) {
                 if (gp + d < M) {
-                    half v = As[(p4 + d) * 36 + c];
+                    T v = As[(p4 + d) * 36 + c];
                     if (HasMask) v *= Wps[p4 + d];
                     packed[(tg_c + c) * M + gp + d] = v;
                 }
@@ -700,7 +700,7 @@ TRIMUL_IN_PACK_FP16 = """
     }
 """
 
-# Fused 2-pass FP16 TriMul output projection + gating (+ optional residual add).
+# Fused 2-pass 16-bit TriMul output projection + gating (+ optional residual add).
 # Uses only 16 live simdgroup accumulators (Pass 1 stores to TG before Pass 2) to avoid register spills.
 TRIMUL_OUT_GATE_FP16 = """
     const uint tid = thread_index_in_threadgroup;
@@ -712,9 +712,9 @@ TRIMUL_OUT_GATE_FP16 = """
     const uint sg_r = (sg / 2) * 32;
     const uint sg_c = (sg % 2) * 32;
 
-    threadgroup half As[64 * 40];
-    threadgroup half Ws[64 * 40];
-    threadgroup half Pbuf[64 * 64];
+    threadgroup T As[64 * 40];
+    threadgroup T Ws[64 * 40];
+    threadgroup T Pbuf[64 * 64];
 
     {
         simdgroup_matrix<float, 8, 8> acc[4][4];
@@ -729,15 +729,15 @@ TRIMUL_OUT_GATE_FP16 = """
                 uint idx = (tid + t * 128) * 4;
                 uint r = idx / 32, c = idx % 32;
                 uint gr = tg_m + r;
-                *reinterpret_cast<threadgroup half4*>(As + r * 40 + c) =
-                    gr < M ? *reinterpret_cast<const device half4*>(Mn + gr * K_DIM + k + c) : half4(0);
-                *reinterpret_cast<threadgroup half4*>(Ws + r * 40 + c) =
-                    *reinterpret_cast<const device half4*>(Wp + (tg_n + r) * K_DIM + k + c);
+                *reinterpret_cast<threadgroup vec<T, 4>*>(As + r * 40 + c) =
+                    gr < M ? *reinterpret_cast<const device vec<T, 4>*>(Mn + gr * K_DIM + k + c) : vec<T, 4>(0);
+                *reinterpret_cast<threadgroup vec<T, 4>*>(Ws + r * 40 + c) =
+                    *reinterpret_cast<const device vec<T, 4>*>(Wp + (tg_n + r) * K_DIM + k + c);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             #pragma clang loop unroll(full)
             for (uint kk = 0; kk < 32; kk += 8) {
-                simdgroup_matrix<half, 8, 8> a_m[4], w_m[4];
+                simdgroup_matrix<T, 8, 8> a_m[4], w_m[4];
                 #pragma clang loop unroll(full)
                 for (int i = 0; i < 4; ++i) simdgroup_load(a_m[i], As + (sg_r + i * 8) * 40 + kk, 40);
                 #pragma clang loop unroll(full)
@@ -754,9 +754,9 @@ TRIMUL_OUT_GATE_FP16 = """
         #pragma clang loop unroll(full)
         for (int i = 0; i < 4; ++i)
             for (int j = 0; j < 4; ++j) {
-                simdgroup_matrix<half, 8, 8> p_m;
-                p_m.thread_elements()[0] = half(acc[i][j].thread_elements()[0]);
-                p_m.thread_elements()[1] = half(acc[i][j].thread_elements()[1]);
+                simdgroup_matrix<T, 8, 8> p_m;
+                p_m.thread_elements()[0] = T(acc[i][j].thread_elements()[0]);
+                p_m.thread_elements()[1] = T(acc[i][j].thread_elements()[1]);
                 simdgroup_store(p_m, Pbuf + (sg_r + i * 8) * 64 + sg_c + j * 8, 64);
             }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -774,15 +774,15 @@ TRIMUL_OUT_GATE_FP16 = """
             uint idx = (tid + t * 128) * 4;
             uint r = idx / 32, c = idx % 32;
             uint gr = tg_m + r;
-            *reinterpret_cast<threadgroup half4*>(As + r * 40 + c) =
-                gr < M ? *reinterpret_cast<const device half4*>(Xn + gr * K_DIM + k + c) : half4(0);
-            *reinterpret_cast<threadgroup half4*>(Ws + r * 40 + c) =
-                *reinterpret_cast<const device half4*>(Wg + (tg_n + r) * K_DIM + k + c);
+            *reinterpret_cast<threadgroup vec<T, 4>*>(As + r * 40 + c) =
+                gr < M ? *reinterpret_cast<const device vec<T, 4>*>(Xn + gr * K_DIM + k + c) : vec<T, 4>(0);
+            *reinterpret_cast<threadgroup vec<T, 4>*>(Ws + r * 40 + c) =
+                *reinterpret_cast<const device vec<T, 4>*>(Wg + (tg_n + r) * K_DIM + k + c);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma clang loop unroll(full)
         for (uint kk = 0; kk < 32; kk += 8) {
-            simdgroup_matrix<half, 8, 8> a_m[4], w_m[4];
+            simdgroup_matrix<T, 8, 8> a_m[4], w_m[4];
             #pragma clang loop unroll(full)
             for (int i = 0; i < 4; ++i) simdgroup_load(a_m[i], As + (sg_r + i * 8) * 40 + kk, 40);
             #pragma clang loop unroll(full)
@@ -795,15 +795,15 @@ TRIMUL_OUT_GATE_FP16 = """
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    threadgroup half* my_buf = (sg < 2 ? As : Ws) + (sg % 2) * 1024;
+    threadgroup T* my_buf = (sg < 2 ? As : Ws) + (sg % 2) * 1024;
     #pragma clang loop unroll(full)
     for (int i = 0; i < 4; ++i)
         for (int j = 0; j < 4; ++j) {
-            simdgroup_matrix<half, 8, 8> g_m;
+            simdgroup_matrix<T, 8, 8> g_m;
             float g0 = acc_g[i][j].thread_elements()[0];
             float g1 = acc_g[i][j].thread_elements()[1];
-            g_m.thread_elements()[0] = half(1.0f / (1.0f + exp(-g0)));
-            g_m.thread_elements()[1] = half(1.0f / (1.0f + exp(-g1)));
+            g_m.thread_elements()[0] = T(1.0f / (1.0f + exp(-g0)));
+            g_m.thread_elements()[1] = T(1.0f / (1.0f + exp(-g1)));
             simdgroup_store(g_m, my_buf + (i * 8) * 32 + j * 8, 32);
         }
     simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -815,12 +815,12 @@ TRIMUL_OUT_GATE_FP16 = """
         uint gr = tg_m + sg_r + r;
         if (gr < M) {
             uint off = gr * K_DIM + tg_n + sg_c + c;
-            half4 pval = *reinterpret_cast<threadgroup half4*>(Pbuf + (sg_r + r) * 64 + sg_c + c);
-            half4 gval = *reinterpret_cast<threadgroup half4*>(my_buf + idx);
-            half4 val = pval * gval;
+            vec<T, 4> pval = *reinterpret_cast<threadgroup vec<T, 4>*>(Pbuf + (sg_r + r) * 64 + sg_c + c);
+            vec<T, 4> gval = *reinterpret_cast<threadgroup vec<T, 4>*>(my_buf + idx);
+            vec<T, 4> val = pval * gval;
             if constexpr (HasResidual)
-                val += half4(X_res[off], X_res[off + 1], X_res[off + 2], X_res[off + 3]);
-            *reinterpret_cast<device half4*>(out + off) = val;
+                val += vec<T, 4>(X_res[off], X_res[off + 1], X_res[off + 2], X_res[off + 3]);
+            *reinterpret_cast<device vec<T, 4>*>(out + off) = val;
         }
     }
 """

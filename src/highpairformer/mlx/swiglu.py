@@ -128,7 +128,7 @@ def _fused_fp16_swiglu(has_update: bool, residual: bool) -> Callable:
         hidden = w3.shape[1]
         xn = _ln_half_kernel()(
             inputs=[x, update, nw, nb, eps],
-            template=[("C", channels), ("HasUpdate", has_update)],
+            template=[("T", mx.float16), ("C", channels), ("HasUpdate", has_update)],
             grid=(128 * ((rows + 3) // 4), 1, 1),
             threadgroup=(128, 1, 1),
             output_shapes=[(rows, channels)],

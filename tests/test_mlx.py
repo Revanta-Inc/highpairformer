@@ -404,3 +404,69 @@ def test_trimul_dynamic_caching_dispatch(monkeypatch: pytest.MonkeyPatch) -> Non
     assert project_calls == 1
     mx.eval(out_m2, out_m3)
     np.testing.assert_allclose(np.asarray(out_m2), np.asarray(out_m3), atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("direction,masked,residual", [("outgoing", True, True), ("incoming", False, False)])
+def test_trimul_dynamic_caching_bf16_fused_parity_and_vjp(
+    monkeypatch: pytest.MonkeyPatch, direction: str, masked: bool, residual: bool
+) -> None:
+    from highpairformer.kernels.metal._device import apple_gpu_capabilities
+    from highpairformer.mlx import _metal, trimul
+
+    monkeypatch.setattr(_metal, "gpu_capabilities", lambda: apple_gpu_capabilities("applegpu_g15s"))
+    fused_calls = 0
+    orig_fused = trimul._fused_16bit_trimul
+
+    def spy_fused(*args, **kwargs):
+        nonlocal fused_calls
+        fused_calls += 1
+        return orig_fused(*args, **kwargs)
+
+    monkeypatch.setattr(trimul, "_fused_16bit_trimul", spy_fused)
+    rng = np.random.default_rng(83)
+    n, c = 65, 64
+    scale = 1.0 / np.sqrt(c)
+    x = mx.array(rng.standard_normal((n, n, c)).astype(np.float32) * 0.5).astype(mx.bfloat16)
+    mask = mx.array((rng.random((n, n)) > 0.2).astype(np.float32)) if masked else None
+    nw = mx.array(rng.uniform(0.8, 1.2, (c,)).astype(np.float32))
+    nb = mx.array(rng.standard_normal((c,)).astype(np.float32) * 0.1)
+    wpi = mx.array((rng.standard_normal((2 * c, c)) * scale).astype(np.float32)).astype(mx.bfloat16)
+    wgi = mx.array((rng.standard_normal((2 * c, c)) * scale).astype(np.float32)).astype(mx.bfloat16)
+    wpo = mx.array((rng.standard_normal((c, c)) * scale).astype(np.float32)).astype(mx.bfloat16)
+    wgo = mx.array((rng.standard_normal((c, c)) * scale).astype(np.float32)).astype(mx.bfloat16)
+
+    out = hp.triangle_multiplicative_update(
+        x, direction=direction, mask=mask,
+        norm_in_weight=nw, norm_in_bias=nb, p_in_weight=wpi, g_in_weight=wgi,
+        norm_out_weight=nw, norm_out_bias=nb, p_out_weight=wpo, g_out_weight=wgo,
+        residual=residual, fallback=False,
+    )
+    ref = hp.triangle_multiplicative_update(
+        x, direction=direction, mask=mask,
+        norm_in_weight=nw, norm_in_bias=nb, p_in_weight=wpi, g_in_weight=wgi,
+        norm_out_weight=nw, norm_out_bias=nb, p_out_weight=wpo, g_out_weight=wgo,
+        residual=residual, fallback=True,
+    )
+    mx.eval(out, ref)
+    assert fused_calls == 1
+    np.testing.assert_allclose(
+        np.asarray(out.astype(mx.float32)), np.asarray(ref.astype(mx.float32)), atol=5e-2, rtol=5e-2
+    )
+
+    def loss(inp: mx.array, po: mx.array, *, fb: bool) -> mx.array:
+        return mx.sum(
+            hp.triangle_multiplicative_update(
+                inp, direction=direction, mask=mask,
+                norm_in_weight=nw, norm_in_bias=nb, p_in_weight=wpi, g_in_weight=wgi,
+                norm_out_weight=nw, norm_out_bias=nb, p_out_weight=po, g_out_weight=wgo,
+                residual=residual, fallback=fb,
+            ).astype(mx.float32)
+        )
+
+    gm = mx.grad(lambda inp, po: loss(inp, po, fb=False), argnums=(0, 1))(x, wpo)
+    gr = mx.grad(lambda inp, po: loss(inp, po, fb=True), argnums=(0, 1))(x, wpo)
+    mx.eval(*gm, *gr)
+    for a, b_ in zip(gm, gr, strict=True):
+        got = np.asarray(a.astype(mx.float32))
+        want = np.asarray(b_.astype(mx.float32))
+        assert np.max(np.abs(got - want)) <= 2e-2 * max(1.0, float(np.max(np.abs(want))))

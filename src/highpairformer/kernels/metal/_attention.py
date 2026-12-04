@@ -25,7 +25,7 @@ def simd_attention_tile(width: int, dtype: str, sq: int, *, stats: bool, registe
     elif not stats and dp <= 48:
         bq, bk = (32, 16) if dtype == "bfloat" and dp > 32 else (64, 32)
     elif dp <= 32:
-        bq, bk = (64, 32) if dtype == "float" else (32, 16)
+        bq, bk = 64, 32
     elif dp <= 48:
         bq, bk = (32, 32) if dtype == "float" else (32, 16)
     elif dp <= 64:
