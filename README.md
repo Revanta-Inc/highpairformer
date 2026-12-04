@@ -119,8 +119,6 @@ Run the latest compatible release of `hpfbench` with `uvx` (the short form of `u
 uvx --upgrade --from "highpairformer[mlx]" hpfbench
 ```
 
-The default suite measures `fp32` and `fp16` (`bf16` is opt-in via `--dtypes`) at 256, 384, and 512 tokens with pair widths of 64, 128, and 256, and skips baseline comparisons (`--compare none`) by default. It covers both triangle attention layouts, biased attention, triangle multiplication, SwiGLU, and complete Pairformer blocks. The Boltz-2 and AlphaFold 3 profiles use 128 pair channels (4 heads × 32) and 384 single channels. The ESMFold2 and Protenix-v2 profiles include 256 pair channels (8 × 32) and 768 diffusion token channels.
-
 | Option | Effect |
 | --- | --- |
 | `--quick` | Run at 128 and 256 tokens, pair width 128, 1 warmup, and 3 repeats. |
@@ -166,6 +164,11 @@ These settings apply to the JAX runtime.
 | Setting | Effect |
 | --- | --- |
 | `HIGHPAIRFORMER_MLX=0` | Run through standard JAX on its configured backend. |
+
+## Acknowledgments
+
+- [oMLX](https://github.com/jundot/omlx) - as a reference for Metal TensorOps and simdgroup kernels.
+- **Apple Store, Union Square** - for looking the other way during extended `uvx hpfbench` runs.
 
 ## License
 
