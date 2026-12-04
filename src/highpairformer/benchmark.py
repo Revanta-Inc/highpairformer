@@ -538,7 +538,9 @@ def run_benchmarks(
         triangle_attention,
         triangle_multiplicative_update,
     )
+    from highpairformer.mlx.swiglu import _swiglu_backend
     from highpairformer.mlx.triattn import _attention_tile, _simd_forward, _tensorops_forward, _use_tensorops
+    from highpairformer.mlx.trimul import _trimul_backend
 
     if not available():
         raise RuntimeError("highpairformer benchmark requires an active Apple Silicon Metal GPU")
@@ -584,6 +586,10 @@ def run_benchmarks(
                     )
             tiles[name] = info
         return tiles
+
+    def _attention_dispatch(dtype: mx.Dtype, width: int, *, paired: bool) -> tuple[str, str, tuple[str, ...]]:
+        backend = "tensorops" if _use_tensorops(dtype, "tensorops" if paired else "auto", width) else "simd"
+        return backend, f"metal_{backend}", (backend, "simd") if paired else (backend,)
 
     if not quiet:
         cols = [f"{'op':30s}", f"{'variant':18s}", f"{'dtype':8s}", f"{'N':>4s}"]
@@ -652,12 +658,6 @@ def run_benchmarks(
         dtype = getattr(mx, MLX_DTYPES[dtype_name])
         pairformer_block_ms[dtype_name] = {}
         paired = compare_attention_backends and dtype == mx.float16
-        tensorops = _use_tensorops(dtype, "tensorops" if paired else "auto")
-        attention = "tensorops" if tensorops else "simd"
-        attn_backend = f"metal_{attention}"
-        attention_backends = (attention, "simd") if paired else (attention,)
-        trimul_backend = "metal_fused_fp16" if dtype == mx.float16 else "metal_pack"
-        swiglu_backend = "metal_fused_fp16" if dtype == mx.float16 else "metal_gate"
 
         for n in tokens:
             mask = (mx.random.uniform(shape=(1, n, 1, 1, n)) > 0.1).astype(mx.float32)
@@ -668,6 +668,7 @@ def run_benchmarks(
             for variant, heads, head_width, layout in TRIATTN_PROFILES:
                 if compare_query_tiles and variant != "d64_bnshd":
                     continue
+                attention, attn_backend, attention_backends = _attention_dispatch(dtype, head_width, paired=paired)
                 q_shape = (1, n, n, heads, head_width) if layout == "BNSHD" else (1, n, heads, n, head_width)
                 q, k, v = (mx.random.normal(q_shape, dtype=dtype) for _ in range(3))
                 bias = mx.random.normal((1, 1, heads, n, n), dtype=mx.float32)
@@ -774,7 +775,7 @@ def run_benchmarks(
                             _record_case(
                                 op="triangle_multiplicative_update",
                                 variant=f"{direction}_c{c}",
-                                backend=trimul_backend,
+                                backend=_trimul_backend(dtype, n, c),
                                 dtype_name=dtype_name,
                                 tokens=n,
                                 params={"pair_width": c, "direction": direction, "residual": True, "masked": True},
@@ -808,7 +809,7 @@ def run_benchmarks(
                         _record_case(
                             op="swiglu_transition",
                             variant=f"pair_c{c}_4x",
-                            backend=swiglu_backend,
+                            backend=_swiglu_backend(dtype, n * n, c, hidden),
                             dtype_name=dtype_name,
                             tokens=n,
                             params={"pair_width": c, "hidden_width": hidden, "residual": True, "has_update": True},
@@ -838,7 +839,7 @@ def run_benchmarks(
                     _record_case(
                         op="swiglu_transition",
                         variant="single_c384_4x",
-                        backend=swiglu_backend,
+                        backend=_swiglu_backend(dtype, n, cs, hs),
                         dtype_name=dtype_name,
                         tokens=n,
                         params={"width": cs, "hidden_width": hs, "residual": True, "has_update": True},
@@ -861,6 +862,7 @@ def run_benchmarks(
                 ph, pd = preset["pair_heads"], preset["pair_head_width"]
                 sh, sd = preset["single_heads"], preset["single_head_width"]
                 hid = preset["transition_mult"] * c
+                attention, attn_backend, attention_backends = _attention_dispatch(dtype, pd, paired=paired)
                 z = mx.random.normal((n, n, c), dtype=dtype)
                 q, k, v = (mx.random.normal((1, n, n, ph, pd), dtype=dtype) for _ in range(3))
                 b_pair = mx.random.normal((1, 1, ph, n, n), dtype=mx.float32)
@@ -932,7 +934,7 @@ def run_benchmarks(
                 rec = _record_case(
                     op="pairformer_block",
                     variant=preset["name"],
-                    backend=f"{trimul_backend}+{attn_backend}",
+                    backend=f"{_trimul_backend(dtype, n, c)}+{attn_backend}",
                     dtype_name=dtype_name,
                     tokens=n,
                     params={

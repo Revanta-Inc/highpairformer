@@ -8,8 +8,8 @@ import mlx.core as mx
 
 from highpairformer.kernels.metal._attention import AttentionTile, simd_attention_tile
 from highpairformer.kernels.metal._shaders import ATTENTION as _ATTENTION
-from highpairformer.mlx import _tensorops
-from highpairformer.mlx._metal import Unavailable, is_m1, use_metal, with_transforms
+from highpairformer.mlx import _metal, _tensorops
+from highpairformer.mlx._metal import Unavailable, use_metal, with_transforms
 
 _MSL_DTYPE = {mx.float32: "float", mx.float16: "half", mx.bfloat16: "bfloat"}
 
@@ -31,7 +31,14 @@ def _attention_tile(width: int, dtype: mx.Dtype, sq: int, *, tensorops: bool, st
         dp = (width + 15) // 16 * 16
         nax = mx.metal.is_nax_available()
         return AttentionTile(32 if nax and dp <= 32 else 16, 32, dp, 4 if nax and dp <= 64 else 2)
-    return simd_attention_tile(width, _MSL_DTYPE[dtype], sq, stats=stats, register_q=width == 32 and is_m1())
+    caps = _metal.gpu_capabilities()
+    return simd_attention_tile(
+        width,
+        _MSL_DTYPE[dtype],
+        sq,
+        stats=stats,
+        register_q=width == 32 and caps.generation is not None and not caps.dynamic_caching,
+    )
 
 
 def _simd_forward(
@@ -183,11 +190,11 @@ def _forward(sequence_major: bool, has_mask: bool, tensorops: bool) -> Callable:
     return with_transforms(metal, partial(_reference, sequence_major=sequence_major, has_mask=has_mask), outputs=3)
 
 
-def _use_tensorops(dtype: mx.Dtype, backend: str) -> bool:
+def _use_tensorops(dtype: mx.Dtype, backend: str, width: int) -> bool:
     supported = dtype in (mx.float16, mx.bfloat16) and _tensorops.supported_os()
     if backend == "tensorops" and not supported:
         raise Unavailable("TensorOps triangle attention requires FP16 or BF16 inputs and macOS 26.3 or later")
-    return backend == "tensorops" or (backend == "auto" and supported and mx.metal.is_nax_available())
+    return backend == "tensorops" or (backend == "auto" and supported and mx.metal.is_nax_available() and width > 32)
 
 
 def triangle_attention(
@@ -210,7 +217,7 @@ def triangle_attention(
     [B, N, 1, 1, S_k]. Masked logits are -1e9.
 
     Select a Metal implementation with backend="simd" or backend="tensorops".
-    The default selects TensorOps on GPUs with neural accelerators where supported.
+    The default selects TensorOps for wider heads (width > 32) on GPUs with neural accelerators where supported.
     """
     if layout not in ("BNHSD", "BNSHD"):
         raise ValueError(f"layout must be BNHSD or BNSHD, got {layout!r}")
@@ -241,6 +248,6 @@ def triangle_attention(
         reason = "attention tensor too large for Metal's 32-bit offsets"
     args = (q, k.astype(q.dtype), v.astype(q.dtype), bias, keep, logit_scale)
     if use_metal(False if backend != "auto" and fallback is None else fallback, reason):
-        tensorops = _use_tensorops(q.dtype, backend)
+        tensorops = _use_tensorops(q.dtype, backend, width)
         return _forward(sequence_major, has_mask, tensorops)(*args)
     return _reference(*args, sequence_major=sequence_major, has_mask=has_mask)

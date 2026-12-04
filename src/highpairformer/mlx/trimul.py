@@ -15,7 +15,8 @@ from highpairformer.kernels.metal._shaders import (
     TRIMUL_IN_PACK_FP16,
     TRIMUL_OUT_GATE_FP16,
 )
-from highpairformer.mlx._metal import is_m1, use_metal, with_transforms
+from highpairformer.mlx import _metal
+from highpairformer.mlx._metal import use_metal, with_transforms
 from highpairformer.mlx._normalize import normalize, normalize_reference
 
 _SIMD_HEADER = "#include <metal_simdgroup_matrix>\n"
@@ -330,7 +331,13 @@ def _pack(dtype: mx.Dtype, has_mask: bool, has_bias: bool = True) -> Callable:
     def metal(projected: mx.array, bias: mx.array, mask: mx.array) -> mx.array:
         batch, positions, width = projected.shape
         channels = width // 2
-        if positions >= 128**2 and channels >= 128 and positions % 4 == 0 and channels % 4 == 0 and is_m1():
+        if (
+            positions >= 128**2
+            and channels >= 128
+            and positions % 4 == 0
+            and channels % 4 == 0
+            and _static_register_gpu()
+        ):
             # Four adjacent lanes of data move together on both sides of the transpose.
             rows, cols, threads = (64, 32, 256) if dtype == mx.float32 else (64, 16, 128)
             vector = 4
@@ -405,6 +412,46 @@ def _output(
     return ((projected + p_bias) * mx.sigmoid(gate + g_bias)).astype(dtype_anchor.dtype)
 
 
+def _static_register_gpu() -> bool:
+    caps = _metal.gpu_capabilities()
+    return caps.generation is not None and not caps.dynamic_caching
+
+
+def _uses_fused_fp16_trimul(
+    dtype: mx.Dtype, batch_size: int, channels: int, out_width: int, *, has_biases: bool, has_weights: bool
+) -> bool:
+    return (
+        dtype == mx.float16
+        and batch_size == 1
+        and channels % 64 == 0
+        and channels <= 512
+        and out_width == channels
+        and not has_biases
+        and has_weights
+    )
+
+
+def _uses_fused_project_trimul(
+    dtype: mx.Dtype, n: int, channels: int, out_width: int, *, has_biases: bool
+) -> bool:
+    return (
+        dtype in (mx.float32, mx.bfloat16)
+        and channels in (64, 128, 256)
+        and out_width == channels
+        and n >= 32
+        and not has_biases
+        and _static_register_gpu()
+    )
+
+
+def _trimul_backend(dtype: mx.Dtype, n: int, channels: int) -> str:
+    if _uses_fused_fp16_trimul(dtype, 1, channels, channels, has_biases=False, has_weights=True):
+        return "metal_fused_fp16"
+    if _uses_fused_project_trimul(dtype, n, channels, channels, has_biases=False):
+        return "metal_fused_project"
+    return "metal_pack"
+
+
 def triangle_multiplicative_update(
     x: mx.array,
     direction: str = "outgoing",
@@ -457,15 +504,9 @@ def triangle_multiplicative_update(
     metal = use_metal(fallback, reason)
 
     has_biases = any(b is not None for b in (p_in_bias, g_in_bias, p_out_bias, g_out_bias))
-    if (
-        metal
-        and dtype == mx.float16
-        and prod(batch) == 1
-        and channels % 64 == 0
-        and channels <= 512
-        and out_width == channels
-        and not has_biases
-        and all(w is not None for w in (p_in_weight, g_in_weight, p_out_weight, g_out_weight))
+    has_weights = all(w is not None for w in (p_in_weight, g_in_weight, p_out_weight, g_out_weight))
+    if metal and _uses_fused_fp16_trimul(
+        dtype, prod(batch), channels, out_width, has_biases=has_biases, has_weights=has_weights
     ):
         assert p_in_weight is not None
         assert g_in_weight is not None
@@ -515,15 +556,7 @@ def triangle_multiplicative_update(
     g_out_weight = _weights_or_init(g_out_weight, (out_width, channels), dtype, keys[3])
 
     metal_norm = metal and dtype != mx.float32 and channels <= 256
-    fused = (
-        metal
-        and dtype in (mx.float32, mx.bfloat16)
-        and channels in (64, 128, 256)
-        and out_width == channels
-        and n >= 32
-        and not has_biases
-        and is_m1()
-    )
+    fused = metal and _uses_fused_project_trimul(dtype, n, channels, out_width, has_biases=has_biases)
     x_in = x.reshape(prod(batch), n * n, channels)
     normalized = _norm(
         x_in, norm_in_weight, norm_in_bias, eps, metal=metal_norm, out_dtype=dtype if fused else mx.float32

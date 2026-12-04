@@ -77,6 +77,70 @@ def test_dropin_trimul_and_swiglu_parity(direction: str) -> None:
 
 
 @requires_mlx_metal
+@pytest.mark.parametrize("direction,with_mask", [("outgoing", True), ("incoming", False)])
+def test_dropin_trimul_float32_lowers_and_matches(
+    monkeypatch: pytest.MonkeyPatch, direction: str, with_mask: bool
+) -> None:
+    import highpairformer.mlx as hpf_mlx
+
+    mlx_calls = 0
+    orig_trimul = hpf_mlx.triangle_multiplicative_update
+
+    def tracked_trimul(*args, **kwargs):
+        nonlocal mlx_calls
+        mlx_calls += 1
+        return orig_trimul(*args, **kwargs)
+
+    monkeypatch.setattr(hpf_mlx, "triangle_multiplicative_update", tracked_trimul)
+
+    rng = np.random.default_rng(209)
+    n, c = 32, 64
+    scale = 1.0 / np.sqrt(c)
+    x = jnp.asarray(rng.standard_normal((n, n, c)).astype(np.float32) * 0.5)
+    mask = jnp.asarray((rng.random((n, n)) > 0.2).astype(np.float32)) if with_mask else None
+    nw = jnp.asarray(rng.uniform(0.8, 1.2, (c,)).astype(np.float32))
+    nb = jnp.asarray(rng.standard_normal((c,)).astype(np.float32) * 0.1)
+    wp_in = jnp.asarray((rng.standard_normal((2 * c, c)) * scale).astype(np.float32))
+    wg_in = jnp.asarray((rng.standard_normal((2 * c, c)) * scale).astype(np.float32))
+    wp_out = jnp.asarray((rng.standard_normal((c, c)) * scale).astype(np.float32))
+    wg_out = jnp.asarray((rng.standard_normal((c, c)) * scale).astype(np.float32))
+
+    def forward(z, wpo, *, fb: bool | None = None):
+        upd = cueq.triangle_multiplicative_update(
+            z,
+            direction=direction,
+            mask=mask,
+            norm_in_weight=nw,
+            norm_in_bias=nb,
+            p_in_weight=wp_in,
+            g_in_weight=wg_in,
+            norm_out_weight=nw,
+            norm_out_bias=nb,
+            p_out_weight=wpo,
+            g_out_weight=wg_out,
+            fallback=fb,
+        )
+        return z + upd
+
+    out_m = cueq.jit(forward)(x, wp_out)
+    assert mlx_calls == 1
+    out_r = forward(x, wp_out, fb=True)
+    np.testing.assert_allclose(np.asarray(out_m), np.asarray(out_r), atol=1e-4, rtol=1e-4)
+
+    vg_mlx = cueq.jit(cueq.value_and_grad(lambda z, w: jnp.sum(forward(z, w)), argnums=(0, 1)))
+    val_m, (dz_m, dw_m) = vg_mlx(x, wp_out)
+    val_r, (dz_r, dw_r) = jax.value_and_grad(
+        lambda z, w: jnp.sum(forward(z, w, fb=True)), argnums=(0, 1)
+    )(x, wp_out)
+    np.testing.assert_allclose(np.asarray(val_m), np.asarray(val_r), atol=2e-3, rtol=1e-4)
+    np.testing.assert_allclose(np.asarray(dz_m), np.asarray(dz_r), atol=2e-3, rtol=1e-3)
+    np.testing.assert_allclose(np.asarray(dw_m), np.asarray(dw_r), atol=2e-3, rtol=1e-3)
+
+    with pytest.raises(ValueError, match="nonempty"):
+        cueq.triangle_multiplicative_update(jnp.zeros((4, 4, 0), dtype=jnp.float32))
+
+
+@requires_mlx_metal
 def test_value_and_grad_with_checkpoint_scan_and_linalg() -> None:
     rng = np.random.default_rng(303)
     w_layers = jnp.asarray(rng.standard_normal((3, 16, 16)).astype(np.float32) * 0.2)

@@ -177,6 +177,17 @@ def _residual(x: mx.array, projected: mx.array, update: mx.array | None) -> mx.a
     return stream + projected.astype(stream.dtype)
 
 
+def _uses_fused_fp16(comp: mx.Dtype, rows: int, channels: int, hidden: int) -> bool:
+    # The fused FP16 down-GEMM tiles 64x64 without split-K; require narrow outputs
+    # (<= 128) and enough output tiles, using Steel split-K GEMM for wider/smaller shapes.
+    fused_tiles = ((rows + 63) // 64) * (channels // 64)
+    return comp == mx.float16 and channels <= 128 and channels % 64 == 0 and hidden % 32 == 0 and fused_tiles >= 64
+
+
+def _swiglu_backend(comp: mx.Dtype, rows: int, channels: int, hidden: int) -> str:
+    return "metal_fused_fp16" if _uses_fused_fp16(comp, rows, channels, hidden) else "metal_gate"
+
+
 def swiglu_transition(
     x: mx.array,
     norm_weight: mx.array,
@@ -222,10 +233,7 @@ def swiglu_transition(
     if stream_dtype not in supported:
         reason = "Metal SwiGLU requires a float32, float16 or bfloat16 input stream"
     if use_metal(fallback, reason):
-        # The fused FP16 down-GEMM tiles 64x64 without split-K; require enough
-        # output tiles to saturate Apple GPUs and use Steel split-K GEMM for small M.
-        fused_tiles = ((rows + 63) // 64) * (channels // 64)
-        if comp == mx.float16 and channels % 64 == 0 and hidden % 32 == 0 and fused_tiles >= 64:
+        if _uses_fused_fp16(comp, rows, channels, hidden):
             u_in = mx.zeros((1,), dtype=stream_dtype) if update is None else update
             fuse_res = residual and stream_dtype == mx.float16
             out_h = _fused_fp16_swiglu(update is not None, fuse_res)(

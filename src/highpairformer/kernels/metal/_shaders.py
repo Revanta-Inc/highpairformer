@@ -848,8 +848,8 @@ ATTENTION = """
     // The same row's other lanes are reached by toggling bits 0 and 3.
     const uint s = query + first + (((lane >> 1) & 3) | ((lane >> 2) & 4));
     const uint col = ((lane & 8) >> 1) + ((lane & 1) << 1);
-    // Widen BF16 once while loading the tile on M1. Each query group can then
-    // reuse native FP32 matrix operands for every key/value block.
+    // Widen BF16 once while loading the tile on GPUs without Dynamic Caching (M1/M2).
+    // Each query group can then reuse native FP32 matrix operands for every key/value block.
     using TileT = conditional_t<RegisterQ && !is_same_v<T, half>, float, T>;
     constexpr uint pitch = RegisterQ ? DP + 8 : DP;
     threadgroup TileT queries[RegisterQ ? 1 : BQ * DP];

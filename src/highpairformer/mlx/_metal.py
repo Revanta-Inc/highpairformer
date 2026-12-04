@@ -6,14 +6,23 @@ from typing import Any
 
 import mlx.core as mx
 
+from highpairformer.kernels.metal._device import AppleGPUCapabilities, apple_gpu_capabilities
+
 
 class Unavailable(RuntimeError):
     """A requested Metal implementation cannot run."""
 
 
 @cache
-def is_m1() -> bool:
-    return str(mx.device_info().get("architecture", "")).startswith("applegpu_g13")
+def _metal_gpu_capabilities() -> AppleGPUCapabilities:
+    return apple_gpu_capabilities(str(mx.device_info(mx.gpu).get("architecture", "")))
+
+
+def gpu_capabilities() -> AppleGPUCapabilities:
+    """Return hardware capability flags for the active MLX Metal GPU."""
+    if not mx.metal.is_available():
+        return apple_gpu_capabilities(None)
+    return _metal_gpu_capabilities()
 
 
 def available() -> bool:

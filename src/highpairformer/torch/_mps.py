@@ -13,6 +13,7 @@ from typing import Any
 import torch
 
 from highpairformer.kernels.metal._attention import simd_attention_tile
+from highpairformer.kernels.metal._device import apple_gpu_capabilities
 from highpairformer.kernels.metal._shaders import (
     ATTENTION,
     GEMM_RESIDUAL_FP16,
@@ -311,7 +312,8 @@ def mps_attention_forward(
     sq, heads = (q2, q3) if sequence_major else (q3, q2)
     dtype_name = _DTYPE_TO_MSL[q.dtype]
     get_name = getattr(torch.backends.mps, "get_name", None)
-    register_q = width == 32 and get_name is not None and get_name().split()[:2] == ["Apple", "M1"]
+    caps = apple_gpu_capabilities(get_name() if get_name is not None else None)
+    register_q = width == 32 and caps.generation is not None and not caps.dynamic_caching
     tile = simd_attention_tile(width, dtype_name, sq, stats=stats, register_q=register_q)
     bq, bk, dp = tile.queries_per_threadgroup, tile.keys_per_tile, tile.padded_head_width
     threads = tile.simdgroups_per_threadgroup * 32
