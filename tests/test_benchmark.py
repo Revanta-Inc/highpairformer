@@ -144,10 +144,9 @@ def test_publish_benchmark_posts_json(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "serial_number" not in json.dumps(captured["body"])
 
 
-@pytest.mark.parametrize("dtype", ["bf16", "bfloat16"])
-def test_benchmark_cli_rejects_bfloat16(dtype: str) -> None:
+def test_benchmark_cli_rejects_unknown_dtype() -> None:
     with pytest.raises(SystemExit) as error:
-        benchmark.main(["--dtypes", dtype])
+        benchmark.main(["--dtypes", "bfloat16"])
     assert error.value.code == 2
 
 
@@ -232,7 +231,7 @@ def test_triattn_dispatch_policies(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert swiglu_rows and all(r["backend"] == "metal_gate" for r in swiglu_rows)
 
 
-@pytest.mark.parametrize("other", [["--dtypes", "fp16"], ["--compare-attention-backends"]])
+@pytest.mark.parametrize("other", [["--dtypes", "fp8"], ["--compare-attention-backends"]])
 def test_query_tile_comparison_rejects_incompatible_modes(tmp_path: Path, other: list[str]) -> None:
     out = tmp_path / "results.jsonl"
     with pytest.raises(SystemExit) as error:
@@ -445,6 +444,7 @@ def test_benchmark_cli_smoke_end_to_end(tmp_path: Path, args: list[str], expecte
     assert {r["dtype"] for r in results} == set(expected_dtypes)
     assert list(records[-1]["pairformer_block_ms"]) == expected_dtypes
     assert meta["system"]["chip"]
+    assert "gpu_generation" in meta["system"] and "dynamic_caching" in meta["system"]
     assert "hardware_profiler" not in meta["system"]
     hw_uuid_hash = meta["system"]["hardware_uuid_hash"]
     assert isinstance(hw_uuid_hash, str) and len(hw_uuid_hash) == 32
@@ -460,5 +460,30 @@ def test_benchmark_cli_smoke_end_to_end(tmp_path: Path, args: list[str], expecte
         "swiglu_transition",
         "pairformer_block",
     }
-    # Default run includes GPU reference comparison and skips CPU unless requested.
-    assert all("reference_median_ms" in r and "cpu_median_ms" not in r for r in results)
+    assert all("attention_tiles" in r["params"] for r in results if r["op"] == "biased_attention")
+    # Default run uses --compare none to avoid reference/CPU overhead.
+    assert all("reference_median_ms" not in r and "cpu_median_ms" not in r for r in results)
+
+
+@requires_mlx_metal
+def test_benchmark_cli_bf16_ops_and_compare_reference(tmp_path: Path) -> None:
+    out_file = tmp_path / "bf16_ref.jsonl"
+    rc = benchmark.main([
+        "--dtypes", "bf16", "--ops", "triangle_attention", "--compare", "reference",
+        "--tokens", "32", "--warmup", "0", "--repeats", "1", "--output", str(out_file),
+    ])
+    assert rc == 0
+    rows = [rec for line in out_file.read_text().splitlines() if (rec := json.loads(line))["type"] == "result"]
+    assert rows and {r["op"] for r in rows} == {"triangle_attention"}
+    assert {r["dtype"] for r in rows} == {"bf16"}
+    assert all("reference_median_ms" in r and "cpu_median_ms" not in r for r in rows)
+
+    tile_out = tmp_path / "fp16_tiles.jsonl"
+    rc = benchmark.main([
+        "--compare-query-tiles", "--dtypes", "fp16",
+        "--tokens", "33", "--warmup", "0", "--repeats", "1", "--output", str(tile_out),
+    ])
+    assert rc == 0
+    tile_rows = [rec for line in tile_out.read_text().splitlines() if (rec := json.loads(line))["type"] == "result"]
+    assert len(tile_rows) == 1 and tile_rows[0]["variant"] == "af3_bnshd"
+    assert set(tile_rows[0]["query_tiles"]) == {"16", "32", "64"}
