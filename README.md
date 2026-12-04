@@ -119,26 +119,29 @@ Run the latest compatible release of `hpfbench` with `uvx` (the short form of `u
 uvx --upgrade --from "highpairformer[mlx]" hpfbench
 ```
 
-The default suite measures FP32 and FP16 at 256, 384, and 512 tokens, with pair widths of 64, 128, and 256. It covers both triangle attention layouts, biased attention, triangle multiplication, SwiGLU, and complete Pairformer blocks. The Boltz-2 and AlphaFold 3 profiles use 128 pair channels (4 heads × 32) and 384 single channels. The ESMFold2 and Protenix-v2 profiles include 256 pair channels (8 × 32) and 768 diffusion token channels.
+The default suite measures `fp32` and `fp16` (`bf16` is opt-in via `--dtypes`) at 256, 384, and 512 tokens with pair widths of 64, 128, and 256, and skips baseline comparisons (`--compare none`) by default. It covers both triangle attention layouts, biased attention, triangle multiplication, SwiGLU, and complete Pairformer blocks. The Boltz-2 and AlphaFold 3 profiles use 128 pair channels (4 heads × 32) and 384 single channels. The ESMFold2 and Protenix-v2 profiles include 256 pair channels (8 × 32) and 768 diffusion token channels.
 
 | Option | Effect |
 | --- | --- |
-| `--quick` | Run both precisions at 128 and 256 tokens with a pair width of 128. |
-| `--dtypes fp32` or `--dtypes fp16` | Run one precision. |
-| `--compare` | Choose `reference` (MLX on GPU), `cpu`, `reference,cpu`, or `none`. Defaults to `reference` for the suite and `none` for backend and tile comparisons. |
+| `--quick` | Run at 128 and 256 tokens, pair width 128, 1 warmup, and 3 repeats. |
+| `--dtypes fp32 fp16 bf16` | Choose one or more precisions (defaults to `fp32 fp16`, or `fp32` with `--compare-query-tiles`). |
+| `--ops ...` | Filter operations (`triangle_attention`, `biased_attention`, `triangle_multiplicative_update`, `swiglu_transition`, `pairformer_block`). |
+| `--tokens ...` / `--pair-widths ...` | Override sequence lengths `N` and pair channel widths `c_z`. |
+| `--compare` | Choose `reference` (MLX on GPU), `cpu`, `reference,cpu`, or `none` (default: `none`). |
+| `--compare-query-tiles` | Compare SIMD query/key tiles (`16x32`, `32x32`, `64x32` at `D=64` `fp32`; `16x16`, `32x16`, `64x32` at `D=32` `fp16`/`bf16`). |
 | `--jsonl` | Stream `meta`, `result`, and `summary` records to stdout. |
 | `--output results.jsonl` | Stream the records to a file. |
 | `--dry-run` | Run the benchmark and print the full JSONL report locally. |
-| `--publish` | Upload the report to `https://highpairformer.revanta.xyz/v1/benchmarks`. Results stay local by default. |
+| `--publish` | Upload the zstd-compressed JSONL report to `https://bench.revanta.xyz/v1/highpairformer`. Results stay local by default. |
 
 The report strips serial numbers and raw UUIDs from `system_profiler` metadata. A deterministic scrypt hash identifies repeat submissions from the same Mac. The CLI warns when Low Power Mode is on.
 
 #### Compare attention backends
 
-On macOS 26.3 or later, compare FP16 SIMD and TensorOps on the same triangle attention and Pairformer block cases from this checkout.
+On macOS 26.3 or later, compare `fp16` and/or `bf16` SIMD and TensorOps on the same triangle attention and Pairformer block cases from this checkout.
 
 ```sh
-uv run --extra mlx hpfbench --compare-attention-backends --dtypes fp16 --tokens 256 384 512 --repeats 15 --output attention.jsonl
+uv run --extra mlx hpfbench --compare-attention-backends --dtypes fp16 bf16 --tokens 256 384 512 --repeats 15 --output attention.jsonl
 ```
 
 The TensorOps kernel passes softmax row values and probabilities through threadgroup memory on Metal 4.0. On Metal 4.1 it can keep them in registers when the tensor layouts match.
