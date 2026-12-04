@@ -168,6 +168,13 @@ def test_d64_fp32_simd_dispatch() -> None:
         ]:
             tile = simd_attention_tile(width, dtype, sq, stats=stats)
             assert (tile.queries_per_threadgroup, tile.keys_per_tile) == (expected, 16 if dtype == "half" else 32)
+        for dtype in ("float", "half", "bfloat"):
+            tile = simd_attention_tile(32, dtype, 256, stats=stats, register_q=False)
+            assert (tile.queries_per_threadgroup, tile.keys_per_tile) == (64, 32)
+            reg_tile = simd_attention_tile(32, dtype, 256, stats=stats, register_q=True)
+            assert (reg_tile.queries_per_threadgroup, reg_tile.keys_per_tile) == (
+                (32, 16) if dtype == "half" else (64, 32)
+            )
 
 
 def test_apple_gpu_capability_classification() -> None:
@@ -211,11 +218,16 @@ def test_triattn_dispatch_policies(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
         cases = (("applegpu_g13s", True), ("applegpu_g14g", True), ("applegpu_g15s", False), (None, False))
         for arch, expect_reg_q in cases:
-            patch.setattr(_metal, "gpu_capabilities", lambda a=arch: apple_gpu_capabilities(a))
+            caps = apple_gpu_capabilities(arch)
+            patch.setattr(_metal, "gpu_capabilities", lambda c=caps: c)
             tile = triattn._attention_tile(32, mx.bfloat16, 64, tensorops=False)
             assert tile.register_q is expect_reg_q
-            expected_tm = "metal_fused_project" if expect_reg_q else "metal_pack"
-            assert trimul._trimul_backend(mx.float32, 64, 128) == expected_tm
+            expected_fp32 = "metal_fused_project" if expect_reg_q else "metal_pack"
+            assert trimul._trimul_backend(mx.float32, 64, 128) == expected_fp32
+            expected_bf16 = (
+                "metal_fused_bf16" if caps.dynamic_caching else expected_fp32
+            )
+            assert trimul._trimul_backend(mx.bfloat16, 64, 128) == expected_bf16
 
     assert _swiglu_backend(mx.float16, 32 * 32, 64, 256) == "metal_gate"
     assert _swiglu_backend(mx.float16, 256 * 256, 128, 512) == "metal_fused_fp16"

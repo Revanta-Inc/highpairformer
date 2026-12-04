@@ -120,6 +120,7 @@ kernel void hpf_ln_half(
 ) {{
     constexpr uint C = {c};
     constexpr bool HasUpdate = {_msl_bool(has_update)};
+    using T = half;
     const uint x_shape[2] = {{M_dim, C}};
     const float eps[1] = {{eps_val}};
 {LN_HALF}
@@ -145,6 +146,7 @@ kernel void hpf_ln_chfirst_half(
     uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]]
 ) {{
     constexpr uint C = {c};
+    using T = half;
     const uint x_shape[2] = {{C, M_dim}};
     const float eps[1] = {{eps_val}};
 {LN_CHFIRST_HALF}
@@ -173,6 +175,7 @@ kernel void hpf_trimul_in_pack(
 ) {{
     constexpr uint K_DIM = {k_dim};
     constexpr bool HasMask = {_msl_bool(has_mask)};
+    using T = half;
     const uint X_shape[2] = {{M_dim, K_DIM}};
 {TRIMUL_IN_PACK_FP16}
 }}
@@ -197,6 +200,7 @@ kernel void hpf_trimul_bmm(
     uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]
 ) {{
     constexpr bool Outgoing = {_msl_bool(outgoing)};
+    using T = half;
     const uint packed_shape[3] = {{C2_dim, N_dim, N_dim}};
 {TRIMUL_BMM_FP16_TO_FP32}
 }}
@@ -226,6 +230,7 @@ kernel void hpf_trimul_out_gate(
 ) {{
     constexpr uint K_DIM = {k_dim};
     constexpr bool HasResidual = {_msl_bool(has_residual)};
+    using T = half;
     const uint Mn_shape[2] = {{M_dim, K_DIM}};
 {TRIMUL_OUT_GATE_FP16}
 }}
