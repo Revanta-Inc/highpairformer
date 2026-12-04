@@ -417,17 +417,21 @@ def _np_to_mx(arr: np.ndarray) -> Any:
     return mx.array(arr)
 
 
+def _mx_to_np(arr: Any) -> np.ndarray:
+    """Convert an MLX or array-like value to a NumPy array, preserving bfloat16."""
+    if mx is not None and isinstance(arr, mx.array) and arr.dtype == mx.bfloat16:
+        raw = np.asarray(arr.view(mx.uint16))
+        return raw.view(np.dtype(jnp.bfloat16))
+    return np.asarray(arr)
+
+
 def _to_jax(arr: Any, aval: Any) -> Any:
     if aval.dtype == jax.float0:
         return jnp.zeros(aval.shape, dtype=jax.float0)
     if jax.dtypes.issubdtype(aval.dtype, jax.dtypes.prng_key):
         data = np.asarray(arr, dtype=np.uint32)
         return jax.random.wrap_key_data(jnp.asarray(data))
-    if arr.dtype == mx.bfloat16:
-        raw = np.asarray(arr.view(mx.uint16))
-        out = jnp.asarray(raw.view(jnp.bfloat16))
-    else:
-        out = jnp.asarray(np.asarray(arr))
+    out = jnp.asarray(_mx_to_np(arr))
     if out.dtype != aval.dtype:
         out = out.astype(aval.dtype)
     return out
@@ -1003,7 +1007,13 @@ _BUILTIN_JIT_OVERRIDES: dict[str, Callable[..., Any]] = {
 
 
 def _eval_eqn(
-    eqn: Any, vals: list[Any], *, scan_depth: int, in_compile: bool = False, cache: _ExecCache | None = None
+    eqn: Any,
+    vals: list[Any],
+    *,
+    scan_depth: int,
+    in_compile: bool = False,
+    cache: _ExecCache | None = None,
+    pending: list[dict[Any, Any]] | None = None,
 ) -> list[Any]:
     name = eqn.primitive.name
     p = eqn.params
@@ -1320,12 +1330,20 @@ def _eval_eqn(
     if name == "random_bits":
         return [_prng_bits(vals[0], p["bit_width"], p["shape"])]
 
-    # Host callbacks (e.g. eqx.error_if assertions inside dead cond branches)
-    if name == "pure_callback":
+    # Host callbacks (debug.callback, experimental.io_callback, pure_callback)
+    if name in ("debug_callback", "io_callback", "pure_callback"):
         cb = p["callback"]
-        np_args = [np.asarray(v) for v in vals]
+        if name == "pure_callback" or pending is None:
+            mx_vals = [v for v in vals if isinstance(v, mx.array)]
+            if mx_vals:
+                mx.eval(*mx_vals)
+            if name != "pure_callback" and not in_compile:
+                mx.synchronize()
+        np_args = [_mx_to_np(v) for v in vals]
         res = cb(*np_args)
-        res_list = list(res) if isinstance(res, tuple) else [res]
+        if not eqn.outvars or res is None:
+            return []
+        res_list = list(res) if isinstance(res, (list, tuple)) and len(res) == len(eqn.outvars) else [res]
         return [_to_mx(r) for r in res_list]
 
     # Higher-order & nested jaxprs
@@ -1346,23 +1364,31 @@ def _eval_eqn(
         if builtin is not None and len(vals) == 1 and len(eqn.outvars) == 1 and _is_primal_builtin(jit_name, eqn):
             return [builtin(vals[0])]
         sub = p["jaxpr"]
-        return _eval_jaxpr(sub.jaxpr, sub.consts, vals, scan_depth=scan_depth, in_compile=in_compile, cache=cache)
+        return _eval_jaxpr(
+            sub.jaxpr, sub.consts, vals, scan_depth=scan_depth, in_compile=in_compile, cache=cache, pending=pending
+        )
 
     if name in ("custom_jvp_call", "custom_vjp_call", "remat2", "eval_jaxpr", "closed_call"):
         sub = p.get("call_jaxpr") or p.get("jaxpr")
         consts = sub.consts if isinstance(sub, ClosedJaxpr) else ()
         inner = sub.jaxpr if isinstance(sub, ClosedJaxpr) else sub
-        return _eval_jaxpr(inner, consts, vals, scan_depth=scan_depth, in_compile=in_compile, cache=cache)
+        return _eval_jaxpr(
+            inner, consts, vals, scan_depth=scan_depth, in_compile=in_compile, cache=cache, pending=pending
+        )
 
     if name == "while":
         nc, nb = p["cond_nconsts"], p["body_nconsts"]
         cond, body = p["cond_jaxpr"], p["body_jaxpr"]
         cond_args, body_args, carry = vals[:nc], vals[nc : nc + nb], vals[nc + nb :]
         while True:
-            (pred,) = _eval_jaxpr(cond.jaxpr, cond.consts, [*cond_args, *carry], scan_depth=scan_depth, cache=cache)
+            (pred,) = _eval_jaxpr(
+                cond.jaxpr, cond.consts, [*cond_args, *carry], scan_depth=scan_depth, cache=cache, pending=pending
+            )
             if not mx.any(pred).item():
                 return carry
-            updated = _eval_jaxpr(body.jaxpr, body.consts, [*body_args, *carry], scan_depth=scan_depth, cache=cache)
+            updated = _eval_jaxpr(
+                body.jaxpr, body.consts, [*body_args, *carry], scan_depth=scan_depth, cache=cache, pending=pending
+            )
             if pred.ndim:
                 updated = [
                     mx.where(pred.reshape(pred.shape + (1,) * (x.ndim - pred.ndim)), y, x)
@@ -1371,7 +1397,7 @@ def _eval_eqn(
             carry = updated
 
     if name == "scan":
-        return _eval_scan(p, vals, scan_depth=scan_depth, in_compile=in_compile, cache=cache)
+        return _eval_scan(p, vals, scan_depth=scan_depth, in_compile=in_compile, cache=cache, pending=pending)
 
     if name == "platform_index":
         platforms = p["platforms"]
@@ -1388,7 +1414,13 @@ def _eval_eqn(
         idx = max(0, min(int(vals[0].item()), len(branches) - 1))
         branch = branches[idx]
         return _eval_jaxpr(
-            branch.jaxpr, branch.consts, vals[1:], scan_depth=scan_depth, in_compile=in_compile, cache=cache
+            branch.jaxpr,
+            branch.consts,
+            vals[1:],
+            scan_depth=scan_depth,
+            in_compile=in_compile,
+            cache=cache,
+            pending=pending,
         )
 
     raise NotImplementedError(f"MLX runtime does not implement JAX primitive {name!r} (params={list(p.keys())})")
@@ -1403,15 +1435,18 @@ _LAYOUT_OPS = frozenset(
 
 
 class _JaxprPlan:
-    __slots__ = ("overrides", "skip")
+    __slots__ = ("has_host_callback", "overrides", "skip")
 
     def __init__(
         self,
         skip: set[int],
         overrides: dict[int, tuple[str, list[Any], list[Var]]],
+        *,
+        has_host_callback: bool,
     ) -> None:
         self.skip = skip
         self.overrides = overrides
+        self.has_host_callback = has_host_callback
 
 
 class _ScanPlan:
@@ -1517,6 +1552,31 @@ def _matches_custom(eqn: Any) -> str | None:
     return jname
 
 
+def _jaxpr_has_host_callback(jaxpr: Jaxpr) -> bool:
+    """Return True if `jaxpr` or any nested callee emits a side-effecting host callback."""
+    for eqn in jaxpr.eqns:
+        name = eqn.primitive.name
+        if name in ("debug_callback", "io_callback"):
+            return True
+        if name in ("jit", "custom_jvp_call", "custom_vjp_call", "remat2", "eval_jaxpr", "closed_call", "scan"):
+            sub = eqn.params.get("call_jaxpr") or eqn.params.get("jaxpr")
+            inner = sub.jaxpr if isinstance(sub, ClosedJaxpr) else sub
+            if inner is not None and _jaxpr_has_host_callback(inner):
+                return True
+        elif name == "while":
+            for key in ("cond_jaxpr", "body_jaxpr"):
+                sub = eqn.params[key]
+                inner = sub.jaxpr if isinstance(sub, ClosedJaxpr) else sub
+                if _jaxpr_has_host_callback(inner):
+                    return True
+        elif name == "cond":
+            for branch in eqn.params["branches"]:
+                inner = branch.jaxpr if isinstance(branch, ClosedJaxpr) else branch
+                if _jaxpr_has_host_callback(inner):
+                    return True
+    return False
+
+
 def _build_jaxpr_plan(jaxpr: Jaxpr) -> _JaxprPlan:
     eqns = jaxpr.eqns
     uses: dict[Var, list[tuple[int, int]]] = {}
@@ -1570,7 +1630,7 @@ def _build_jaxpr_plan(jaxpr: Jaxpr) -> _JaxprPlan:
                             list(consumer.outvars),
                         )
 
-    return _JaxprPlan(skip, overrides)
+    return _JaxprPlan(skip, overrides, has_host_callback=_jaxpr_has_host_callback(jaxpr))
 
 
 def _get_jaxpr_plan(jaxpr: Jaxpr, cache: _ExecCache | None) -> _JaxprPlan:
@@ -1690,6 +1750,8 @@ def _compilable_scan_cost(jaxpr: Jaxpr) -> int | None:
             "while",
             "dynamic_slice",
             "dynamic_update_slice",
+            "debug_callback",
+            "io_callback",
             "pure_callback",
             "svd",
             "lu",
@@ -1731,6 +1793,7 @@ def _eval_scan(
     scan_depth: int,
     in_compile: bool = False,
     cache: _ExecCache | None = None,
+    pending: list[dict[Any, Any]] | None = None,
 ) -> list[Any]:
     sub = params["jaxpr"]
     consts_sub = sub.consts if isinstance(sub, ClosedJaxpr) else ()
@@ -1773,6 +1836,7 @@ def _eval_scan(
                         scan_depth=scan_depth + 1,
                         in_compile=can_compile,
                         cache=cache,
+                        pending=pending,
                     )
                 )
 
@@ -1783,8 +1847,16 @@ def _eval_scan(
     indices = range(length - 1, -1, -1) if reverse else range(length)
     ys_lists: list[list[Any]] | None = None
 
-    # Async-pipeline GPU command buffers on long scans to bound peak memory and saturate Metal.
-    eval_stride = 0 if in_compile else (1 if (scan_depth == 0 and length >= 4) else (4 if length >= 16 else 0))
+    # Async-pipeline GPU command buffers on long scans (or whenever host callbacks are present)
+    # to bound peak memory, saturate Metal, and sync step progress callbacks at step boundaries.
+    if in_compile:
+        eval_stride = 0
+    elif (scan_depth == 0 and length >= 4) or _get_jaxpr_plan(jaxpr, cache).has_host_callback:
+        eval_stride = 1
+    elif length >= 16:
+        eval_stride = 4
+    else:
+        eval_stride = 0
 
     for step_idx, i in enumerate(indices):
         x_i = [x[i] for x in xs]
@@ -1814,6 +1886,7 @@ def _eval_jaxpr(
     scan_depth: int = 0,
     in_compile: bool = False,
     cache: _ExecCache | None = None,
+    pending: list[dict[Any, Any]] | None = None,
 ) -> list[Any]:
     env: dict[Var, Any] = {}
     constant = _to_mx if cache is None else cache.constant
@@ -1828,6 +1901,13 @@ def _eval_jaxpr(
         return env[atom]
 
     plan = _get_jaxpr_plan(jaxpr, cache)
+    active_pending: list[dict[Any, Any]] | None = None
+    local_frontier: dict[Any, Any] | None = None
+    if plan.has_host_callback and not in_compile:
+        local_frontier = {var: val for var, val in zip(jaxpr.invars, args, strict=True) if isinstance(val, mx.array)}
+        active_pending = [*pending, local_frontier] if pending is not None else [local_frontier]
+    elif pending is not None:
+        active_pending = pending
 
     for idx, eqn in enumerate(jaxpr.eqns):
         if idx in plan.skip:
@@ -1838,12 +1918,29 @@ def _eval_jaxpr(
             in_vals = [read(atom) for atom in in_atoms]
             result = _CUSTOM_HANDLERS[handler_name][2](*in_vals)
             out_vals = list(result) if isinstance(result, tuple) else [result]
+        else:
+            in_atoms = eqn.invars
+            out_vars = eqn.outvars
+            in_vals = [read(atom) for atom in in_atoms]
+            if active_pending is not None and eqn.primitive.name in ("debug_callback", "io_callback"):
+                to_eval = [v for scope in active_pending for v in scope.values() if isinstance(v, mx.array)]
+                to_eval.extend(v for v in in_vals if isinstance(v, mx.array))
+                if to_eval:
+                    mx.eval(*to_eval)
+                mx.synchronize()
+                for scope in active_pending:
+                    scope.clear()
+            out_vals = _eval_eqn(
+                eqn, in_vals, scan_depth=scan_depth, in_compile=in_compile, cache=cache, pending=active_pending
+            )
+        if local_frontier is not None and any(isinstance(v, mx.array) for v in out_vals):
+            for atom in in_atoms:
+                if isinstance(atom, Var):
+                    local_frontier.pop(atom, None)
             for var, val in zip(out_vars, out_vals, strict=True):
-                env[var] = val
-            continue
-        in_vals = [read(atom) for atom in eqn.invars]
-        out_vals = _eval_eqn(eqn, in_vals, scan_depth=scan_depth, in_compile=in_compile, cache=cache)
-        for var, val in zip(eqn.outvars, out_vals, strict=True):
+                if isinstance(val, mx.array):
+                    local_frontier[var] = val
+        for var, val in zip(out_vars, out_vals, strict=True):
             env[var] = val
 
     return [read(atom) for atom in jaxpr.outvars]

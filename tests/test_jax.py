@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import types
 
 import jax
@@ -427,3 +428,90 @@ def test_scaled_bessel_value_and_gradient_across_series_boundary():
     ref = fn(x)
     for got, expected in zip(actual, ref, strict=True):
         np.testing.assert_allclose(got, expected, rtol=2e-6, atol=2e-7)
+
+
+@requires_mlx_metal
+def test_host_callbacks_inside_scan() -> None:
+    seen_debug: list[tuple[int, float]] = []
+    seen_io: list[int] = []
+
+    def on_debug(idx, val) -> None:
+        seen_debug.append((int(idx), float(val)))
+
+    def on_io(idx):
+        seen_io.append(int(idx))
+        return np.int32(int(idx) + 1)
+
+    def run(x: jax.Array) -> jax.Array:
+        def body(carry: jax.Array, i: jax.Array) -> tuple[jax.Array, None]:
+            next_val = carry + 1.0
+            jax.debug.callback(on_debug, i, next_val[0])
+            step_plus = jax.experimental.io_callback(on_io, jax.ShapeDtypeStruct((), jnp.int32), i)
+            return next_val + step_plus.astype(carry.dtype) * 0.0, None
+
+        out, _ = jax.lax.scan(body, x, jnp.arange(4))
+        return out
+
+    x = jnp.asarray([1.0, 2.0], dtype=jnp.bfloat16)
+    got = cueq.jit(run)(x)
+    np.testing.assert_allclose(np.asarray(got, np.float32), np.array([5.0, 6.0], np.float32))
+    assert seen_debug == [(0, 2.0), (1, 3.0), (2, 4.0), (3, 5.0)]
+    assert seen_io == [0, 1, 2, 3]
+
+
+@requires_mlx_metal
+def test_host_callbacks_short_scan_sync_and_io_variants(monkeypatch: pytest.MonkeyPatch) -> None:
+    import mlx.core as mx
+
+    sync_calls = 0
+    orig_sync = mx.synchronize
+
+    def spy_sync(*args, **kwargs):
+        nonlocal sync_calls
+        sync_calls += 1
+        return orig_sync(*args, **kwargs)
+
+    monkeypatch.setattr(mx, "synchronize", spy_sync)
+
+    events: list[tuple[str, int, int]] = []
+
+    def on_progress(i) -> None:
+        # Must receive a concrete host ndarray (not an mx tracer) after Metal sync ran.
+        assert isinstance(i, np.ndarray)
+        events.append(("debug", int(i), sync_calls))
+
+    def on_none(i) -> None:
+        events.append(("io_none", int(i), sync_calls))
+
+    def on_pair(val):
+        arr = np.asarray(val, dtype=np.float32)
+        return (val, np.asarray(arr * 2.0, dtype=val.dtype))
+
+    @jax.jit
+    def nested_log(idx: jax.Array) -> None:
+        jax.debug.callback(on_progress, idx)
+
+    def run(x: jax.Array) -> jax.Array:
+        def body(carry: jax.Array, i: jax.Array) -> tuple[jax.Array, jax.Array]:
+            z = carry @ jnp.ones((8, 8), dtype=carry.dtype) * 0.25 + 1.0
+            nested_log(i)
+            jax.experimental.io_callback(on_none, None, i, ordered=True)
+            a, b = jax.experimental.io_callback(
+                on_pair,
+                (jax.ShapeDtypeStruct(carry.shape, carry.dtype), jax.ShapeDtypeStruct(carry.shape, carry.dtype)),
+                z,
+            )
+            return a, b[0]
+
+        out, ys = jax.lax.scan(body, x, jnp.arange(3))
+        return out + jnp.sum(ys) * 0.0
+
+    x = jnp.ones((8, 8), dtype=jnp.bfloat16)
+    got = cueq.jit(run)(x)
+    np.testing.assert_allclose(np.asarray(got, np.float32), np.full((8, 8), 15.0, np.float32), atol=5e-2, rtol=5e-2)
+    # 3 iterations x 3 callbacks each, each triggering mx.synchronize before executing the callback.
+    assert [tag for tag, _, _ in events] == ["debug", "io_none"] * 3
+    assert [idx for _, idx, _ in events] == [0, 0, 1, 1, 2, 2]
+    sync_counts = [sc for _, _, sc in events]
+    assert all(b > a for a, b in itertools.pairwise(sync_counts))
+    assert sync_calls >= 9
