@@ -470,3 +470,84 @@ def test_trimul_dynamic_caching_bf16_fused_parity_and_vjp(
         got = np.asarray(a.astype(mx.float32))
         want = np.asarray(b_.astype(mx.float32))
         assert np.max(np.abs(got - want)) <= 2e-2 * max(1.0, float(np.max(np.abs(want))))
+
+
+@pytest.mark.parametrize("c", [384, 512])
+@pytest.mark.parametrize("direction,masked,residual", [("outgoing", True, True), ("incoming", False, False)])
+def test_trimul_static_gpu_wide_bf16_steel_parity_and_vjp(
+    monkeypatch: pytest.MonkeyPatch, c: int, direction: str, masked: bool, residual: bool
+) -> None:
+    from highpairformer.kernels.metal._device import apple_gpu_capabilities
+    from highpairformer.mlx import _metal, trimul
+
+    monkeypatch.setattr(_metal, "gpu_capabilities", lambda: apple_gpu_capabilities("applegpu_g13s"))
+    assert trimul._trimul_backend(mx.bfloat16, 33, c) == "metal_steel_bf16"
+
+    rng = np.random.default_rng(91 + c)
+    n = 33
+    scale = 1.0 / np.sqrt(c)
+    x = mx.array(rng.standard_normal((n, n, c)).astype(np.float32) * 0.5).astype(mx.bfloat16)
+    mask = mx.array((rng.random((n, n)) > 0.2).astype(np.float32)) if masked else None
+    nw = mx.array(rng.uniform(0.8, 1.2, (c,)).astype(np.float32))
+    nb = mx.array(rng.standard_normal((c,)).astype(np.float32) * 0.1)
+    wpi = mx.array((rng.standard_normal((2 * c, c)) * scale).astype(np.float32)).astype(mx.bfloat16)
+    wgi = mx.array((rng.standard_normal((2 * c, c)) * scale).astype(np.float32)).astype(mx.bfloat16)
+    wpo = mx.array((rng.standard_normal((c, c)) * scale).astype(np.float32)).astype(mx.bfloat16)
+    wgo = mx.array((rng.standard_normal((c, c)) * scale).astype(np.float32)).astype(mx.bfloat16)
+
+    out = hp.triangle_multiplicative_update(
+        x, direction=direction, mask=mask,
+        norm_in_weight=nw, norm_in_bias=nb, p_in_weight=wpi, g_in_weight=wgi,
+        norm_out_weight=nw, norm_out_bias=nb, p_out_weight=wpo, g_out_weight=wgo,
+        residual=residual, fallback=False,
+    )
+    ref = hp.triangle_multiplicative_update(
+        x, direction=direction, mask=mask,
+        norm_in_weight=nw, norm_in_bias=nb, p_in_weight=wpi, g_in_weight=wgi,
+        norm_out_weight=nw, norm_out_bias=nb, p_out_weight=wpo, g_out_weight=wgo,
+        residual=residual, fallback=True,
+    )
+    mx.eval(out, ref)
+    np.testing.assert_allclose(
+        np.asarray(out.astype(mx.float32)), np.asarray(ref.astype(mx.float32)), atol=6e-2, rtol=5e-2
+    )
+
+    if c == 384 and direction == "outgoing":
+        def loss(inp: mx.array, po: mx.array, *, fb: bool) -> mx.array:
+            return mx.sum(
+                hp.triangle_multiplicative_update(
+                    inp, direction=direction, mask=mask,
+                    norm_in_weight=nw, norm_in_bias=nb, p_in_weight=wpi, g_in_weight=wgi,
+                    norm_out_weight=nw, norm_out_bias=nb, p_out_weight=po, g_out_weight=wgo,
+                    residual=residual, fallback=fb,
+                ).astype(mx.float32)
+            )
+
+        gm = mx.grad(lambda inp, po: loss(inp, po, fb=False), argnums=(0, 1))(x, wpo)
+        gr = mx.grad(lambda inp, po: loss(inp, po, fb=True), argnums=(0, 1))(x, wpo)
+        mx.eval(*gm, *gr)
+        for a, b_ in zip(gm, gr, strict=True):
+            got = np.asarray(a.astype(mx.float32))
+            want = np.asarray(b_.astype(mx.float32))
+            assert np.max(np.abs(got - want)) <= 2e-2 * max(1.0, float(np.max(np.abs(want))))
+
+
+def test_production_trimul_dispatch_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every production 16-bit pair width must hit a fast Metal path on M1-M5+ (never FP32 metal_pack)."""
+    from highpairformer.kernels.metal._device import apple_gpu_capabilities
+    from highpairformer.mlx import _metal, trimul
+
+    widths = (64, 128, 256, 384, 512)
+    for arch in ("applegpu_g13s", "applegpu_g14g", "applegpu_g15s", "applegpu_g16s"):
+        caps = apple_gpu_capabilities(arch)
+        monkeypatch.setattr(_metal, "gpu_capabilities", lambda c=caps: c)
+        for c in widths:
+            assert trimul._trimul_backend(mx.float16, 256, c) == "metal_fused_fp16"
+            bf16_be = trimul._trimul_backend(mx.bfloat16, 256, c)
+            assert bf16_be != "metal_pack", f"unexpected FP32 fallback for {arch} bf16 c={c}"
+            if caps.dynamic_caching:
+                assert bf16_be == "metal_fused_bf16"
+            elif c <= 256:
+                assert bf16_be == "metal_fused_project"
+            else:
+                assert bf16_be == "metal_steel_bf16"
