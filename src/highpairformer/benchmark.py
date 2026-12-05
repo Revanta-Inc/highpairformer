@@ -74,6 +74,24 @@ PAIRFORMER_PRESETS: tuple[dict[str, Any], ...] = (
         "single_head_width": 48,
         "transition_mult": 4,
     },
+    {
+        "name": "opendde_v1",
+        "pair_width": 384,
+        "pair_heads": 12,
+        "pair_head_width": 32,
+        "single_heads": 16,
+        "single_head_width": 24,
+        "transition_mult": 4,
+    },
+    {
+        "name": "opendde_v2",
+        "pair_width": 512,
+        "pair_heads": 16,
+        "pair_head_width": 32,
+        "single_heads": 16,
+        "single_head_width": 32,
+        "transition_mult": 4,
+    },
 )
 
 _SENSITIVE_KEY_EXACT = frozenset(

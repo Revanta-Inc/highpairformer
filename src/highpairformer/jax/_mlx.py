@@ -604,14 +604,31 @@ def _slice(
 
 
 def _dynamic_slice(x: Any, *starts: Any, slice_sizes: tuple[int, ...]) -> Any:
-    slices = []
+    static_slices: list[slice] = [slice(None)] * x.ndim
+    has_static = False
+    dynamic_axes: list[tuple[int, Any, int]] = []
     for axis, (start, size) in enumerate(zip(starts, slice_sizes, strict=True)):
         dim = x.shape[axis]
-        # Clamp start to [0, dim - size] per XLA dynamic_slice semantics.
-        s = int(start.item()) if isinstance(start, mx.array) else int(start)
-        s = max(0, min(s, dim - size))
-        slices.append(slice(s, s + size))
-    return x[tuple(slices)]
+        if size == dim:
+            continue
+        if size == 0:
+            static_slices[axis] = slice(0, 0)
+            has_static = True
+        elif isinstance(start, mx.array):
+            dynamic_axes.append((axis, start, size))
+        else:
+            # Clamp start to [0, dim - size] per XLA dynamic_slice semantics.
+            s = max(0, min(int(start), dim - size))
+            static_slices[axis] = slice(s, s + size)
+            has_static = True
+    if has_static:
+        x = x[tuple(static_slices)]
+    for axis, start, size in dynamic_axes:
+        dim = x.shape[axis]
+        clamped = mx.clip(start.reshape(()).astype(mx.int32), 0, dim - size)
+        idx = clamped + mx.arange(size, dtype=mx.int32)
+        x = mx.take(x, idx, axis=axis)
+    return x
 
 
 def _pad(x: Any, pad_value: Any, *, padding_config: Sequence[tuple[int, int, int]]) -> Any:
@@ -1435,7 +1452,7 @@ _LAYOUT_OPS = frozenset(
 
 
 class _JaxprPlan:
-    __slots__ = ("has_host_callback", "overrides", "skip")
+    __slots__ = ("has_host_callback", "keep_vars", "overrides", "release_after", "skip")
 
     def __init__(
         self,
@@ -1443,10 +1460,14 @@ class _JaxprPlan:
         overrides: dict[int, tuple[str, list[Any], list[Var]]],
         *,
         has_host_callback: bool,
+        release_after: dict[int, tuple[Var, ...]],
+        keep_vars: frozenset[Var],
     ) -> None:
         self.skip = skip
         self.overrides = overrides
         self.has_host_callback = has_host_callback
+        self.release_after = release_after
+        self.keep_vars = keep_vars
 
 
 class _ScanPlan:
@@ -1577,6 +1598,287 @@ def _jaxpr_has_host_callback(jaxpr: Jaxpr) -> bool:
     return False
 
 
+def _register_ln_handler(name: str, *, has_weight: bool, has_bias: bool, out_dtype_name: str, eps: float) -> None:
+    out_dt = _to_mx_dtype(out_dtype_name)
+
+    def handler(*args: Any) -> Any:
+        x, *rest = args
+        w = rest[0] if has_weight else None
+        b = rest[int(has_weight)] if has_bias else None
+        shape = x.shape
+        c = shape[-1]
+        rows = math.prod(shape[:-1])
+        if rows == 0:
+            return mx.zeros(shape, dtype=out_dt)
+        w32 = None if w is None else w.astype(mx.float32)
+        b32 = None if b is None else b.astype(mx.float32)
+        if x.dtype in (mx.float16, mx.bfloat16) and out_dt == x.dtype and c % 32 == 0 and c <= 1024:
+            from highpairformer.mlx.trimul import ln_half
+
+            nw = mx.ones((c,), mx.float32) if w32 is None else w32
+            nb = mx.zeros((c,), mx.float32) if b32 is None else b32
+            return ln_half(x.reshape(rows, c), nw, nb, mx.array([eps], mx.float32)).reshape(shape)
+        if x.dtype == mx.float32 and out_dt == mx.float32:
+            return mx.fast.layer_norm(x, w32, b32, eps)
+        return mx.fast.layer_norm(x.astype(mx.float32), w32, b32, eps).astype(out_dt)
+
+    _register_custom(name, handler, nin=1 + int(has_weight) + int(has_bias), nout=1)
+
+
+def _scalar_literal(atom: Any) -> float | None:
+    if not isinstance(atom, Literal):
+        return None
+    arr = np.asarray(atom.val)
+    if arr.ndim != 0 or not np.issubdtype(arr.dtype, np.floating):
+        return None
+    val = float(arr.item())
+    return val if math.isfinite(val) else None
+
+
+def _fuse_layer_norms(
+    eqns: Sequence[Any],
+    uses: dict[Var, list[tuple[int, int]]],
+    outvar_set: set[Var],
+    skip: set[int],
+    overrides: dict[int, tuple[str, list[Any], list[Var]]],
+) -> None:
+    """Fuse unfused last-axis LayerNorm subgraphs into ``LN_HALF`` / ``mx.fast.layer_norm``."""
+    defs: dict[Var, int] = {
+        v: idx for idx, eqn in enumerate(eqns) for v in eqn.outvars if isinstance(v, Var)
+    }
+
+    def single_def(v: Any) -> tuple[int, Any] | None:
+        if not isinstance(v, Var) or v in outvar_set or len(uses.get(v, ())) != 1:
+            return None
+        idx = defs.get(v)
+        return None if idx is None else (idx, eqns[idx])
+
+    def single_use(v: Var) -> tuple[int, int, Any] | None:
+        if v in outvar_set or len(uses.get(v, ())) != 1:
+            return None
+        u_idx, u_slot = uses[v][0]
+        return u_idx, u_slot, eqns[u_idx]
+
+    def unwrap_1d_param(atom: Any, ndim: int, channels: int) -> tuple[Var, list[int]] | None:
+        if not isinstance(atom, Var):
+            return None
+        extra_skip: list[int] = []
+        cur: Var = atom
+        for _ in range(3):
+            aval = getattr(cur, "aval", None)
+            if aval is None:
+                return None
+            if aval.shape == (channels,):
+                return cur, extra_skip
+            d_idx = defs.get(cur)
+            if d_idx is None:
+                return None
+            deqn = eqns[d_idx]
+            src = deqn.invars[0] if deqn.invars else None
+            if not isinstance(src, Var):
+                return None
+            pname = deqn.primitive.name
+            ok = (
+                (pname == "broadcast_in_dim" and tuple(deqn.params["broadcast_dimensions"]) == (ndim - 1,))
+                or (pname == "convert_element_type" and jnp.issubdtype(src.aval.dtype, jnp.floating))
+            )
+            if not ok:
+                return None
+            if cur not in outvar_set and len(uses.get(cur, ())) == 1:
+                extra_skip.append(d_idx)
+            cur = src
+        return None
+
+    def is_mean_last_axis(var: Any, expected_in: Var, ndim: int, c: int) -> list[int] | None:
+        """Check `mean(expected_in, axis=-1, keepdims=True)` in `div(bcast(sum))` or `bcast(div(sum))` form."""
+
+        def unwrap_scale(v: Any) -> tuple[Any, int] | None:
+            hit = single_def(v)
+            if hit is None:
+                return None
+            idx, eqn = hit
+            if eqn.primitive.name == "div":
+                scale = _scalar_literal(eqn.invars[1])
+                if scale is not None and abs(scale - float(c)) <= 1e-4 * max(1.0, float(c)):
+                    return eqn.invars[0], idx
+            elif eqn.primitive.name == "mul":
+                inv_c = 1.0 / float(c)
+                for slot in (1, 0):
+                    s = _scalar_literal(eqn.invars[slot])
+                    if s is not None and abs(s - inv_c) <= 1e-5 * inv_c:
+                        return eqn.invars[1 - slot], idx
+            return None
+
+        def unwrap_bcast(v: Any) -> tuple[Any, int] | None:
+            hit = single_def(v)
+            if hit is None:
+                return None
+            idx, eqn = hit
+            if eqn.primitive.name == "broadcast_in_dim" and tuple(eqn.params["broadcast_dimensions"]) == tuple(
+                range(ndim - 1)
+            ):
+                return eqn.invars[0], idx
+            return None
+
+        for first, second in ((unwrap_scale, unwrap_bcast), (unwrap_bcast, unwrap_scale)):
+            s1 = first(var)
+            if s1 is None:
+                continue
+            s2 = second(s1[0])
+            if s2 is None:
+                continue
+            red = single_def(s2[0])
+            if red is None:
+                return None
+            red_idx, red_eqn = red
+            if (
+                red_eqn.primitive.name == "reduce_sum"
+                and tuple(red_eqn.params["axes"]) == (ndim - 1,)
+                and red_eqn.invars[0] is expected_in
+            ):
+                return [red_idx, s2[1], s1[1]]
+            return None
+        return None
+
+    for rsqrt_idx, rsqrt_eqn in enumerate(eqns):
+        if rsqrt_eqn.primitive.name != "rsqrt" or rsqrt_idx in skip or rsqrt_idx in overrides:
+            continue
+        mul_hit = single_use(rsqrt_eqn.outvars[0])
+        add_hit = single_def(rsqrt_eqn.invars[0])
+        if mul_hit is None or add_hit is None:
+            continue
+
+        # 1. rsqrt(add(var, eps))
+        add_eps_idx, add_eps_eqn = add_hit
+        if add_eps_eqn.primitive.name != "add":
+            continue
+        eps_pair = next(
+            (
+                (add_eps_eqn.invars[1 - slot], val)
+                for slot in (1, 0)
+                if (val := _scalar_literal(add_eps_eqn.invars[slot])) is not None and val > 0.0
+            ),
+            None,
+        )
+        if eps_pair is None:
+            continue
+        var_var, eps_val = eps_pair
+
+        # 2. mul(centered, rsqrt_var)
+        mul_norm_idx, mul_norm_slot, mul_norm_eqn = mul_hit
+        if mul_norm_eqn.primitive.name != "mul":
+            continue
+        centered_var = mul_norm_eqn.invars[1 - mul_norm_slot]
+        if not isinstance(centered_var, Var) or centered_var in outvar_set:
+            continue
+        centered_uses = uses.get(centered_var, ())
+        c_aval = getattr(centered_var, "aval", None)
+        if len(centered_uses) != 2 or c_aval is None or c_aval.ndim < 1 or c_aval.dtype != jnp.float32:
+            continue
+        ndim, channels = c_aval.ndim, int(c_aval.shape[-1])
+        if channels <= 0:
+            continue
+
+        # 3. square(centered) -> mean(square(centered)) == var_var
+        sq_candidates = [u_idx for u_idx, _ in centered_uses if u_idx != mul_norm_idx]
+        if len(sq_candidates) != 1:
+            continue
+        sq_idx = sq_candidates[0]
+        sq_eqn = eqns[sq_idx]
+        if not (
+            sq_eqn.primitive.name == "square"
+            or (sq_eqn.primitive.name == "integer_pow" and sq_eqn.params.get("y") == 2)
+        ):
+            continue
+        sq_var = sq_eqn.outvars[0]
+        if sq_var in outvar_set or len(uses.get(sq_var, ())) != 1:
+            continue
+        var_mean_idxs = is_mean_last_axis(var_var, sq_var, ndim, channels)
+        if var_mean_idxs is None:
+            continue
+
+        # 4. centered = sub(x32, mean(x32))
+        sub_idx = defs.get(centered_var)
+        if sub_idx is None or eqns[sub_idx].primitive.name != "sub":
+            continue
+        x32_var, mean_var = eqns[sub_idx].invars
+        if not isinstance(x32_var, Var):
+            continue
+        mean_idxs = is_mean_last_axis(mean_var, x32_var, ndim, channels)
+        if mean_idxs is None:
+            continue
+
+        matched_idxs: list[int] = [*mean_idxs, sub_idx, sq_idx, *var_mean_idxs, add_eps_idx, rsqrt_idx, mul_norm_idx]
+
+        # 5. Optional input cast x -> f32
+        x_orig: Var = x32_var
+        if (
+            x32_var not in outvar_set
+            and len(uses.get(x32_var, ())) == 2
+            and (cast_in_idx := defs.get(x32_var)) is not None
+        ):
+            cast_in_eqn = eqns[cast_in_idx]
+            if (
+                cast_in_eqn.primitive.name == "convert_element_type"
+                and isinstance(cast_in_eqn.invars[0], Var)
+                and cast_in_eqn.invars[0].aval.dtype in (jnp.float16, jnp.bfloat16, jnp.float32)
+            ):
+                x_orig = cast_in_eqn.invars[0]
+                matched_idxs.append(cast_in_idx)
+
+        # 6. Optional weight mul, bias add, and output cast
+        cur_var = mul_norm_eqn.outvars[0]
+        end_idx = mul_norm_idx
+        w_var: Var | None = None
+        b_var: Var | None = None
+
+        for op_name, is_weight in (("mul", True), ("add", False)):
+            hit = single_use(cur_var)
+            if hit is not None and hit[2].primitive.name == op_name:
+                u_idx, u_slot, u_eqn = hit
+                res = unwrap_1d_param(u_eqn.invars[1 - u_slot], ndim, channels)
+                if res is not None:
+                    p_var, extra = res
+                    if is_weight:
+                        w_var = p_var
+                    else:
+                        b_var = p_var
+                    matched_idxs.extend(extra)
+                    matched_idxs.append(u_idx)
+                    cur_var = u_eqn.outvars[0]
+                    end_idx = u_idx
+
+        out_dt = jnp.dtype(cur_var.aval.dtype)
+        hit = single_use(cur_var)
+        if hit is not None and hit[2].primitive.name == "convert_element_type":
+            u_idx, _, u_eqn = hit
+            cand_dt = jnp.dtype(u_eqn.params["new_dtype"])
+            if cand_dt in (jnp.float16, jnp.bfloat16, jnp.float32):
+                matched_idxs.append(u_idx)
+                cur_var = u_eqn.outvars[0]
+                end_idx = u_idx
+                out_dt = cand_dt
+
+        if any(i in skip or i in overrides for i in matched_idxs):
+            continue
+
+        handler_name = (
+            f"hpf_mlx_ln_{int(w_var is not None)}_{int(b_var is not None)}_{out_dt.name}_{_encode_eps(eps_val)}"
+        )
+        if handler_name not in _CUSTOM_HANDLERS:
+            _register_ln_handler(
+                handler_name,
+                has_weight=w_var is not None,
+                has_bias=b_var is not None,
+                out_dtype_name=out_dt.name,
+                eps=eps_val,
+            )
+
+        in_atoms: list[Any] = [a for a in (x_orig, w_var, b_var) if a is not None]
+        skip.update(i for i in matched_idxs if i != end_idx)
+        overrides[end_idx] = (handler_name, in_atoms, [cur_var])
+
+
 def _build_jaxpr_plan(jaxpr: Jaxpr) -> _JaxprPlan:
     eqns = jaxpr.eqns
     uses: dict[Var, list[tuple[int, int]]] = {}
@@ -1630,7 +1932,33 @@ def _build_jaxpr_plan(jaxpr: Jaxpr) -> _JaxprPlan:
                             list(consumer.outvars),
                         )
 
-    return _JaxprPlan(skip, overrides, has_host_callback=_jaxpr_has_host_callback(jaxpr))
+    _fuse_layer_norms(eqns, uses, outvar_set, skip, overrides)
+
+    # Precompute variable liveness over the effective (post-fusion) equations so dead
+    # MLX buffers are freed immediately rather than pinned in `env` until Jaxpr exit.
+    last_use: dict[Var, int] = {}
+    for idx, eqn in enumerate(eqns):
+        if idx in skip:
+            continue
+        ov = overrides.get(idx)
+        atoms = ov[1] if ov is not None else eqn.invars
+        for atom in atoms:
+            if isinstance(atom, Var):
+                last_use[atom] = idx
+    release_lists: dict[int, list[Var]] = {}
+    for var, idx in last_use.items():
+        if var not in outvar_set:
+            release_lists.setdefault(idx, []).append(var)
+    release_after = {idx: tuple(vs) for idx, vs in release_lists.items()}
+    keep_vars = frozenset(last_use.keys() | outvar_set)
+
+    return _JaxprPlan(
+        skip,
+        overrides,
+        has_host_callback=_jaxpr_has_host_callback(jaxpr),
+        release_after=release_after,
+        keep_vars=keep_vars,
+    )
 
 
 def _get_jaxpr_plan(jaxpr: Jaxpr, cache: _ExecCache | None) -> _JaxprPlan:
@@ -1668,7 +1996,10 @@ def _infer_var_cast_target(jaxpr: Jaxpr, var: Var, depth: int = 0) -> Any | None
                 cand = _to_mx_dtype(eqn.params["new_dtype"])
                 if cand in (mx.float16, mx.bfloat16, mx.float32):
                     dt = cand
-            elif pname in _LAYOUT_OPS:
+            elif pname in _LAYOUT_OPS or (
+                pname == "concatenate"
+                and all(getattr(getattr(v, "aval", None), "dtype", None) == aval.dtype for v in eqn.invars)
+            ):
                 for out_v in eqn.outvars:
                     sub_dt = _infer_var_cast_target(jaxpr, out_v, depth + 1)
                     if sub_dt is None:
@@ -1748,7 +2079,6 @@ def _compilable_scan_cost(jaxpr: Jaxpr) -> int | None:
         if name in (
             "cond",
             "while",
-            "dynamic_slice",
             "dynamic_update_slice",
             "debug_callback",
             "io_callback",
@@ -1888,23 +2218,31 @@ def _eval_jaxpr(
     cache: _ExecCache | None = None,
     pending: list[dict[Any, Any]] | None = None,
 ) -> list[Any]:
+    plan = _get_jaxpr_plan(jaxpr, cache)
+    keep_vars = plan.keep_vars
+    release_after = plan.release_after
     env: dict[Var, Any] = {}
     constant = _to_mx if cache is None else cache.constant
     for var, val in zip(jaxpr.constvars, consts, strict=True):
-        env[var] = constant(val)
+        if var in keep_vars:
+            env[var] = constant(val)
     for var, val in zip(jaxpr.invars, args, strict=True):
-        env[var] = val
+        if var in keep_vars:
+            env[var] = val
 
     def read(atom: Any) -> Any:
         if isinstance(atom, Literal):
             return constant(atom.val)
         return env[atom]
 
-    plan = _get_jaxpr_plan(jaxpr, cache)
     active_pending: list[dict[Any, Any]] | None = None
     local_frontier: dict[Any, Any] | None = None
     if plan.has_host_callback and not in_compile:
-        local_frontier = {var: val for var, val in zip(jaxpr.invars, args, strict=True) if isinstance(val, mx.array)}
+        local_frontier = {
+            var: val
+            for var, val in zip(jaxpr.invars, args, strict=True)
+            if var in keep_vars and isinstance(val, mx.array)
+        }
         active_pending = [*pending, local_frontier] if pending is not None else [local_frontier]
     elif pending is not None:
         active_pending = pending
@@ -1933,15 +2271,19 @@ def _eval_jaxpr(
             out_vals = _eval_eqn(
                 eqn, in_vals, scan_depth=scan_depth, in_compile=in_compile, cache=cache, pending=active_pending
             )
+        if idx in release_after:
+            for dead in release_after[idx]:
+                env.pop(dead, None)
         if local_frontier is not None and any(isinstance(v, mx.array) for v in out_vals):
             for atom in in_atoms:
                 if isinstance(atom, Var):
                     local_frontier.pop(atom, None)
             for var, val in zip(out_vars, out_vals, strict=True):
-                if isinstance(val, mx.array):
+                if var in keep_vars and isinstance(val, mx.array):
                     local_frontier[var] = val
         for var, val in zip(out_vars, out_vals, strict=True):
-            env[var] = val
+            if var in keep_vars:
+                env[var] = val
 
     return [read(atom) for atom in jaxpr.outvars]
 

@@ -515,3 +515,251 @@ def test_host_callbacks_short_scan_sync_and_io_variants(monkeypatch: pytest.Monk
     sync_counts = [sc for _, _, sc in events]
     assert all(b > a for a, b in itertools.pairwise(sync_counts))
     assert sync_calls >= 9
+
+
+@requires_mlx_metal
+def test_jaxpr_liveness_frees_dead_intermediates() -> None:
+    import mlx.core as mx
+
+    from highpairformer.jax import _mlx
+
+    def chain(x: jax.Array) -> jax.Array:
+        y = x
+        for _ in range(16):
+            y = jnp.sin(y) + 0.1
+        return y
+
+    x = jnp.ones((512, 512, 8), dtype=jnp.float32)  # 8 MiB per tensor; 16 steps = 128+ MiB if retained
+    exe = _mlx.compile_stage(chain, (x,))
+    plan = _mlx._get_jaxpr_plan(exe._closed.jaxpr, exe._cache)
+    assert plan.release_after
+    mx.clear_cache()
+    mx.reset_peak_memory()
+    base = mx.get_active_memory()
+    out = exe(x)
+    mx.synchronize()
+    peak_delta_mb = (mx.get_peak_memory() - base) / (1024**2)
+    ref = chain(x)
+    np.testing.assert_allclose(np.asarray(out), np.asarray(ref), atol=1e-5, rtol=1e-5)
+    assert peak_delta_mb < 64.0
+
+
+@requires_mlx_metal
+@pytest.mark.parametrize("dtype,has_w,has_b", [
+    (jnp.bfloat16, True, True),
+    (jnp.bfloat16, True, False),
+    (jnp.float16, True, True),
+    (jnp.float32, True, True),
+    (jnp.float32, False, False),
+])
+def test_layer_norm_peephole_fusion_parity_and_grad(dtype: jnp.dtype, has_w: bool, has_b: bool) -> None:
+    from highpairformer.jax import _mlx
+
+    rng = np.random.default_rng(404)
+    c = 64
+    x = jnp.asarray(rng.standard_normal((12, 16, c)).astype(np.float32), dtype=dtype)
+    w = jnp.asarray(rng.uniform(0.7, 1.3, (c,)).astype(np.float32))
+    b = jnp.asarray(rng.standard_normal((c,)).astype(np.float32) * 0.1)
+
+    def ln(inp: jax.Array, wt: jax.Array, bs: jax.Array) -> jax.Array:
+        xf = inp.astype(jnp.float32)
+        mean = xf.mean(axis=-1, keepdims=True)
+        centered = xf - mean
+        var = jnp.mean(jnp.square(centered), axis=-1, keepdims=True)
+        out = centered * jax.lax.rsqrt(var + 1e-5)
+        if has_w:
+            out = out * wt.astype(jnp.float32)
+        if has_b:
+            out = out + bs.astype(jnp.float32)
+        return out.astype(inp.dtype)
+
+    exe = _mlx.compile_stage(ln, (x, w, b))
+    plan = _mlx._get_jaxpr_plan(exe._closed.jaxpr, exe._cache)
+    assert any(name.startswith("hpf_mlx_ln_") for name, _, _ in plan.overrides.values())
+
+    got = exe(x, w, b)
+    want = ln(x, w, b)
+    tol = 1e-5 if dtype == jnp.float32 else 2e-2
+    np.testing.assert_allclose(np.asarray(got, np.float32), np.asarray(want, np.float32), atol=tol, rtol=tol)
+
+    if dtype == jnp.float32:
+        val_m, g_m = cueq.value_and_grad(lambda a, wt, bs: jnp.sum(ln(a, wt, bs) ** 2), argnums=(0, 1, 2))(x, w, b)
+        val_r, g_r = jax.value_and_grad(lambda a, wt, bs: jnp.sum(ln(a, wt, bs) ** 2), argnums=(0, 1, 2))(x, w, b)
+        np.testing.assert_allclose(np.asarray(val_m), np.asarray(val_r), atol=1e-4, rtol=1e-4)
+        for gm, gr in zip(g_m, g_r, strict=True):
+            np.testing.assert_allclose(np.asarray(gm), np.asarray(gr), atol=1e-3, rtol=1e-3)
+
+
+@requires_mlx_metal
+def test_dynamic_slice_compilable_in_scan_with_clamping() -> None:
+    from highpairformer.jax import _mlx
+
+    rng = np.random.default_rng(505)
+    arr = jnp.asarray(rng.standard_normal((10, 8)).astype(np.float32))
+    starts = jnp.asarray([-2, 0, 3, 9], dtype=jnp.int32)
+
+    def run(x: jax.Array, idx: jax.Array) -> jax.Array:
+        def step(acc: jax.Array, s: jax.Array) -> tuple[jax.Array, jax.Array]:
+            sl = jax.lax.dynamic_slice_in_dim(x, s, 4, axis=0)
+            return acc + sl, sl
+
+        total, slabs = jax.lax.scan(step, jnp.zeros((4, 8), jnp.float32), idx)
+        return total + jnp.sum(slabs, axis=0)
+
+    exe = _mlx.compile_stage(run, (arr, starts))
+    scan_eqns = [e for e in exe._closed.jaxpr.eqns if e.primitive.name == "scan"]
+    assert scan_eqns
+    assert _mlx._compilable_scan_cost(scan_eqns[0].params["jaxpr"].jaxpr) is not None
+
+    got = exe(arr, starts)
+    want = run(arr, starts)
+    np.testing.assert_allclose(np.asarray(got), np.asarray(want), atol=1e-5, rtol=1e-5)
+
+
+@requires_mlx_metal
+def test_nested_uncompiled_outer_jaxpr_releases_dead_buffers_before_scan() -> None:
+    """Dead tensors from an uncompiled outer Jaxpr must not stay pinned while an inner scan executes."""
+    import mlx.core as mx
+
+    from highpairformer.jax import _mlx
+
+    active_in_scan: list[float] = []
+
+    def record_active(_step) -> None:
+        active_in_scan.append(mx.get_active_memory() / (1024**2))
+
+    def stage(x: jax.Array) -> jax.Array:
+        # Produce 16 x 16 MiB = 256 MiB of dead intermediates before the inner scan.
+        y = x
+        for _ in range(16):
+            y = jnp.sin(y) + 0.05
+
+        def step(carry: jax.Array, i: jax.Array) -> tuple[jax.Array, None]:
+            out = carry * 0.99 + 0.01
+            jax.debug.callback(record_active, i)
+            return out, None
+
+        out, _ = jax.lax.scan(step, y, jnp.arange(3))
+        return out
+
+    x = jnp.ones((512, 512, 16), dtype=jnp.float32)  # 16 MiB
+    exe = _mlx.compile_stage(stage, (x,))
+    mx.clear_cache()
+    base_mb = mx.get_active_memory() / (1024**2)
+    out = exe(x)
+    mx.synchronize()
+    assert len(active_in_scan) == 3
+    # Without dead-variable freeing, active delta inside the scan would be >= 256 MiB.
+    assert max(active_in_scan) - base_mb < 96.0
+    np.testing.assert_allclose(np.asarray(out), np.asarray(stage(x)), atol=1e-4, rtol=1e-4)
+
+
+@requires_mlx_metal
+def test_forward_stage_without_host_callbacks_avoids_host_syncs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A forward stage with scan, dynamic_slice, LayerNorm, trimul, triattn, and swiglu must not host-sync."""
+    import mlx.core as mx
+
+    from highpairformer.jax import _mlx
+
+    rng = np.random.default_rng(606)
+    n, c, h, d = 16, 64, 2, 32
+    dtype = jnp.bfloat16
+
+    def mk(shape: tuple[int, ...], scale: float = 0.05, dt: jnp.dtype = dtype) -> jax.Array:
+        return jnp.asarray(rng.standard_normal(shape).astype(np.float32) * scale, dtype=dt)
+
+    z0 = mk((n, n, c), 0.2)
+    mask = jnp.ones((n, n), dtype=jnp.float32)
+    table = mk((8, n, c), 0.1)
+    starts = jnp.asarray([0, 2, 4], dtype=jnp.int32)
+    w_tm = (
+        jnp.ones((3, c), jnp.float32),
+        jnp.zeros((3, c), jnp.float32),
+        mk((3, 2 * c, c)),
+        mk((3, 2 * c, c)),
+        jnp.ones((3, c), jnp.float32),
+        jnp.zeros((3, c), jnp.float32),
+        mk((3, c, c)),
+        mk((3, c, c)),
+    )
+    w_sw = (
+        jnp.ones((3, c), jnp.float32),
+        jnp.zeros((3, c), jnp.float32),
+        mk((3, 2 * 2 * c, c)),
+        mk((3, c, 2 * c)),
+    )
+    w_qkv = mk((3, 3 * h * d, c))
+    w_bias = mk((3, h, c))
+
+    def layer_norm(x: jax.Array, w: jax.Array, b: jax.Array) -> jax.Array:
+        xf = x.astype(jnp.float32)
+        mean = xf.mean(axis=-1, keepdims=True)
+        centered = xf - mean
+        var = jnp.mean(jnp.square(centered), axis=-1, keepdims=True)
+        return (centered * jax.lax.rsqrt(var + 1e-5) * w + b).astype(x.dtype)
+
+    def stage(z, m, tbl, idxs, tm, sw, qkv_w, bias_w):
+        def step(carry, xs):
+            idx, nw1, nb1, wp1, wg1, nw2, nb2, wp2, wg2, snw, snb, w12, w3, wqkv, wb = xs
+            sl = jax.lax.dynamic_slice_in_dim(tbl, idx, 2, axis=0).mean(axis=0)
+            carry = carry + sl[None, :, :]
+            carry = carry + cueq.triangle_multiplicative_update(
+                carry,
+                direction="outgoing",
+                mask=m,
+                norm_in_weight=nw1,
+                norm_in_bias=nb1,
+                p_in_weight=wp1,
+                g_in_weight=wg1,
+                norm_out_weight=nw2,
+                norm_out_bias=nb2,
+                p_out_weight=wp2,
+                g_out_weight=wg2,
+            )
+            normed = layer_norm(carry, nw1, nb1)
+            qkv = jnp.einsum("ijc,dc->ijd", normed, wqkv).reshape(n, n, 3, h, d)
+            bias = jnp.einsum("ijc,hc->hij", normed, wb)[None, None].astype(jnp.float32)
+            attn, _, _ = cueq.triangle_attention(
+                qkv[:, :, 0][None],
+                qkv[:, :, 1][None],
+                qkv[:, :, 2][None],
+                bias=bias,
+                mask=m.astype(jnp.bool_).reshape(1, n, 1, 1, n),
+                scale=d**-0.5,
+                layout="BNSHD",
+            )
+            carry = carry + attn.reshape(n, n, h * d).astype(carry.dtype)
+            carry = cueq.swiglu_transition(carry, snw, snb, w12, w3, residual=True, matmul_dtype=dtype)
+            return carry, None
+
+        out, _ = jax.lax.scan(step, z, (idxs, *tm, *sw, qkv_w, bias_w))
+        return out
+
+    args = (z0, mask, table, starts, w_tm, w_sw, w_qkv, w_bias)
+    exe = _mlx.compile_stage(stage, args)
+    # Warm up once (kernel compilation / constant upload).
+    warm = exe(*args)
+    assert np.isfinite(np.asarray(warm, np.float32)).all()
+
+    sync_calls = 0
+    eval_calls = 0
+    orig_sync = mx.synchronize
+    orig_eval = mx.eval
+
+    def counting_sync(*a, **kw):
+        nonlocal sync_calls
+        sync_calls += 1
+        return orig_sync(*a, **kw)
+
+    def counting_eval(*a, **kw):
+        nonlocal eval_calls
+        eval_calls += 1
+        return orig_eval(*a, **kw)
+
+    monkeypatch.setattr(mx, "synchronize", counting_sync)
+    monkeypatch.setattr(mx, "eval", counting_eval)
+    out = exe(*args)
+    assert np.isfinite(np.asarray(out, np.float32)).all()
+    assert sync_calls == 0
+    # Only the single final output materialization at stage exit may call mx.eval.
+    assert eval_calls <= 1

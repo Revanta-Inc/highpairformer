@@ -21,6 +21,9 @@ from highpairformer.jax import _runtime
 __all__ = [
     "Precision",
     "biased_attention",
+    "supports_swiglu",
+    "supports_triangle_attention",
+    "supports_trimul",
     "swiglu_transition",
     "triangle_attention",
     "triangle_multiplicative_update",
@@ -47,6 +50,76 @@ def _layer_norm(x: jax.Array, w: jax.Array, b: jax.Array, eps: float) -> jax.Arr
 def _linear(x: jax.Array, w: jax.Array, b: jax.Array | None, precision: Any) -> jax.Array:
     y = jnp.einsum("...i,oi->...o", x, w.astype(x.dtype), precision=precision, preferred_element_type=jnp.float32)
     return y if b is None else y + b.astype(jnp.float32)
+
+
+def supports_trimul(
+    x: jax.Array,
+    *,
+    c_hidden: int | None = None,
+    has_bias: bool = False,
+    fast_variance: bool = False,
+) -> bool:
+    """Whether the active highpairformer backend has a fused triangle-multiplication kernel for ``x``."""
+    c_z = int(x.shape[-1])
+    c_h = c_z if c_hidden is None else int(c_hidden)
+    backend = _runtime.active_kernel_backend()
+    if backend is not None:
+        fn = getattr(backend, "supports_trimul", None)
+        if callable(fn):
+            return bool(fn(x, c_hidden=c_h, has_bias=has_bias, fast_variance=fast_variance))
+        return c_z == c_h and c_z % 32 == 0
+    if _runtime.active_backend() == "mlx":
+        return (
+            not has_bias
+            and not fast_variance
+            and x.ndim == 3
+            and x.shape[0] == x.shape[1]
+            and c_z == c_h
+            and c_z % 64 == 0
+            and c_z <= 512
+            and jnp.dtype(x.dtype) in (jnp.float16, jnp.bfloat16, jnp.float32)
+        )
+    return False
+
+
+def supports_triangle_attention(
+    dtype: Any,
+    head_dim: int,
+    *,
+    ndim: int = 3,
+    square: bool = True,
+    masked: bool = False,
+    inf: float = 1e9,
+) -> bool:
+    """Whether the active highpairformer backend has a fused triangle-attention kernel for this call."""
+    backend = _runtime.active_kernel_backend()
+    if backend is not None:
+        fn = getattr(backend, "supports_triangle_attention", None)
+        return True if fn is None else bool(fn(dtype, head_dim))
+    if _runtime.active_backend() == "mlx":
+        return (
+            ndim == 3
+            and square
+            and (not masked or inf == 1e9)
+            and 0 < head_dim <= 128
+            and jnp.dtype(dtype) in (jnp.float16, jnp.bfloat16, jnp.float32)
+        )
+    return False
+
+
+def supports_swiglu(dtype: Any, channels: int, w12: jax.Array, w3: jax.Array) -> bool:
+    """Whether the active highpairformer backend has a fused SwiGLU transition kernel for this call."""
+    backend = _runtime.active_kernel_backend()
+    if backend is not None:
+        fn = getattr(backend, "swiglu_bf16_supported", None)
+        if fn is None or channels > 512:
+            return False
+        return bool(fn(channels, w12, w3, matmul_dtype=dtype))
+    if _runtime.active_backend() == "mlx":
+        from highpairformer.jax import _mlx
+
+        return _mlx.supports_swiglu(dtype, channels, w12, w3)
+    return False
 
 
 def _trimul_reference(
