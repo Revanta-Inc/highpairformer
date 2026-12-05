@@ -4,7 +4,7 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 .ty_cache/
-.env
+.env*
 bench.jsonl
 /.benchmarks/
 dist/

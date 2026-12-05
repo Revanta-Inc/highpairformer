@@ -8,6 +8,7 @@ import mlx.core as mx
 
 from highpairformer.kernels.metal._attention import AttentionTile, simd_attention_tile
 from highpairformer.kernels.metal._shaders import ATTENTION as _ATTENTION
+from highpairformer.kernels.metal._shaders import ATTENTION_D32_16Q as _ATTENTION_D32_16Q
 from highpairformer.mlx import _metal, _tensorops
 from highpairformer.mlx._metal import Unavailable, use_metal, with_transforms
 
@@ -22,6 +23,18 @@ def _attention_kernel(*, stats: bool = True) -> Callable:
         output_names=["out", "lse", "amax"] if stats else ["out"],
         header=("" if stats else "#define HPF_OUTPUT_ONLY 1\n") + "#include <metal_simdgroup_matrix>\n",
         source=_ATTENTION,
+    )
+    return cast(Callable, kernel)
+
+
+@cache
+def _attention_d32_16q_kernel(*, stats: bool = True) -> Callable:
+    kernel = mx.fast.metal_kernel(
+        name="hpf_triangle_attention_d32_16q" if stats else "hpf_biased_attention_d32_16q",
+        input_names=["q", "k", "v", "bias", "keep", "scale"],
+        output_names=["out", "lse", "amax"] if stats else ["out"],
+        header=("" if stats else "#define HPF_OUTPUT_ONLY 1\n") + "#include <metal_simdgroup_matrix>\n",
+        source=_ATTENTION_D32_16Q,
     )
     return cast(Callable, kernel)
 
@@ -56,6 +69,26 @@ def _simd_forward(
 ) -> list[mx.array]:
     batch, rows = q.shape[:2]
     sq, heads = (q.shape[2], q.shape[3]) if sequence_major else (q.shape[3], q.shape[2])
+    sk = k.shape[2] if sequence_major else k.shape[3]
+    if tile is None and q.shape[-1] == 32:
+        caps = _metal.gpu_capabilities()
+        reg_q = caps.generation is not None and not caps.dynamic_caching
+        full_tiles = sq % 64 == 0 and sk % 16 == 0
+        shape = (batch, rows, heads, sq, 1)
+        return _attention_d32_16q_kernel(stats=stats)(
+            inputs=[q, k, v, bias, keep, scale],
+            template=[
+                ("T", q.dtype),
+                ("SequenceMajor", sequence_major),
+                ("HasMask", has_mask),
+                ("RegisterQ", reg_q),
+                ("FullTiles", full_tiles),
+            ],
+            grid=(128 * ((sq + 63) // 64), batch * rows, heads),
+            threadgroup=(128, 1, 1),
+            output_shapes=[q.shape, shape, shape] if stats else [q.shape],
+            output_dtypes=[q.dtype, mx.float32, mx.float32] if stats else [q.dtype],
+        )
     if tile is None:
         tile = _attention_tile(q.shape[-1], q.dtype, sq, tensorops=False, stats=stats)
     bq = tile.queries_per_threadgroup

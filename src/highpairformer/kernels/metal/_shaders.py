@@ -168,95 +168,93 @@ TRIMUL_BMM_FP16_TO_FP32 = """
     const uint tid = thread_index_in_threadgroup;
     const uint sg = simdgroup_index_in_threadgroup;
     const uint ch = threadgroup_position_in_grid.z;
-    const uint tg_r = threadgroup_position_in_grid.y * 32;
-    const uint tg_c = threadgroup_position_in_grid.x * 32;
+    const uint tg_r = threadgroup_position_in_grid.y * 64;
+    const uint tg_c = threadgroup_position_in_grid.x * 64;
     const uint N = packed_shape[1];
     const uint C_HALF = packed_shape[0] / 2;
-    const uint sg_r = (sg / 2) * 16;
-    const uint sg_c = (sg % 2) * 16;
+    const uint sg_r = (sg / 2) * 32;
+    const uint sg_c = (sg % 2) * 32;
     const device T* A = packed + ch * N * N;
     const device T* B = packed + (C_HALF + ch) * N * N;
     device float* O = out + ch * N * N;
 
-    union Smem {
-        T ab[2][32 * 40];
-        float os[32 * 32];
-    };
-    threadgroup Smem smem;
-    threadgroup T* As = smem.ab[0];
-    threadgroup T* Bs = smem.ab[1];
+    constexpr uint BK = 32;
+    constexpr uint PITCH = Outgoing ? (BK + 8) : (64 + 8);
+    constexpr uint SMEM_ELEMS = Outgoing ? (64 * PITCH) : (BK * PITCH);
+    threadgroup T As[SMEM_ELEMS];
+    threadgroup T Bs[SMEM_ELEMS];
 
-    simdgroup_matrix<float, 8, 8> acc[2][2];
-    acc[0][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    acc[0][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    acc[1][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    acc[1][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc[4][4];
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 4; ++i)
+        #pragma clang loop unroll(full)
+        for (int j = 0; j < 4; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
-    const bool full_r = (tg_r + 32 <= N);
-    const bool full_c = (tg_c + 32 <= N);
+    const bool full_r = (tg_r + 64 <= N);
+    const bool full_c = (tg_c + 64 <= N);
     const bool n_div4 = ((N & 3) == 0);
 
-    for (uint k = 0; k < N; k += 32) {
-        const bool full_k = (k + 32 <= N);
+    for (uint k = 0; k < N; k += BK) {
+        const bool full_k = (k + BK <= N);
         if (Outgoing && full_r && full_c && full_k && n_div4) {
-            // Fast vectorized 16-bit vec<T, 4> loads (1024 elems = 256 vec4 -> 128 threads x 2).
             #pragma clang loop unroll(full)
-            for (uint t = 0; t < 2; ++t) {
+            for (uint t = 0; t < 4; ++t) {
                 uint idx = (tid + t * 128) * 4;
-                uint r = idx / 32, c = idx % 32;
-                *reinterpret_cast<threadgroup vec<T, 4>*>(As + r * 40 + c) =
+                uint r = idx / BK, c = idx % BK;
+                *reinterpret_cast<threadgroup vec<T, 4>*>(As + r * PITCH + c) =
                     *reinterpret_cast<const device vec<T, 4>*>(A + (tg_r + r) * N + k + c);
-                *reinterpret_cast<threadgroup vec<T, 4>*>(Bs + r * 40 + c) =
+                *reinterpret_cast<threadgroup vec<T, 4>*>(Bs + r * PITCH + c) =
                     *reinterpret_cast<const device vec<T, 4>*>(B + (tg_c + r) * N + k + c);
             }
         } else if (!Outgoing && full_r && full_c && full_k && n_div4) {
-            // Incoming: load A[k+r, tg_r+c] coalesced into As_t, B[k+r, tg_c+c] coalesced into Bs!
             #pragma clang loop unroll(full)
-            for (uint t = 0; t < 2; ++t) {
+            for (uint t = 0; t < 4; ++t) {
                 uint idx = (tid + t * 128) * 4;
-                uint r = idx / 32, c = idx % 32;
-                *reinterpret_cast<threadgroup vec<T, 4>*>(As + r * 40 + c) =
+                uint r = idx / 64, c = idx % 64;
+                *reinterpret_cast<threadgroup vec<T, 4>*>(As + r * PITCH + c) =
                     *reinterpret_cast<const device vec<T, 4>*>(A + (k + r) * N + tg_r + c);
-                *reinterpret_cast<threadgroup vec<T, 4>*>(Bs + r * 40 + c) =
+                *reinterpret_cast<threadgroup vec<T, 4>*>(Bs + r * PITCH + c) =
                     *reinterpret_cast<const device vec<T, 4>*>(B + (k + r) * N + tg_c + c);
             }
         } else {
             #pragma clang loop unroll(full)
-            for (uint t = 0; t < 8; ++t) {
+            for (uint t = 0; t < 16; ++t) {
                 uint idx = tid + t * 128;
-                uint r = idx / 32, c = idx % 32;
                 if constexpr (Outgoing) {
+                    uint r = idx / BK, c = idx % BK;
                     uint ar = tg_r + r, ac = k + c;
-                    As[r * 40 + c] = (ar < N && ac < N) ? A[ar * N + ac] : T(0);
+                    As[r * PITCH + c] = (ar < N && ac < N) ? A[ar * N + ac] : T(0);
                     uint br = tg_c + r, bc = k + c;
-                    Bs[r * 40 + c] = (br < N && bc < N) ? B[br * N + bc] : T(0);
+                    Bs[r * PITCH + c] = (br < N && bc < N) ? B[br * N + bc] : T(0);
                 } else {
+                    uint r = idx / 64, c = idx % 64;
                     uint ar = k + r, ac = tg_r + c;
-                    As[r * 40 + c] = (ar < N && ac < N) ? A[ar * N + ac] : T(0);
+                    As[r * PITCH + c] = (ar < N && ac < N) ? A[ar * N + ac] : T(0);
                     uint br = k + r, bc = tg_c + c;
-                    Bs[r * 40 + c] = (br < N && bc < N) ? B[br * N + bc] : T(0);
+                    Bs[r * PITCH + c] = (br < N && bc < N) ? B[br * N + bc] : T(0);
                 }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         #pragma clang loop unroll(full)
-        for (uint kk = 0; kk < 32; kk += 8) {
-            simdgroup_matrix<T, 8, 8> a_m[2], b_m[2];
-            if constexpr (Outgoing) {
-                simdgroup_load(a_m[0], As + (sg_r + 0) * 40 + kk, 40);
-                simdgroup_load(a_m[1], As + (sg_r + 8) * 40 + kk, 40);
-                simdgroup_load(b_m[0], Bs + (sg_c + 0) * 40 + kk, 40, ulong2(0), true);
-                simdgroup_load(b_m[1], Bs + (sg_c + 8) * 40 + kk, 40, ulong2(0), true);
-            } else {
-                simdgroup_load(a_m[0], As + kk * 40 + (sg_r + 0), 40, ulong2(0), true);
-                simdgroup_load(a_m[1], As + kk * 40 + (sg_r + 8), 40, ulong2(0), true);
-                simdgroup_load(b_m[0], Bs + kk * 40 + (sg_c + 0), 40);
-                simdgroup_load(b_m[1], Bs + kk * 40 + (sg_c + 8), 40);
+        for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_matrix<T, 8, 8> a_m[4], b_m[4];
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) {
+                if constexpr (Outgoing) {
+                    simdgroup_load(a_m[i], As + (sg_r + i * 8) * PITCH + kk, PITCH);
+                    simdgroup_load(b_m[i], Bs + (sg_c + i * 8) * PITCH + kk, PITCH, ulong2(0), true);
+                } else {
+                    simdgroup_load(a_m[i], As + kk * PITCH + (sg_r + i * 8), PITCH, ulong2(0), true);
+                    simdgroup_load(b_m[i], Bs + kk * PITCH + (sg_c + i * 8), PITCH);
+                }
             }
             #pragma clang loop unroll(full)
-            for (int i = 0; i < 2; ++i)
-                for (int j = 0; j < 2; ++j)
+            for (int i = 0; i < 4; ++i)
+                #pragma clang loop unroll(full)
+                for (int j = 0; j < 4; ++j)
                     simdgroup_multiply_accumulate(acc[i][j], a_m[i], b_m[j], acc[i][j]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -264,22 +262,28 @@ TRIMUL_BMM_FP16_TO_FP32 = """
 
     if (full_r && full_c) {
         #pragma clang loop unroll(full)
-        for (int i = 0; i < 2; ++i)
-            for (int j = 0; j < 2; ++j)
+        for (int i = 0; i < 4; ++i)
+            #pragma clang loop unroll(full)
+            for (int j = 0; j < 4; ++j)
                 simdgroup_store(acc[i][j], O + (tg_r + sg_r + i * 8) * N + tg_c + sg_c + j * 8, N);
     } else {
-        threadgroup float* Os = smem.os;
+        threadgroup float* scratch = reinterpret_cast<threadgroup float*>(As) + sg * 64;
         #pragma clang loop unroll(full)
-        for (int i = 0; i < 2; ++i)
-            for (int j = 0; j < 2; ++j)
-                simdgroup_store(acc[i][j], Os + (sg_r + i * 8) * 32 + sg_c + j * 8, 32);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        #pragma clang loop unroll(full)
-        for (uint t = 0; t < 8; ++t) {
-            uint idx = tid + t * 128;
-            uint r = idx / 32, c = idx % 32;
-            uint gr = tg_r + r, gc = tg_c + c;
-            if (gr < N && gc < N) O[gr * N + gc] = Os[idx];
+        for (int i = 0; i < 4; ++i) {
+            #pragma clang loop unroll(full)
+            for (int j = 0; j < 4; ++j) {
+                simdgroup_store(acc[i][j], scratch, 8);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                uint lane = tid & 31;
+                #pragma clang loop unroll(full)
+                for (uint t = 0; t < 2; ++t) {
+                    uint idx = lane + t * 32;
+                    uint gr = tg_r + sg_r + i * 8 + idx / 8;
+                    uint gc = tg_c + sg_c + j * 8 + idx % 8;
+                    if (gr < N && gc < N) O[gr * N + gc] = scratch[idx];
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
         }
     }
 """
@@ -964,10 +968,17 @@ ATTENTION = """
             for (uint i = 0; i < BK / 8; ++i) {
                 simdgroup_matrix<TileT, 8, 8> loaded;
                 simdgroup_load(loaded, values + i * 8 * pitch + d * 8, pitch);
-                simdgroup_float8x8 v_mat;
-                v_mat.thread_elements()[0] = float(loaded.thread_elements()[0]);
-                v_mat.thread_elements()[1] = float(loaded.thread_elements()[1]);
-                simdgroup_multiply_accumulate(numerator[d], dots[i], v_mat, numerator[d]);
+                if constexpr (is_same_v<TileT, half>) {
+                    simdgroup_matrix<half, 8, 8> p_mat;
+                    p_mat.thread_elements()[0] = half(dots[i].thread_elements()[0]);
+                    p_mat.thread_elements()[1] = half(dots[i].thread_elements()[1]);
+                    simdgroup_multiply_accumulate(numerator[d], p_mat, loaded, numerator[d]);
+                } else {
+                    simdgroup_float8x8 v_mat;
+                    v_mat.thread_elements()[0] = float(loaded.thread_elements()[0]);
+                    v_mat.thread_elements()[1] = float(loaded.thread_elements()[1]);
+                    simdgroup_multiply_accumulate(numerator[d], dots[i], v_mat, numerator[d]);
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -987,5 +998,229 @@ ATTENTION = """
             amax[index] = maximum;
         }
 #endif
+    }
+"""
+
+# High-throughput D=32 attention shader: 16 queries per simdgroup (4 SGs = 128 threads, BQ=64, BK=16).
+# Reuses every K and V simdgroup_load across 2 query rows, folds scale*log2(e) into Q registers,
+# uses float2 bias loads on full tiles, and computes online softmax with native hardware exp2.
+ATTENTION_D32_16Q = """
+    const uint lane = thread_index_in_simdgroup;
+    const uint simd = simdgroup_index_in_threadgroup;
+    const uint tid = thread_index_in_threadgroup;
+    const uint rows = q_shape[1];
+    const uint heads = q_shape[SequenceMajor ? 3 : 2];
+    const uint sq = q_shape[SequenceMajor ? 2 : 3];
+    const uint sk = k_shape[SequenceMajor ? 2 : 3];
+    const uint row = threadgroup_position_in_grid.y;
+    const uint head = threadgroup_position_in_grid.z;
+    const uint query = threadgroup_position_in_grid.x * 64;
+    const uint stride = SequenceMajor ? heads * 32 : 32;
+    const uint q_base = row * heads * sq * 32 + head * (SequenceMajor ? 32 : sq * 32);
+    const uint kv_base = row * heads * sk * 32 + head * (SequenceMajor ? 32 : sk * 32);
+    const uint bias_base = (row / rows * heads + head) * sq * sk;
+    const uint first = simd * 16;
+
+    const uint s0 = query + first + (((lane >> 1) & 3) | ((lane >> 2) & 4));
+    const uint s1 = s0 + 8;
+    const uint col = ((lane & 8) >> 1) + ((lane & 1) << 1);
+    constexpr float LOG2E = 1.4426950408889634f;
+    constexpr float LN2 = 0.6931471805599453f;
+    const float sc_log2 = scale * LOG2E;
+
+    using TileT = conditional_t<RegisterQ && !is_same_v<T, half>, float, T>;
+    constexpr uint PITCH = 32 + 8;
+    alignas(16) threadgroup TileT keys[16 * PITCH], values[16 * PITCH];
+    simdgroup_matrix<TileT, 8, 8> q_reg[2][4];
+    #pragma clang loop unroll(full)
+    for (uint d = 0; d < 4; ++d) {
+        uint off0 = q_base + s0 * stride + d * 8 + col;
+        uint off1 = q_base + s1 * stride + d * 8 + col;
+        if constexpr (FullTiles) {
+            q_reg[0][d].thread_elements()[0] = TileT(float(q[off0]) * sc_log2);
+            q_reg[0][d].thread_elements()[1] = TileT(float(q[off0 + 1]) * sc_log2);
+            q_reg[1][d].thread_elements()[0] = TileT(float(q[off1]) * sc_log2);
+            q_reg[1][d].thread_elements()[1] = TileT(float(q[off1 + 1]) * sc_log2);
+        } else {
+            q_reg[0][d].thread_elements()[0] = s0 < sq ? TileT(float(q[off0]) * sc_log2) : TileT(0);
+            q_reg[0][d].thread_elements()[1] = s0 < sq ? TileT(float(q[off0 + 1]) * sc_log2) : TileT(0);
+            q_reg[1][d].thread_elements()[0] = s1 < sq ? TileT(float(q[off1]) * sc_log2) : TileT(0);
+            q_reg[1][d].thread_elements()[1] = s1 < sq ? TileT(float(q[off1 + 1]) * sc_log2) : TileT(0);
+        }
+    }
+
+    float max0 = -INFINITY, max1 = -INFINITY;
+    float tot0 = 0.0f, tot1 = 0.0f;
+    simdgroup_float8x8 num[2][4];
+    #pragma clang loop unroll(full)
+    for (uint qm = 0; qm < 2; ++qm)
+        #pragma clang loop unroll(full)
+        for (uint d = 0; d < 4; ++d)
+            num[qm][d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint block = 0; block < sk; block += 16) {
+        {
+            uint r = tid >> 3, d = (tid & 7) << 2;
+            uint off = kv_base + (block + r) * stride + d;
+            using Quad = vec<TileT, 4>;
+            Quad kv(0), vv(0);
+            if (FullTiles || block + r < sk) {
+                if constexpr (is_same_v<T, TileT>) {
+                    kv = *reinterpret_cast<const device Quad*>(k + off);
+                    vv = *reinterpret_cast<const device Quad*>(v + off);
+                } else {
+                    kv = Quad(k[off], k[off + 1], k[off + 2], k[off + 3]);
+                    vv = Quad(v[off], v[off + 1], v[off + 2], v[off + 3]);
+                }
+            }
+            *reinterpret_cast<threadgroup Quad*>(keys + r * PITCH + d) = kv;
+            *reinterpret_cast<threadgroup Quad*>(values + r * PITCH + d) = vv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 dots[2][2];
+        #pragma clang loop unroll(full)
+        for (uint qm = 0; qm < 2; ++qm)
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 2; ++i)
+                dots[qm][i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+        #pragma clang loop unroll(full)
+        for (uint d = 0; d < 4; ++d) {
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 2; ++i) {
+                simdgroup_matrix<TileT, 8, 8> km;
+                simdgroup_load(km, keys + i * 8 * PITCH + d * 8, PITCH, ulong2(0), true);
+                simdgroup_multiply_accumulate(dots[0][i], q_reg[0][d], km, dots[0][i]);
+                simdgroup_multiply_accumulate(dots[1][i], q_reg[1][d], km, dots[1][i]);
+            }
+        }
+
+        float lmax0 = -INFINITY, lmax1 = -INFINITY;
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 2; ++i) {
+            uint key = block + i * 8 + col;
+            if constexpr (FullTiles) {
+                bool m0 = HasMask && !keep[row * sk + key];
+                bool m1 = HasMask && !keep[row * sk + key + 1];
+                float2 b0 = *reinterpret_cast<const device float2*>(bias + bias_base + s0 * sk + key);
+                float2 b1 = *reinterpret_cast<const device float2*>(bias + bias_base + s1 * sk + key);
+                float l00 = m0 ? -1e9f * LOG2E : fma(b0.x, LOG2E, dots[0][i].thread_elements()[0]);
+                float l01 = m1 ? -1e9f * LOG2E : fma(b0.y, LOG2E, dots[0][i].thread_elements()[1]);
+                float l10 = m0 ? -1e9f * LOG2E : fma(b1.x, LOG2E, dots[1][i].thread_elements()[0]);
+                float l11 = m1 ? -1e9f * LOG2E : fma(b1.y, LOG2E, dots[1][i].thread_elements()[1]);
+                dots[0][i].thread_elements()[0] = l00;
+                dots[0][i].thread_elements()[1] = l01;
+                dots[1][i].thread_elements()[0] = l10;
+                dots[1][i].thread_elements()[1] = l11;
+                lmax0 = max(lmax0, max(l00, l01));
+                lmax1 = max(lmax1, max(l10, l11));
+            } else {
+                bool m0 = HasMask && key < sk && !keep[row * sk + key];
+                bool m1 = HasMask && key + 1 < sk && !keep[row * sk + key + 1];
+                uint bo0 = bias_base + s0 * sk + key;
+                uint bo1 = bias_base + s1 * sk + key;
+                float l00 = (s0 < sq && key < sk)
+                    ? (m0 ? -1e9f * LOG2E : fma(bias[bo0], LOG2E, dots[0][i].thread_elements()[0]))
+                    : -INFINITY;
+                float l01 = (s0 < sq && key + 1 < sk)
+                    ? (m1 ? -1e9f * LOG2E : fma(bias[bo0 + 1], LOG2E, dots[0][i].thread_elements()[1]))
+                    : -INFINITY;
+                float l10 = (s1 < sq && key < sk)
+                    ? (m0 ? -1e9f * LOG2E : fma(bias[bo1], LOG2E, dots[1][i].thread_elements()[0]))
+                    : -INFINITY;
+                float l11 = (s1 < sq && key + 1 < sk)
+                    ? (m1 ? -1e9f * LOG2E : fma(bias[bo1 + 1], LOG2E, dots[1][i].thread_elements()[1]))
+                    : -INFINITY;
+                dots[0][i].thread_elements()[0] = l00;
+                dots[0][i].thread_elements()[1] = l01;
+                dots[1][i].thread_elements()[0] = l10;
+                dots[1][i].thread_elements()[1] = l11;
+                lmax0 = max(lmax0, max(l00, l01));
+                lmax1 = max(lmax1, max(l10, l11));
+            }
+        }
+        lmax0 = max(lmax0, simd_shuffle_xor(lmax0, ushort(1)));
+        lmax0 = max(lmax0, simd_shuffle_xor(lmax0, ushort(8)));
+        lmax1 = max(lmax1, simd_shuffle_xor(lmax1, ushort(1)));
+        lmax1 = max(lmax1, simd_shuffle_xor(lmax1, ushort(8)));
+        float nmax0 = max(max0, lmax0), nmax1 = max(max1, lmax1);
+        float resc0 = max0 == -INFINITY ? 0.0f : metal::fast::exp2(max0 - nmax0);
+        float resc1 = max1 == -INFINITY ? 0.0f : metal::fast::exp2(max1 - nmax1);
+        float lsum0 = 0.0f, lsum1 = 0.0f;
+        simdgroup_matrix<TileT, 8, 8> p_m[2][2];
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 2; ++i) {
+            float w00 = nmax0 == -INFINITY ? 0.0f : metal::fast::exp2(dots[0][i].thread_elements()[0] - nmax0);
+            float w01 = nmax0 == -INFINITY ? 0.0f : metal::fast::exp2(dots[0][i].thread_elements()[1] - nmax0);
+            float w10 = nmax1 == -INFINITY ? 0.0f : metal::fast::exp2(dots[1][i].thread_elements()[0] - nmax1);
+            float w11 = nmax1 == -INFINITY ? 0.0f : metal::fast::exp2(dots[1][i].thread_elements()[1] - nmax1);
+            p_m[0][i].thread_elements()[0] = TileT(w00);
+            p_m[0][i].thread_elements()[1] = TileT(w01);
+            p_m[1][i].thread_elements()[0] = TileT(w10);
+            p_m[1][i].thread_elements()[1] = TileT(w11);
+            lsum0 += w00 + w01;
+            lsum1 += w10 + w11;
+        }
+        lsum0 += simd_shuffle_xor(lsum0, ushort(1));
+        lsum0 += simd_shuffle_xor(lsum0, ushort(8));
+        lsum1 += simd_shuffle_xor(lsum1, ushort(1));
+        lsum1 += simd_shuffle_xor(lsum1, ushort(8));
+        tot0 = resc0 * tot0 + lsum0;
+        tot1 = resc1 * tot1 + lsum1;
+        max0 = nmax0;
+        max1 = nmax1;
+
+        #pragma clang loop unroll(full)
+        for (uint d = 0; d < 4; ++d) {
+            num[0][d].thread_elements()[0] *= resc0;
+            num[0][d].thread_elements()[1] *= resc0;
+            num[1][d].thread_elements()[0] *= resc1;
+            num[1][d].thread_elements()[1] *= resc1;
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 2; ++i) {
+                simdgroup_matrix<TileT, 8, 8> vm;
+                simdgroup_load(vm, values + i * 8 * PITCH + d * 8, PITCH);
+                if constexpr (is_same_v<TileT, float> || is_same_v<TileT, half>) {
+                    simdgroup_multiply_accumulate(num[0][d], p_m[0][i], vm, num[0][d]);
+                    simdgroup_multiply_accumulate(num[1][d], p_m[1][i], vm, num[1][d]);
+                } else {
+                    simdgroup_float8x8 vf, p0f, p1f;
+                    vf.thread_elements()[0] = float(vm.thread_elements()[0]);
+                    vf.thread_elements()[1] = float(vm.thread_elements()[1]);
+                    p0f.thread_elements()[0] = float(p_m[0][i].thread_elements()[0]);
+                    p0f.thread_elements()[1] = float(p_m[0][i].thread_elements()[1]);
+                    p1f.thread_elements()[0] = float(p_m[1][i].thread_elements()[0]);
+                    p1f.thread_elements()[1] = float(p_m[1][i].thread_elements()[1]);
+                    simdgroup_multiply_accumulate(num[0][d], p0f, vf, num[0][d]);
+                    simdgroup_multiply_accumulate(num[1][d], p1f, vf, num[1][d]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint s_pair[2] = {s0, s1};
+    const float tot_pair[2] = {tot0, tot1};
+    const float max_pair[2] = {max0, max1};
+    #pragma clang loop unroll(full)
+    for (uint qm = 0; qm < 2; ++qm) {
+        uint sq_i = s_pair[qm];
+        if (FullTiles || sq_i < sq) {
+            float inv = 1.0f / tot_pair[qm];
+            #pragma clang loop unroll(full)
+            for (uint d = 0; d < 4; ++d) {
+                out[q_base + sq_i * stride + d * 8 + col] = T(num[qm][d].thread_elements()[0] * inv);
+                out[q_base + sq_i * stride + d * 8 + col + 1] = T(num[qm][d].thread_elements()[1] * inv);
+            }
+#ifndef HPF_OUTPUT_ONLY
+            if (col == 0) {
+                uint idx = (row * heads + head) * sq + sq_i;
+                float m = isnan(tot_pair[qm]) ? NAN : max_pair[qm] * LN2;
+                lse[idx] = tot_pair[qm] == 0.0f ? NAN : m + log(tot_pair[qm]);
+                amax[idx] = m;
+            }
+#endif
+        }
     }
 """

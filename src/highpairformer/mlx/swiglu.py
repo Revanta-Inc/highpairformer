@@ -253,9 +253,14 @@ def swiglu_transition(
             if fuse_res:
                 return out_h.reshape(shape)
             return (_residual(x, out_h, update) if residual else out_h).reshape(shape)
-        norm = normalize(False, out_dtype=comp)
-        args = (x.reshape(1, rows, channels), norm_weight, norm_bias, mx.array(eps, mx.float32))
-        normalized = norm(*args) if update is None else norm(*args, update.reshape(1, rows, channels))
+        if stream_dtype == comp and comp in (mx.float16, mx.bfloat16) and channels % 32 == 0 and channels <= 1024:
+            from highpairformer.mlx.trimul import ln_half
+
+            normalized = ln_half(x, norm_weight, norm_bias, mx.array([eps], mx.float32), update=update)
+        else:
+            norm = normalize(False, out_dtype=comp)
+            args = (x.reshape(1, rows, channels), norm_weight, norm_bias, mx.array(eps, mx.float32))
+            normalized = norm(*args) if update is None else norm(*args, update.reshape(1, rows, channels))
         gate = _gate()
     else:
         stream = x if update is None else x + update
@@ -273,5 +278,7 @@ def swiglu_transition(
         gated = _silu_mul(norm_2d @ w1.T, norm_2d @ w2.T)
     else:
         gated = gate(norm_2d @ w12_c.T)
+    if residual and update is None and stream_dtype == comp:
+        return mx.addmm(x, gated, w3_c.T).reshape(shape)
     out = gated @ w3_c.T
     return (_residual(x, out, update) if residual else out).reshape(shape)
