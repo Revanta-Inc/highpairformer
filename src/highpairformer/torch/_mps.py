@@ -400,7 +400,7 @@ def mps_fused_fp16_trimul_forward(
     mixed = torch.empty((c, n, n), device=dev, dtype=torch.float32)
     _compile_trimul_bmm(outgoing)(
         packed, mixed, 2 * c, n,
-        threads=(128 * ((n + 31) // 32), (n + 31) // 32, c),
+        threads=(128 * ((n + 63) // 64), (n + 63) // 64, c),
         group_size=(128, 1, 1),
     )
 

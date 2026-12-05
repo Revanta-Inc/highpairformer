@@ -5,7 +5,7 @@ Runs an extensive grid of real-world biomolecular pairformer shapes (Boltz-2,
 AlphaFold3, ESMFold2, and Protenix-v2 templates, trunks, and diffusion layers),
 collects sanitized Apple Silicon hardware metadata via ``system_profiler``,
 warns when macOS Low Power Mode is enabled, and publishes results to
-``https://bench.revanta.xyz/v1/highpairformer``.
+``https://bench.revanta.bio/v1/highpairformer``.
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, NotRequired, TypedDict, cast
 
-DEFAULT_ENDPOINT = "https://bench.revanta.xyz/v1/highpairformer"
+DEFAULT_ENDPOINT = "https://bench.revanta.bio/v1/highpairformer"
 SCHEMA_VERSION = 1
 MLX_DTYPES = {"fp32": "float32", "fp16": "float16", "bf16": "bfloat16"}
 DEFAULT_DTYPES = ("fp32", "fp16")

@@ -155,7 +155,7 @@ def test_publish_benchmark_posts_jsonl(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     resp = benchmark.publish_benchmark(payload)
     assert resp["id"] == "b-01hxyz00000000000000000000"
-    assert captured["url"] == "https://bench.revanta.xyz/v1/highpairformer"
+    assert captured["url"] == "https://bench.revanta.bio/v1/highpairformer"
     assert captured["method"] == "POST"
     assert captured["headers"]["content-encoding"] == "zstd"
     assert captured["headers"]["content-type"] == "application/x-ndjson"
@@ -194,9 +194,7 @@ def test_d64_fp32_simd_dispatch() -> None:
             tile = simd_attention_tile(32, dtype, 256, stats=stats, register_q=False)
             assert (tile.queries_per_threadgroup, tile.keys_per_tile) == (64, 32)
             reg_tile = simd_attention_tile(32, dtype, 256, stats=stats, register_q=True)
-            assert (reg_tile.queries_per_threadgroup, reg_tile.keys_per_tile) == (
-                (32, 16) if dtype == "half" else (64, 32)
-            )
+            assert (reg_tile.queries_per_threadgroup, reg_tile.keys_per_tile) == (64, 32)
 
 
 def test_apple_gpu_capability_classification() -> None:

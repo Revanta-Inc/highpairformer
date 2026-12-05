@@ -547,7 +547,7 @@ def test_production_trimul_dispatch_matrix(monkeypatch: pytest.MonkeyPatch) -> N
             assert bf16_be != "metal_pack", f"unexpected FP32 fallback for {arch} bf16 c={c}"
             if caps.dynamic_caching:
                 assert bf16_be == "metal_fused_bf16"
-            elif c <= 256:
+            elif c < 256:
                 assert bf16_be == "metal_fused_project"
             else:
                 assert bf16_be == "metal_steel_bf16"

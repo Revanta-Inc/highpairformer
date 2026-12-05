@@ -21,7 +21,7 @@ class AttentionTile(NamedTuple):
 def simd_attention_tile(width: int, dtype: str, sq: int, *, stats: bool, register_q: bool = False) -> AttentionTile:
     dp = (width + 7) // 8 * 8
     if register_q:
-        bq, bk = (32, 16) if dtype == "half" else (64, 32)
+        bq, bk = 64, 32
     elif not stats and dp <= 48:
         bq, bk = (32, 16) if dtype == "bfloat" and dp > 32 else (64, 32)
     elif dp <= 32:

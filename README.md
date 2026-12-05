@@ -130,7 +130,7 @@ uvx --upgrade --from "highpairformer[mlx]" hpfbench
 | `--jsonl` | Stream `meta`, `result`, and `summary` records to stdout. |
 | `--output results.jsonl` | Stream the records to a file. |
 | `--dry-run` | Run the benchmark and print the full JSONL report locally. |
-| `--publish` | Upload the zstd-compressed JSONL report to `https://bench.revanta.xyz/v1/highpairformer`. Results stay local by default. |
+| `--publish` | Upload the report to `https://bench.revanta.bio/v1/highpairformer`. |
 
 The report strips serial numbers and raw UUIDs from `system_profiler` metadata. A deterministic scrypt hash identifies repeat submissions from the same Mac. The CLI warns when Low Power Mode is on.
 
