@@ -1064,6 +1064,13 @@ def test_mx_array_inputs_jit_filter_jit_and_value_and_grad(monkeypatch: pytest.M
     np.testing.assert_allclose(np.asarray(c1), [2.0], atol=1e-5)
     np.testing.assert_allclose(np.asarray(c2), [20.0], atol=1e-5)
 
+    # 5b. Batched PRNG key gather preserves trailing key data axis.
+    keys = jax.random.split(jax.random.key(0), 6)
+    idx = jnp.array([[0, 2], [5, 1]], dtype=jnp.int32)
+    gathered_mlx = hpf_jax.jit(lambda k, i: jax.vmap(jax.vmap(jax.random.uniform))(k[i]))(keys, idx)
+    gathered_ref = jax.jit(lambda k, i: jax.vmap(jax.vmap(jax.random.uniform))(k[i]))(keys, idx)
+    np.testing.assert_array_equal(np.asarray(gathered_mlx), np.asarray(gathered_ref))
+
     # 6. Fallback when HIGHPAIRFORMER_MLX=0 still succeeds by materializing mx.array leaves.
     monkeypatch.setenv("HIGHPAIRFORMER_MLX", "0")
     out_fb = lin(w_mx, b_mx, jnp.asarray(x_np))
