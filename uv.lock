@@ -93,6 +93,71 @@ nvtx = [
 ]
 
 [[package]]
+name = "cuequivariance"
+version = "0.14.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "networkx" },
+    { name = "numpy" },
+    { name = "opt-einsum" },
+    { name = "scipy" },
+    { name = "sympy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/98/21/029606168bceb0be7a98bc1b4aef327916c798e0385e2b9c2b53d432a12d/cuequivariance-0.14.0.tar.gz", hash = "sha256:67c59c01a9902b020ddf2cba7cd289d65ec7fa8435660ecc3bd46cee2016c20e", size = 223134, upload-time = "2026-11-25T03:49:58.521Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ff/31/b0ba8a4df9db06fc9c5d433878af562f4010170f2a701ccdffb220ae400e/cuequivariance-0.14.0-py3-none-any.whl", hash = "sha256:27ee361aabdbc3a91b67e6fa34840b018997c378e634ba7307bfa219e8fe974b", size = 252696, upload-time = "2026-11-25T03:49:57.471Z" },
+]
+
+[[package]]
+name = "cuequivariance-jax"
+version = "0.14.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "cuequivariance" },
+    { name = "einops" },
+    { name = "jax" },
+    { name = "packaging" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/16/0e/9338feed5cd32f05353d2bcf3f0d675ac908507cbd3187dca267a8ced3bd/cuequivariance_jax-0.14.0.tar.gz", hash = "sha256:c119634a3053165cc639626cb17550d40a9e6b05c6e4c752e3197684e6fdb74e", size = 219863, upload-time = "2026-11-25T03:50:01.221Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ce/4d/6c51ce073d3db52378d6b7b9d3d536458ff4a049b69922c51bbdbd8946ed/cuequivariance_jax-0.14.0-py3-none-any.whl", hash = "sha256:25a53a73990e715b0982f36161a7f4c2fce440da4bab1782b840b7afef1515ac", size = 209407, upload-time = "2026-11-25T03:50:00.132Z" },
+]
+
+[[package]]
+name = "cuequivariance-ops-cu13"
+version = "0.14.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "nvidia-cublas" },
+    { name = "nvidia-ml-py" },
+    { name = "platformdirs" },
+    { name = "tqdm" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/1d/59/7a9016f1db7e7be348ab2dde0f9babea6076689b37bbc41f3d2f503325f3/cuequivariance_ops_cu13-0.14.0-py3-none-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:ac5b0394d71200874667fa0273e3da3acdec2f019de9489c1fff1ba583ffe0d8", size = 50378129, upload-time = "2026-11-25T00:20:02.583Z" },
+]
+
+[[package]]
+name = "cuequivariance-ops-jax-cu13"
+version = "0.14.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "cuequivariance-ops-cu13" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/13/77/bfd021a5d47d96429275bde81190e69133ba78cbd0f2a51d521b116f8a39/cuequivariance_ops_jax_cu13-0.14.0-py3-none-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:0e968ddf791716acddf1f3e021718c558165557e3172e9e67e6366c1103e14d4", size = 168893, upload-time = "2026-11-25T00:20:07.879Z" },
+]
+
+[[package]]
+name = "einops"
+version = "0.8.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/2c/77/850bef8d72ffb9219f0b1aac23fbc1bf7d038ee6ea666f331fa273031aa2/einops-0.8.2.tar.gz", hash = "sha256:609da665570e5e265e27283aab09e7f279ade90c4f01bcfca111f3d3e13f2827", size = 56261, upload-time = "2026-01-26T04:13:17.638Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/2a/09/f8d8f8f31e4483c10a906437b4ce31bdf3d6d417b73fe33f1a8b59e34228/einops-0.8.2-py3-none-any.whl", hash = "sha256:54058201ac7087911181bfec4af6091bb59380360f069276601256a76af08193", size = 65638, upload-time = "2026-01-26T04:13:18.546Z" },
+]
+
+[[package]]
 name = "equinox"
 version = "0.13.8"
 source = { registry = "https://pypi.org/simple" }
@@ -135,6 +200,11 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+cuda = [
+    { name = "cuequivariance-jax", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+    { name = "cuequivariance-ops-jax-cu13", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+    { name = "triton", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+]
 equinox = [
     { name = "equinox" },
 ]
@@ -157,14 +227,17 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "cuequivariance-jax", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'cuda'", specifier = ">=0.14.0" },
+    { name = "cuequivariance-ops-jax-cu13", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'cuda'", specifier = ">=0.14.0" },
     { name = "equinox", marker = "extra == 'equinox'", specifier = ">=0.13" },
     { name = "jax", marker = "extra == 'jax'", specifier = ">=0.9" },
     { name = "mlx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'mlx'", specifier = ">=0.32.5" },
     { name = "numpy", specifier = ">=2.0" },
     { name = "torch", marker = "extra == 'torch'", specifier = ">=2.6" },
+    { name = "triton", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'cuda'", specifier = ">=3.6" },
     { name = "zstandard", marker = "python_full_version < '3.14'", specifier = ">=0.23" },
 ]
-provides-extras = ["mlx", "jax", "equinox", "torch"]
+provides-extras = ["mlx", "cuda", "jax", "equinox", "torch"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -667,6 +740,15 @@ wheels = [
 ]
 
 [[package]]
+name = "nvidia-ml-py"
+version = "13.615.71"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/fd/30/b25216758be3d3e2834825d8193609e2d71c770a8bd7984438c058c90268/nvidia_ml_py-13.615.71.tar.gz", hash = "sha256:bebe4e48f51b1dc75028c0815cb7bfa14a31a5bb80be70c9d980c6036953fc3d", size = 57485, upload-time = "2026-09-25T15:15:28.226Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/53/a1/1681dfa1c904d4e3e72e51b55a0ff012d50b766843ef832d584abe2113c6/nvidia_ml_py-13.615.71-py3-none-any.whl", hash = "sha256:959bf4adf6fe1308e4bd739e722236b0d1ec8392e2cefad33ff70c311380b9b6", size = 58132, upload-time = "2026-09-25T15:15:26.54Z" },
+]
+
+[[package]]
 name = "nvidia-nccl-cu13"
 version = "2.30.7"
 source = { registry = "https://pypi.org/simple" }
@@ -721,6 +803,15 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/c3/75/ffb1dc0ed12352139fb4ca0e3fde4325a23e3d0f3f40efe89717bc4f557b/packaging-26.4.tar.gz", hash = "sha256:c4b671c41ddb9bf26e543c37723610d28fb6bf7affc4da17cf048d419d2c062a", size = 355877, upload-time = "2026-11-23T21:44:11.152Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/ba/7b/5504f91c9c2733f693d7759e50ede5d27119d4da7e5836c46d3b5ff81d56/packaging-26.4-py3-none-any.whl", hash = "sha256:81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2", size = 140049, upload-time = "2026-11-23T21:44:09.531Z" },
+]
+
+[[package]]
+name = "platformdirs"
+version = "4.14.9"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/d6/96/549558270586699a271a18b1111482dc3fc39baa0ef61d183e230d2c961d/platformdirs-4.14.9.tar.gz", hash = "sha256:c6b188e03ffd4dfe1bf8c4bcb47cd94711af244a9852dbff60297bd753684d5d", size = 87729, upload-time = "2026-11-27T20:53:44.721Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/3b/e7/fc53dfd2f9469cce9be9c58385bdcdb5087e790c135c9dadd4cc8401bb3d/platformdirs-4.14.9-py3-none-any.whl", hash = "sha256:d0d3a23e7ff282cfa94b77f5a22b81030dcb68ba0430f90c74f4bd8d090782ea", size = 94272, upload-time = "2026-11-27T20:53:43.511Z" },
 ]
 
 [[package]]
@@ -919,6 +1010,18 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/22/6a/6425a3e8e3c9b251c1a1994295eaa2fbbb7211255e2b55f26d3eebae31ae/torch-2.15.0-cp315-cp315t-manylinux_2_28_aarch64.whl", hash = "sha256:ed708117f2f0162dbbd958dbd2654c16c99ad4c8ac14ccc4617dc76f029b8a8d", size = 482878055, upload-time = "2026-10-28T15:20:49.213Z" },
     { url = "https://files.pythonhosted.org/packages/7f/a8/dec4f9c0e4c1c9403294a62d5647fc5e46d23348bbd25f8ff143e57364cd/torch-2.15.0-cp315-cp315t-manylinux_2_28_x86_64.whl", hash = "sha256:9024cbf347dce95759bcde1411ef59b7cdb9ef0a846f4f24f356a17f8cf16f7d", size = 538397035, upload-time = "2026-10-28T15:21:05.11Z" },
     { url = "https://files.pythonhosted.org/packages/7b/64/1ad0107cec15706e4d972fcbfaa6b3da26734959109861a60902c922b50c/torch-2.15.0-cp315-cp315t-win_amd64.whl", hash = "sha256:c521a00891e92aba2f34717671c268acd0bde26444623efcceaeaf51c87b3b36", size = 127024483, upload-time = "2026-10-28T15:20:23.183Z" },
+]
+
+[[package]]
+name = "tqdm"
+version = "4.70.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "colorama", marker = "python_version < '0'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/0d/ea/b2a5bd54b28a324dae8211928b2d730b6547500342c7e6c6dea08bd0a485/tqdm-4.70.1.tar.gz", hash = "sha256:cefd0eca11b2a37a3aee776544d4f4ae913f02688135b5556b8788dfa474afc4", size = 171846, upload-time = "2026-09-11T07:25:16.601Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/a7/03/921a3d3c75785aca9ebfbfcabfbc3a1be12e2ab5265deb026d55a5a3f83e/tqdm-4.70.1-py3-none-any.whl", hash = "sha256:c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73", size = 80199, upload-time = "2026-09-11T07:25:14.599Z" },
 ]
 
 [[package]]

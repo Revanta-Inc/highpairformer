@@ -38,6 +38,11 @@ Issues = "https://github.com/Revanta-Inc/highpairformer/issues"
 mlx = [
     "mlx>=0.32.5; platform_system == 'Darwin' and platform_machine == 'arm64'",
 ]
+cuda = [
+    "cuequivariance-jax>=0.14.0; platform_system == 'Linux' and platform_machine == 'x86_64'",
+    "cuequivariance-ops-jax-cu13>=0.14.0; platform_system == 'Linux' and platform_machine == 'x86_64'",
+    "triton>=3.6; platform_system == 'Linux' and platform_machine == 'x86_64'",
+]
 jax = [
     "jax>=0.9",
 ]
@@ -69,7 +74,18 @@ select = ["E", "F", "I", "UP", "B", "C4", "SIM", "RUF"]
 root = ["./src"]
 
 [tool.ty.analysis]
-allowed-unresolved-imports = ["mlx.**", "jax.**", "equinox.**", "torch.**"]
+allowed-unresolved-imports = [
+    "mlx.**",
+    "jax.**",
+    "equinox.**",
+    "torch.**",
+    "cuequivariance_jax.**",
+    "cuequivariance_ops_jax.**",
+    "triton",
+    "triton.**",
+    "nvidia",
+    "nvidia.**",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

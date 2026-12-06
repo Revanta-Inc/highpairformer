@@ -8,8 +8,9 @@ The Metal kernels require an Apple Silicon Mac (M1 or later) and Python 3.12 or 
 
 | Model framework | Install with uv | How it runs |
 | --- | --- | --- |
-| JAX | `uv add "highpairformer[jax,mlx]"` | `highpairformer.jit` runs traced JAX computations on the GPU through MLX, using a standard CPU installation of JAX. |
-| JAX with Equinox | `uv add "highpairformer[jax,mlx,equinox]"` | Adds `highpairformer.filter_jit` support for Equinox models. |
+| JAX (Apple Silicon) | `uv add "highpairformer[jax,mlx]"` | `highpairformer.jit` runs traced JAX computations on the GPU through MLX, using a standard CPU installation of JAX. |
+| JAX with Equinox (Apple Silicon) | `uv add "highpairformer[jax,mlx,equinox]"` | Adds `highpairformer.filter_jit` support for Equinox models. |
+| JAX (NVIDIA CUDA) | `uv add "highpairformer[jax,cuda]"` | Dispatches triangle operations to NVIDIA cuEquivariance on CUDA GPUs (with wide-channel cuBLAS TriMul and Blackwell-aligned triangle attention). |
 | PyTorch | `uv add "highpairformer[torch]"` | Uses PyTorch’s own MPS shader compiler (`torch.mps.compile_shader`) and falls back to native PyTorch operations on other devices. |
 | MLX | `uv add "highpairformer[mlx]"` | Operates on MLX arrays and supports `mx.vjp`, `mx.jvp`, and `mx.vmap`. |
 
@@ -163,7 +164,8 @@ These settings apply to the JAX runtime.
 
 | Setting | Effect |
 | --- | --- |
-| `HIGHPAIRFORMER_MLX=0` | Run through standard JAX on its configured backend. |
+| `HIGHPAIRFORMER_MLX=0` | Disable the Apple Silicon MLX backend and run through standard JAX. |
+| `HIGHPAIRFORMER_CUEQ=0` | Disable the NVIDIA cuEquivariance backend and fall back to standard JAX. |
 
 ## Acknowledgments
 
