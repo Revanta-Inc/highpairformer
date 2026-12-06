@@ -19,7 +19,9 @@ from highpairformer.jax._runtime import (
     available,
     filter_jit,
     grad,
+    is_mlx_array,
     jit,
+    to_abstract,
     value_and_grad,
 )
 
@@ -30,11 +32,13 @@ __all__ = [
     "biased_attention",
     "filter_jit",
     "grad",
+    "is_mlx_array",
     "jit",
     "supports_swiglu",
     "supports_triangle_attention",
     "supports_trimul",
     "swiglu_transition",
+    "to_abstract",
     "triangle_attention",
     "triangle_multiplicative_update",
     "value_and_grad",

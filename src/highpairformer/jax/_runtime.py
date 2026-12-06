@@ -25,10 +25,43 @@ __all__ = [
     "available",
     "filter_jit",
     "grad",
+    "is_mlx_array",
     "is_mlx_tracing",
     "jit",
+    "to_abstract",
     "value_and_grad",
 ]
+
+
+def is_mlx_array(x: Any) -> bool:
+    """Whether ``x`` is an ``mlx.core.array`` (without importing ``mlx`` on non-MLX hosts)."""
+    mod = sys.modules.get("mlx.core")
+    arr_type = getattr(mod, "array", None)
+    return arr_type is not None and isinstance(x, arr_type)
+
+
+def to_abstract(tree: Any) -> Any:
+    """Replace any ``mx.array`` leaves in ``tree`` with ``jax.ShapeDtypeStruct`` for JAX tracing/``eval_shape``."""
+    leaves, treedef = jax.tree_util.tree_flatten(tree)
+    if not any(is_mlx_array(leaf) for leaf in leaves):
+        return tree
+    from highpairformer.jax import _mlx
+
+    return jax.tree_util.tree_unflatten(
+        treedef, [_mlx.to_jax_aval(leaf) if is_mlx_array(leaf) else leaf for leaf in leaves]
+    )
+
+
+def _materialize_jax(tree: Any) -> Any:
+    """Convert any ``mx.array`` leaves in ``tree`` to ``jax.Array`` for XLA/CPU fallback."""
+    leaves, treedef = jax.tree_util.tree_flatten(tree)
+    if not any(is_mlx_array(leaf) for leaf in leaves):
+        return tree
+    from highpairformer.jax import _mlx
+
+    return jax.tree_util.tree_unflatten(
+        treedef, [_mlx.mx_to_jax(leaf) if is_mlx_array(leaf) else leaf for leaf in leaves]
+    )
 
 
 def _jax_targets_cpu() -> bool:
@@ -132,16 +165,30 @@ def _static_equal(a: Any, b: Any) -> bool:
     return at == bt and len(al) == len(bl) and all(_leaf_equal(x, y) for x, y in zip(al, bl, strict=True))
 
 
-def _cache_key(static: Any, dyn_leaves: Sequence[Any]) -> tuple[Any, ...]:
+def _leaf_dtype_key(a: Any) -> Any:
+    if is_mlx_array(a):
+        from highpairformer.jax import _mlx
+
+        return _mlx.to_jax_aval(a).dtype
+    if isinstance(a, np.ndarray):
+        return jax.dtypes.canonicalize_dtype(a.dtype)
+    return a.dtype
+
+
+def _cache_key(static: Any, dyn: Any) -> tuple[Any, ...]:
     static_leaves, static_tree = jax.tree.flatten(static)
+    dyn_leaves, dyn_tree = jax.tree.flatten(dyn)
     static_key = (static_tree, tuple(_hashable_leaf(leaf) for leaf in static_leaves))
-    dyn_key = tuple((a.shape, a.dtype) for a in dyn_leaves)
-    return (static_key, dyn_key)
+    dyn_key = (dyn_tree, tuple((tuple(a.shape), _leaf_dtype_key(a)) for a in dyn_leaves))
+    return (static_key, dyn_key, bool(jax.config.jax_enable_x64))
 
 
 def filter_jit(fn: Callable[..., Any] | None = None, *, compiler_options: Any = None) -> Any:
     """Equinox-compatible JIT that runs on the active GPU backend when available."""
     import equinox as eqx
+
+    def is_dynamic(leaf: Any) -> bool:
+        return eqx.is_array(leaf) or is_mlx_array(leaf)
 
     def decorate(target: Callable[..., Any]) -> Callable[..., Any]:
         eqx_jitted = (
@@ -155,9 +202,10 @@ def filter_jit(fn: Callable[..., Any] | None = None, *, compiler_options: Any = 
         def wrapped(*args: Any, **kwargs: Any) -> Any:
             mlx = _mlx_backend()
             if mlx is None or mlx.is_tracing() or _has_any_tracer((args, kwargs)):
+                args, kwargs = _materialize_jax((args, kwargs))
                 return eqx_jitted(*args, **kwargs)
-            dyn, static = eqx.partition((args, kwargs), eqx.is_array)
-            key = _cache_key(static, jax.tree.leaves(dyn))
+            dyn, static = eqx.partition((args, kwargs), is_dynamic)
+            key = _cache_key(static, dyn)
             entry = compiled_cache.get(key)
             if entry is not None and _static_equal(entry[0], static):
                 return entry[1](dyn)
@@ -178,7 +226,7 @@ def filter_jit(fn: Callable[..., Any] | None = None, *, compiler_options: Any = 
 
 
 def _is_array_leaf(x: Any) -> bool:
-    return isinstance(x, (jax.Array, np.ndarray, jax.ShapeDtypeStruct))
+    return isinstance(x, (jax.Array, np.ndarray, jax.ShapeDtypeStruct)) or is_mlx_array(x)
 
 
 def _partition_arrays(tree: Any) -> tuple[Any, Any]:
@@ -189,9 +237,7 @@ def _partition_arrays(tree: Any) -> tuple[Any, Any]:
 
 
 def _combine_arrays(dyn: Any, static: Any) -> Any:
-    return jax.tree_util.tree_map(
-        lambda d, s: s if d is None else d, dyn, static, is_leaf=lambda x: x is None
-    )
+    return jax.tree_util.tree_map(lambda d, s: s if d is None else d, dyn, static, is_leaf=lambda x: x is None)
 
 
 def _dispatch_jit(target: Callable[..., Any]) -> Callable[..., Any]:
@@ -202,9 +248,11 @@ def _dispatch_jit(target: Callable[..., Any]) -> Callable[..., Any]:
     @functools.wraps(target)
     def wrapped(*args: Any, **kwargs: Any) -> Any:
         dyn, static = _partition_arrays((args, kwargs))
-        key = _cache_key(static, jax.tree.leaves(dyn))
         mlx = _mlx_backend()
         use_mlx = mlx is not None and not mlx.is_tracing() and not _has_any_tracer((args, kwargs))
+        if not use_mlx:
+            dyn = _materialize_jax(dyn)
+        key = _cache_key(static, dyn)
         cache = compiled_cache if use_mlx else fallback_cache
         entry = cache.get(key)
         if entry is not None and _static_equal(entry[0], static):
