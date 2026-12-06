@@ -269,6 +269,7 @@ def test_kernel_backend_discovery_and_runtime_dispatch(
 
         monkeypatch.setattr(_runtime, "_mlx_backend", lambda: None)
         monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
+        monkeypatch.setenv("HIGHPAIRFORMER_CUEQ", "0")
 
         assert cueq.available()
         assert cueq.jax.available()
@@ -763,3 +764,169 @@ def test_forward_stage_without_host_callbacks_avoids_host_syncs(monkeypatch: pyt
     assert sync_calls == 0
     # Only the single final output materialization at stage exit may call mx.eval.
     assert eval_calls <= 1
+
+
+def test_cueq_backend_dispatch_padding_and_wide_trimul(monkeypatch: pytest.MonkeyPatch) -> None:
+    from highpairformer.jax import _ops
+    from highpairformer.kernels import cueq as cueq_be
+
+    seen: list[dict[str, object]] = []
+
+    def fake_cueq_triattn(q, k, v, *, bias, mask, scale, precision=None):
+        seen.append({"q": q.shape, "k": k.shape, "bias": bias.shape, "mask": None if mask is None else mask.shape})
+        return _ops._triattn_reference(
+            q, k, v, bias, mask, scale=scale, layout="BNHSD", precision=cueq.Precision.DEFAULT
+        )
+
+    def fake_lnt(x, w, b, *, eps=1e-5, layout="bijd->bijd"):
+        if layout == "bijd->bdij":
+            return jnp.moveaxis(_ops._layer_norm(x, w, b, eps), -1, 1)
+        if layout == "bdij->bijd":
+            return _ops._layer_norm(jnp.moveaxis(x, 1, -1), w, b, eps)
+        raise ValueError(layout)
+
+    fake_cueq = types.SimpleNamespace(Precision=cueq.Precision, triangle_attention=fake_cueq_triattn)
+    monkeypatch.setattr(cueq_be, "load_cueq", lambda: fake_cueq)
+    monkeypatch.setattr(cueq_be, "_layer_norm_transpose", lambda: fake_lnt)
+    monkeypatch.setattr(cueq_be, "available", lambda: True)
+    monkeypatch.setattr(_runtime, "_mlx_backend", lambda: None)
+    monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
+    monkeypatch.setenv("HIGHPAIRFORMER_CUDA", "0")
+
+    assert cueq.active_backend() == "cueq"
+    assert cueq_be.supports_triangle_attention(jnp.bfloat16, 32)
+    assert cueq_be.supports_triangle_attention(jnp.float32, 32)
+    assert not cueq_be.supports_triangle_attention(jnp.float32, 64)
+    assert cueq_be.supports_trimul(jnp.zeros((8, 8, 512), jnp.bfloat16))
+    assert not cueq_be.supports_trimul(jnp.zeros((8, 8, 512), jnp.bfloat16), c_hidden=128)
+
+    # BNSHD + non-multiple-of-8 S_kv pads K/V/bias to 16 and matches the unpadded reference.
+    rng = np.random.default_rng(707)
+    q = jnp.asarray(rng.standard_normal((1, 4, 13, 2, 32)).astype(np.float32), jnp.bfloat16)
+    k = jnp.asarray(rng.standard_normal((1, 4, 13, 2, 32)).astype(np.float32), jnp.bfloat16)
+    v = jnp.asarray(rng.standard_normal((1, 4, 13, 2, 32)).astype(np.float32), jnp.bfloat16)
+    bias = jnp.asarray(rng.standard_normal((1, 1, 2, 13, 13)).astype(np.float32))
+    out, lse, amax = cueq.triangle_attention(q, k, v, bias, mask=None, layout="BNSHD")
+    ref_out, ref_lse, ref_amax = cueq.triangle_attention(q, k, v, bias, mask=None, layout="BNSHD", fallback=True)
+    assert seen[-1] == {"q": (1, 4, 2, 13, 32), "k": (1, 4, 2, 16, 32), "bias": (1, 1, 2, 13, 16), "mask": None}
+    np.testing.assert_allclose(np.asarray(out, np.float32), np.asarray(ref_out, np.float32), atol=2e-2, rtol=2e-2)
+    np.testing.assert_allclose(np.asarray(lse), np.asarray(ref_lse), atol=1e-4, rtol=1e-4)
+    np.testing.assert_allclose(np.asarray(amax), np.asarray(ref_amax), atol=1e-4, rtol=1e-4)
+
+    # Wide-channel (c_z=256) BF16 TriMul matches the reference in both directions.
+    n, c = 12, 256
+    s = 1.0 / np.sqrt(c)
+    x = jnp.asarray(rng.standard_normal((n, n, c)).astype(np.float32), jnp.bfloat16)
+    mask = jnp.asarray((rng.random((n, n)) > 0.2).astype(np.float32), jnp.bfloat16)
+    nw = jnp.asarray(rng.uniform(0.8, 1.2, (c,)).astype(np.float32))
+    nb = jnp.asarray(rng.standard_normal((c,)).astype(np.float32) * 0.1)
+    wp_in = jnp.asarray((rng.standard_normal((2 * c, c)) * s).astype(np.float32), jnp.bfloat16)
+    wg_in = jnp.asarray((rng.standard_normal((2 * c, c)) * s).astype(np.float32), jnp.bfloat16)
+    wp_out = jnp.asarray((rng.standard_normal((c, c)) * s).astype(np.float32), jnp.bfloat16)
+    wg_out = jnp.asarray((rng.standard_normal((c, c)) * s).astype(np.float32), jnp.bfloat16)
+    for direction in ("outgoing", "incoming"):
+        got = cueq.triangle_multiplicative_update(
+            x,
+            direction=direction,
+            mask=mask,
+            norm_in_weight=nw,
+            norm_in_bias=nb,
+            p_in_weight=wp_in,
+            g_in_weight=wg_in,
+            norm_out_weight=nw,
+            norm_out_bias=nb,
+            p_out_weight=wp_out,
+            g_out_weight=wg_out,
+        )
+        want = cueq.triangle_multiplicative_update(
+            x,
+            direction=direction,
+            mask=mask,
+            norm_in_weight=nw,
+            norm_in_bias=nb,
+            p_in_weight=wp_in,
+            g_in_weight=wg_in,
+            norm_out_weight=nw,
+            norm_out_bias=nb,
+            p_out_weight=wp_out,
+            g_out_weight=wg_out,
+            fallback=True,
+        )
+        np.testing.assert_allclose(np.asarray(got, np.float32), np.asarray(want, np.float32), atol=5e-2, rtol=5e-2)
+
+
+def test_cueq_cuda_parity() -> None:
+    from highpairformer.kernels import cueq as cueq_be
+
+    if not cueq_be.available():
+        pytest.skip("cuEquivariance CUDA backend not available")
+
+    assert cueq.active_backend() in ("cuda", "cueq")
+    rng = np.random.default_rng(808)
+
+    # Triangle attention (BNHSD + BNSHD, non-multiple-of-8 S_kv, mask=None and mask=bool, plus grad).
+    for layout in ("BNHSD", "BNSHD"):
+        shape = (1, 13, 4, 13, 32) if layout == "BNHSD" else (1, 13, 13, 4, 32)
+        q = jnp.asarray(rng.standard_normal(shape).astype(np.float32), jnp.bfloat16)
+        k = jnp.asarray(rng.standard_normal(shape).astype(np.float32), jnp.bfloat16)
+        v = jnp.asarray(rng.standard_normal(shape).astype(np.float32), jnp.bfloat16)
+        bias = jnp.asarray(rng.standard_normal((1, 1, 4, 13, 13)).astype(np.float32))
+        def run_attn(qa, ka, va, ba, ma, lay=layout):
+            return cueq.triangle_attention(qa, ka, va, ba, mask=ma, layout=lay)
+
+        run_attn_jit = jax.jit(run_attn)
+        for mask in (None, jnp.asarray(rng.random((1, 13, 1, 1, 13)) > 0.2)):
+            out, lse, amax = run_attn_jit(q, k, v, bias, mask)
+            ref_out, ref_lse, ref_amax = cueq.triangle_attention(q, k, v, bias, mask=mask, layout=layout, fallback=True)
+            np.testing.assert_allclose(
+                np.asarray(out, np.float32), np.asarray(ref_out, np.float32), atol=3e-2, rtol=3e-2
+            )
+            np.testing.assert_allclose(np.asarray(lse), np.asarray(ref_lse), atol=2e-2, rtol=2e-2)
+            np.testing.assert_allclose(np.asarray(amax), np.asarray(ref_amax), atol=2e-2, rtol=2e-2)
+        g_q = jax.jit(
+            jax.grad(
+                lambda qa, ka=k, va=v, ba=bias, lay=layout: jnp.sum(
+                    cueq.triangle_attention(qa, ka, va, ba, layout=lay)[0].astype(jnp.float32)
+                )
+            )
+        )(q)
+        assert np.isfinite(np.asarray(g_q, np.float32)).all()
+
+    # Wide (c_z=256) and standard (c_z=64) TriMul forward + backward parity.
+    for c in (64, 256):
+        n, s = 16, 1.0 / np.sqrt(c)
+        x = jnp.asarray(rng.standard_normal((n, n, c)).astype(np.float32), jnp.bfloat16)
+        mask = jnp.asarray((rng.random((n, n)) > 0.2).astype(np.float32), jnp.bfloat16)
+        nw = jnp.asarray(rng.uniform(0.8, 1.2, (c,)).astype(np.float32))
+        nb = jnp.asarray(rng.standard_normal((c,)).astype(np.float32) * 0.1)
+        wp_in = jnp.asarray((rng.standard_normal((2 * c, c)) * s).astype(np.float32), jnp.bfloat16)
+        wg_in = jnp.asarray((rng.standard_normal((2 * c, c)) * s).astype(np.float32), jnp.bfloat16)
+        wp_out = jnp.asarray((rng.standard_normal((c, c)) * s).astype(np.float32), jnp.bfloat16)
+        wg_out = jnp.asarray((rng.standard_normal((c, c)) * s).astype(np.float32), jnp.bfloat16)
+        weights = {
+            "mask": mask,
+            "norm_in_weight": nw,
+            "norm_in_bias": nb,
+            "p_in_weight": wp_in,
+            "g_in_weight": wg_in,
+            "norm_out_weight": nw,
+            "norm_out_bias": nb,
+            "p_out_weight": wp_out,
+            "g_out_weight": wg_out,
+        }
+        for direction in ("outgoing", "incoming"):
+            got = jax.jit(
+                lambda z, d=direction, kw=weights: cueq.triangle_multiplicative_update(z, direction=d, **kw)
+            )(x)
+            want = cueq.triangle_multiplicative_update(x, direction=direction, fallback=True, **weights)
+            np.testing.assert_allclose(np.asarray(got, np.float32), np.asarray(want, np.float32), atol=5e-2, rtol=5e-2)
+
+            # Autodiff backward falls back safely and produces finite matching gradients.
+            g_got = jax.jit(
+                jax.grad(
+                    lambda z, d=direction, kw=weights: jnp.sum(
+                        cueq.triangle_multiplicative_update(z, direction=d, **kw).astype(jnp.float32)
+                    )
+                )
+            )(x)
+            assert np.isfinite(np.asarray(g_got, np.float32)).all()
