@@ -930,3 +930,160 @@ def test_cueq_cuda_parity() -> None:
                 )
             )(x)
             assert np.isfinite(np.asarray(g_got, np.float32)).all()
+
+
+@requires_mlx_metal
+def test_mx_array_inputs_jit_filter_jit_and_value_and_grad(monkeypatch: pytest.MonkeyPatch) -> None:
+    eqx = pytest.importorskip("equinox")
+    mx = pytest.importorskip("mlx.core")
+
+    from highpairformer import jax as hpf_jax
+    from highpairformer.jax import _mlx
+
+    rng = np.random.default_rng(707)
+    w_np = rng.standard_normal((8, 6)).astype(np.float32)
+    b_np = rng.standard_normal((8,)).astype(np.float32)
+    x_np = rng.standard_normal((4, 6)).astype(np.float32)
+
+    w_mx = mx.array(w_np).astype(mx.bfloat16)
+    b_mx = mx.array(b_np)
+    mx.eval(w_mx, b_mx)
+
+    assert hpf_jax.is_mlx_array(w_mx)
+    assert not hpf_jax.is_mlx_array(jnp.zeros(2))
+
+    # to_abstract converts mx.array leaves into ShapeDtypeStruct usable directly in jax.eval_shape.
+    class Affine(eqx.Module):
+        weight: object
+        bias: object
+        scale: float = eqx.field(static=True)
+
+        def __call__(self, x):
+            return self.scale * ((x.astype(jnp.bfloat16) @ self.weight.T).astype(jnp.float32) + self.bias)
+
+    mod_mx = Affine(w_mx, b_mx, 0.5)
+    out_shape = jax.eval_shape(
+        lambda m, inp: m(inp), hpf_jax.to_abstract(mod_mx), jax.ShapeDtypeStruct((4, 6), jnp.float32)
+    )
+    assert out_shape.shape == (4, 8)
+    assert out_shape.dtype == jnp.float32
+
+    # 1. hpf_jax.jit with mx.array weights does not populate _ARRAY_CACHE for those weights.
+    _mlx._ARRAY_CACHE.clear()
+
+    @hpf_jax.jit
+    def lin(w, b, x):
+        return (x.astype(jnp.bfloat16) @ w.T).astype(jnp.float32) + b
+
+    out_mx = lin(w_mx, b_mx, jnp.asarray(x_np))
+    assert id(w_mx) not in _mlx._ARRAY_CACHE
+    assert id(b_mx) not in _mlx._ARRAY_CACHE
+    w_jax = jnp.asarray(w_np, dtype=jnp.bfloat16)
+    b_jax = jnp.asarray(b_np)
+    out_ref = (jnp.asarray(x_np, dtype=jnp.bfloat16) @ w_jax.T).astype(jnp.float32) + b_jax
+    np.testing.assert_allclose(np.asarray(out_mx), np.asarray(out_ref), atol=1e-5, rtol=1e-5)
+
+    # 2. hpf_jax.value_and_grad differentiates w.r.t. both jax.Array (arg 0) and mx.array (arg 1).
+    def loss_fn(x, w, b):
+        y = (x.astype(jnp.bfloat16) @ w.T).astype(jnp.float32) + b
+        return jnp.mean(y**2)
+
+    val_mx, grad_x = hpf_jax.value_and_grad(loss_fn, argnums=0)(jnp.asarray(x_np), w_mx, b_mx)
+    val_ref, grad_x_ref = jax.value_and_grad(loss_fn, argnums=0)(jnp.asarray(x_np), w_jax, b_jax)
+    np.testing.assert_allclose(np.asarray(val_mx), np.asarray(val_ref), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(np.asarray(grad_x), np.asarray(grad_x_ref), atol=1e-5, rtol=1e-5)
+
+    grad_b = hpf_jax.grad(loss_fn, argnums=2)(jnp.asarray(x_np), w_mx, b_mx)
+    grad_b_ref = jax.grad(loss_fn, argnums=2)(jnp.asarray(x_np), w_jax, b_jax)
+    np.testing.assert_allclose(np.asarray(grad_b), np.asarray(grad_b_ref), atol=1e-4, rtol=1e-4)
+
+    # 3. hpf_jax.filter_jit with mx.array Equinox module: forward, grad, and nested filter_jit inside trace.
+    mod_jax = Affine(w_jax, b_jax, 0.5)
+
+    @hpf_jax.filter_jit
+    def inner_apply(model, inp):
+        return model(inp)
+
+    @hpf_jax.filter_jit
+    def outer_eval_and_grad(model, inp):
+        return jax.value_and_grad(lambda z: jnp.mean(inner_apply(model, z) ** 2))(inp)
+
+    v1, g1 = outer_eval_and_grad(mod_mx, jnp.asarray(x_np))
+    v0, g0 = eqx.filter_jit(lambda m, x: jax.value_and_grad(lambda inp: jnp.mean(m(inp) ** 2))(x))(
+        mod_jax, jnp.asarray(x_np)
+    )
+    np.testing.assert_allclose(np.asarray(v1), np.asarray(v0), atol=1e-3, rtol=1e-3)
+    np.testing.assert_allclose(np.asarray(g1), np.asarray(g0), atol=1e-3, rtol=1e-3)
+
+    # Nested filter_jit where outer closes over mod_mx and passes it into inner_apply.
+    @hpf_jax.filter_jit
+    def outer_closed_grad(inp):
+        return jax.value_and_grad(lambda z: jnp.mean(inner_apply(mod_mx, z) ** 2))(inp)
+
+    v2, g2 = outer_closed_grad(jnp.asarray(x_np))
+    np.testing.assert_allclose(np.asarray(v2), np.asarray(v0), atol=1e-3, rtol=1e-3)
+    np.testing.assert_allclose(np.asarray(g2), np.asarray(g0), atol=1e-3, rtol=1e-3)
+
+    # Outer jax.grad calling @hpf_jax.filter_jit with mx.array weights.
+    @hpf_jax.filter_jit
+    def apply_mod(model, inp):
+        return model(inp)
+
+    g_outer = jax.grad(lambda inp: jnp.mean(apply_mod(mod_mx, inp) ** 2))(jnp.asarray(x_np))
+    np.testing.assert_allclose(np.asarray(g_outer), np.asarray(g0), atol=1e-3, rtol=1e-3)
+
+    # 4. 0-d scalars, empty arrays, and 64-bit mx.array inputs (int64/uint64/float64) under x64=False.
+    s_bf16 = mx.array(np.array([1.5], dtype=np.float32)).astype(mx.bfloat16).reshape(())
+    e_bf16 = mx.zeros((0, 3), dtype=mx.bfloat16)
+    i64_mx = mx.array([1, 2, 3], dtype=mx.int64)
+    u64_mx = mx.array([4, 5, 6], dtype=mx.uint64)
+    mx.eval(s_bf16, e_bf16, i64_mx, u64_mx)
+
+    @hpf_jax.jit
+    def edge_fn(sc, emp, i64, u64):
+        return sc.astype(jnp.float32) + jnp.sum(i64) + jnp.sum(u64.astype(jnp.int32)), emp
+
+    out_sum, out_emp = edge_fn(s_bf16, e_bf16, i64_mx, u64_mx)
+    np.testing.assert_allclose(np.asarray(out_sum), 22.5, atol=1e-5)
+    assert out_emp.shape == (0, 3) and out_emp.dtype == jnp.bfloat16
+
+    if hasattr(mx, "float64"):
+        with mx.stream(mx.cpu):
+            f64_mx = mx.array([1.25, 2.5], dtype=mx.float64)
+            mx.eval(f64_mx)
+        out_f64 = hpf_jax.jit(lambda a: a * 2.0)(f64_mx)
+        np.testing.assert_allclose(np.asarray(out_f64), np.array([2.5, 5.0], dtype=np.float32), atol=1e-5)
+
+    # 5. Cache key distinguishes None vs dynamic argument positions.
+    @hpf_jax.filter_jit
+    def choose(a, b):
+        return (a if a is not None else 0.0) + 10.0 * (b if b is not None else 0.0)
+
+    c1 = choose(mx.array([2.0]), None)
+    c2 = choose(None, mx.array([2.0]))
+    np.testing.assert_allclose(np.asarray(c1), [2.0], atol=1e-5)
+    np.testing.assert_allclose(np.asarray(c2), [20.0], atol=1e-5)
+
+    # 6. Fallback when HIGHPAIRFORMER_MLX=0 still succeeds by materializing mx.array leaves.
+    monkeypatch.setenv("HIGHPAIRFORMER_MLX", "0")
+    out_fb = lin(w_mx, b_mx, jnp.asarray(x_np))
+    out_jit_ref = jax.jit(lambda w, b, x: (x.astype(jnp.bfloat16) @ w.T).astype(jnp.float32) + b)(
+        w_jax, b_jax, jnp.asarray(x_np)
+    )
+    v_fb, g_fb = outer_eval_and_grad(mod_mx, jnp.asarray(x_np))
+    v_fb2, g_fb2 = outer_closed_grad(jnp.asarray(x_np))
+    np.testing.assert_allclose(np.asarray(out_fb), np.asarray(out_jit_ref), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(np.asarray(v_fb), np.asarray(v0), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(np.asarray(g_fb), np.asarray(g0), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(np.asarray(v_fb2), np.asarray(v0), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(np.asarray(g_fb2), np.asarray(g0), atol=1e-5, rtol=1e-5)
+
+
+def test_is_mlx_array_does_not_import_mlx(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    from highpairformer import jax as hpf_jax
+
+    monkeypatch.delitem(sys.modules, "mlx.core", raising=False)
+    assert not hpf_jax.is_mlx_array(jnp.zeros(2))
+    assert "mlx.core" not in sys.modules

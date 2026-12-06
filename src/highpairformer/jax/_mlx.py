@@ -33,7 +33,9 @@ __all__ = [
     "mark_swiglu",
     "mark_triattn",
     "mark_trimul",
+    "mx_to_jax",
     "supports_swiglu",
+    "to_jax_aval",
     "tracing",
 ]
 
@@ -355,6 +357,7 @@ if mx is not None:
         np.dtype(np.float32): mx.float32,
         np.dtype(np.float64): mx.float32,
         np.dtype(jnp.bfloat16): mx.bfloat16,
+        np.dtype(np.complex64): mx.complex64,
     }
     _MX_TO_NP = {
         mx.bool_: np.dtype(np.bool_),
@@ -369,7 +372,10 @@ if mx is not None:
         mx.float16: np.dtype(np.float16),
         mx.float32: np.dtype(np.float32),
         mx.bfloat16: np.dtype(jnp.bfloat16),
+        mx.complex64: np.dtype(np.complex64),
     }
+    if hasattr(mx, "float64"):
+        _MX_TO_NP[mx.float64] = np.dtype(np.float64)
 
 # Cache id(jax_array) -> (weakref, mx.array) so model weights transfer once.
 _ARRAY_CACHE: dict[int, tuple[weakref.ref[Any], Any]] = {}
@@ -382,6 +388,32 @@ def _to_mx_dtype(dtype: Any) -> Any:
     if dt in _NP_TO_MX:
         return _NP_TO_MX[dt]
     raise TypeError(f"unsupported dtype for MLX: {dtype!r}")
+
+
+def _from_mx_dtype(dtype: Any) -> np.dtype:
+    if dtype in _MX_TO_NP:
+        return _MX_TO_NP[dtype]
+    raise TypeError(f"unsupported MLX dtype for JAX: {dtype!r}")
+
+
+def to_jax_aval(leaf: Any) -> Any:
+    """Convert an MLX, JAX, or NumPy array leaf to a ``jax.ShapeDtypeStruct`` for tracing."""
+    if mx is not None and isinstance(leaf, mx.array):
+        dt = _from_mx_dtype(leaf.dtype)
+        return jax.ShapeDtypeStruct(tuple(leaf.shape), jax.dtypes.canonicalize_dtype(dt))
+    if isinstance(leaf, (jax.Array, np.ndarray, jax.ShapeDtypeStruct)):
+        return jax.ShapeDtypeStruct(
+            leaf.shape,
+            jax.dtypes.canonicalize_dtype(leaf.dtype) if isinstance(leaf, np.ndarray) else leaf.dtype,
+        )
+    return leaf
+
+
+def mx_to_jax(leaf: Any) -> Any:
+    """Materialize an ``mx.array`` as a ``jax.Array`` (no-op for non-MLX leaves)."""
+    if mx is not None and isinstance(leaf, mx.array):
+        return jnp.asarray(_mx_to_np(leaf))
+    return leaf
 
 
 def _to_mx(value: Any, *, cache: bool = True) -> Any:
@@ -2313,7 +2345,20 @@ class MlxStageExecutable:
             self._cache.constant(value)
 
     def __call__(self, *args: Any) -> Any:
-        mx_args = [_to_mx(leaf, cache=True) for leaf in jax.tree.leaves(args)]
+        mx_args = []
+        for leaf, invar in zip(jax.tree.leaves(args), self._closed.jaxpr.invars, strict=True):
+            arr = _to_mx(leaf, cache=True)
+            aval_dtype = getattr(invar.aval, "dtype", None)
+            if aval_dtype is not None and not jax.dtypes.issubdtype(aval_dtype, jax.dtypes.prng_key):
+                want = _to_mx_dtype(aval_dtype)
+                if arr.dtype != want:
+                    f64 = getattr(mx, "float64", None)
+                    if f64 is not None and (arr.dtype == f64 or want == f64):
+                        with mx.stream(mx.cpu):
+                            arr = arr.astype(want)
+                    else:
+                        arr = arr.astype(want)
+            mx_args.append(arr)
         mx_outs = _eval_jaxpr(self._closed.jaxpr, self._closed.consts, mx_args, scan_depth=0, cache=self._cache)
         if mx_outs:
             mx.eval(*mx_outs)
@@ -2326,14 +2371,7 @@ def compile_stage(fn: Callable[..., Any], stage_args: tuple[Any, ...]) -> MlxSta
     if mx is None:
         raise RuntimeError("compile_stage requires MLX (Apple Silicon)")
     in_leaves, in_tree = jax.tree.flatten(stage_args)
-    avals = [
-        jax.ShapeDtypeStruct(
-            leaf.shape, jax.dtypes.canonicalize_dtype(leaf.dtype) if isinstance(leaf, np.ndarray) else leaf.dtype
-        )
-        if isinstance(leaf, (jax.Array, np.ndarray, jax.ShapeDtypeStruct))
-        else leaf
-        for leaf in in_leaves
-    ]
+    avals = [to_jax_aval(leaf) for leaf in in_leaves]
 
     def flat_fn(*flat_args: Any) -> Any:
         return fn(*jax.tree.unflatten(in_tree, flat_args))
