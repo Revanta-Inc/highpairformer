@@ -692,6 +692,7 @@ def _gather(
     slice_sizes: tuple[int, ...],
     mode: Any = None,
     fill_value: Any = None,
+    is_key: bool = False,
     **_: Any,
 ) -> Any:
     offset_dims = tuple(dimension_numbers.offset_dims)
@@ -699,6 +700,9 @@ def _gather(
     start_map = tuple(dimension_numbers.start_index_map)
     op_batch = tuple(dimension_numbers.operand_batching_dims)
     idx_batch = tuple(dimension_numbers.start_indices_batching_dims)
+    if is_key:
+        slice_sizes = (*slice_sizes, operand.shape[-1])
+        offset_dims = (*offset_dims, len(offset_dims) + max(start_indices.ndim - 1, 0))
 
     # Fast path: single-axis take (covers embeddings, atom_to_token, window gathers!)
     if (
@@ -1357,7 +1361,7 @@ def _eval_eqn(
 
     # Indexing
     if name == "gather":
-        return [_gather(vals[0], vals[1], **p)]
+        return [_gather(vals[0], vals[1], is_key=_is_key_var(eqn.invars[0]), **p)]
     if name == "scatter":
         return [_scatter(vals[0], vals[1], vals[2], kind="set", **p)]
     if name == "scatter-add":
