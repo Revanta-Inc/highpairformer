@@ -35,12 +35,16 @@ DEFAULT_ENDPOINT = "https://bench.revanta.bio/v1/highpairformer"
 SCHEMA_VERSION = 1
 MLX_DTYPES = {"fp32": "float32", "fp16": "float16", "bf16": "bfloat16"}
 DEFAULT_DTYPES = ("fp32", "fp16")
-OP_CHOICES = (
+DEFAULT_OPS = (
     "triangle_attention",
     "biased_attention",
     "triangle_multiplicative_update",
     "swiglu_transition",
     "pairformer_block",
+)
+OP_CHOICES = (
+    *DEFAULT_OPS,
+    "jax_runtime",
 )
 
 # Real-world biomolecular pairformer profiles matching Boltz-2, AF3, ESMFold2, and Protenix-v2.
@@ -301,7 +305,12 @@ def collect_system_info() -> dict[str, Any]:
 def _evaluate(output: Any) -> None:
     import mlx.core as mx
 
-    mx.eval(*(output if isinstance(output, tuple) else (output,)))
+    if isinstance(output, mx.array):
+        mx.eval(output)
+    elif isinstance(output, (tuple, list)):
+        mx.eval(*(a for a in output if isinstance(a, mx.array)))
+    else:
+        mx.synchronize()
 
 
 class _MetalCompileError(RuntimeError):
@@ -547,6 +556,202 @@ def _check_attention_comparison(dtypes: list[str]) -> None:
         raise ValueError(f"{requirement} (detected macOS {platform.mac_ver()[0] or 'unknown'})")
 
 
+def _run_jax_runtime_benchmarks(
+    *,
+    n: int,
+    dtype: Any,
+    dtype_name: str,
+    pair_width: int,
+    pair_mask: Any,
+    warmup: int,
+    repeats: int,
+    emit: Callable[[dict[str, Any]], None],
+) -> None:
+    """Benchmark JAX-to-MLX runtime ops (Threefry, searchsorted, mixed dot, LayerNorm, nested scan)."""
+    import jax
+    import jax.numpy as jnp
+    import mlx.core as mx
+
+    import highpairformer as cueq
+
+    j_dtype = getattr(jnp, MLX_DTYPES[dtype_name])
+
+    def _emit_case(
+        variant: str,
+        backend: str,
+        params: dict[str, Any],
+        flops: float,
+        fn: Callable[[], Any],
+        rep: int = repeats,
+    ) -> None:
+        emit(
+            _record_case(
+                op="jax_runtime",
+                variant=variant,
+                backend=backend,
+                dtype_name=dtype_name,
+                tokens=n,
+                params=params,
+                flops=flops,
+                metal_fn=fn,
+                ref_fn=None,
+                warmup=warmup,
+                repeats=rep,
+                compare_cpu=False,
+                compare_reference=False,
+            )
+        )
+
+    # 1. Threefry2x32 PRNG bits (uint8 [N, N, C])
+    key = jax.random.PRNGKey(0)
+    f_prng = cueq.jit(lambda k, s=(n, n, pair_width): jax.random.bits(k, s, dtype=jnp.uint8))
+    _emit_case(
+        f"prng_bits_u8_c{pair_width}",
+        "metal_threefry",
+        {"shape": [n, n, pair_width], "bit_width": 8},
+        0.0,
+        partial(f_prng, key),
+    )
+
+    # 2. Binary searchsorted on [N, N] x 63 boundaries
+    bounds = mx.linspace(2.0, 22.0, 63, dtype=mx.float32)
+    dists = mx.random.uniform(0.0, 25.0, (n, n), dtype=mx.float32)
+    mx.eval(bounds, dists)
+    f_ss = cueq.jit(lambda b, d: jnp.searchsorted(b, d, side="left"))
+    _emit_case("searchsorted_63bins", "metal_bsearch", {"bins": 63}, 0.0, partial(f_ss, bounds, dists))
+    del bounds, dists
+
+    # 3. dot_general preferred_element_type=float32 on 16-bit pair tensor
+    x_dot = mx.random.normal((n, n, pair_width), dtype=dtype)
+    w_dot = mx.random.normal((pair_width, pair_width), dtype=dtype) * (pair_width**-0.5)
+    mx.eval(x_dot, w_dot)
+    f_dot = cueq.jit(lambda a, b: jnp.einsum("ijc,cd->ijd", a, b, preferred_element_type=jnp.float32))
+    _emit_case(
+        f"dot_f32_c{pair_width}",
+        "metal_gemm_f32" if dtype in (mx.float16, mx.bfloat16) else "mlx_matmul",
+        {"pair_width": pair_width},
+        2.0 * (n**2) * (pair_width**2),
+        partial(f_dot, x_dot, w_dot),
+    )
+    del w_dot
+
+    # 4. Wide fused LayerNorm (C=1536)
+    xw = mx.random.normal((n, 16, 1536), dtype=dtype)
+    gw = mx.ones((1536,), dtype=dtype)
+    bw = mx.zeros((1536,), dtype=dtype)
+    mx.eval(xw, gw, bw)
+
+    def _wide_ln(a: jax.Array, g: jax.Array, b: jax.Array) -> jax.Array:
+        af = a.astype(jnp.float32)
+        m = af.mean(-1, keepdims=True)
+        v = jnp.mean(jnp.square(af - m), -1, keepdims=True)
+        return ((af - m) * jax.lax.rsqrt(v + 1e-5) * g.astype(jnp.float32) + b.astype(jnp.float32)).astype(a.dtype)
+
+    f_ln = cueq.jit(_wide_ln)
+    _emit_case("layernorm_c1536", "mlx_fast_ln", {"channels": 1536, "rows": n * 16}, 0.0, partial(f_ln, xw, gw, bw))
+    del xw, gw, bw
+
+    # 5. Broadcast-batch biased attention (batch=64 sharing one [1, 8, N, N] bias)
+    qb = mx.random.normal((64, n, 8, 32), dtype=dtype)
+    kb = mx.random.normal((64, n, 8, 32), dtype=dtype)
+    vb = mx.random.normal((64, n, 8, 32), dtype=dtype)
+    bb = mx.random.normal((1, 8, n, n), dtype=mx.float32)
+    mx.eval(qb, kb, vb, bb)
+    f_ba = cueq.jit(lambda q_, k_, v_, b_: cueq.biased_attention(q_, k_, v_, b_))
+    _emit_case(
+        "biased_attn_bcast64",
+        "metal_simd",
+        {"batch": 64, "heads": 8, "head_width": 32},
+        4.0 * 64.0 * (n**2) * 8 * 32,
+        partial(f_ba, qb, kb, vb, bb),
+    )
+    del qb, kb, vb, bb
+
+    # 6. Output-only triangle attention (dead lse/amax eliminated)
+    qt = mx.random.normal((1, n, n, 8, 32), dtype=dtype)
+    kt = mx.random.normal((1, n, n, 8, 32), dtype=dtype)
+    vt = mx.random.normal((1, n, n, 8, 32), dtype=dtype)
+    bt = mx.random.normal((1, 1, 8, n, n), dtype=mx.float32)
+    mx.eval(qt, kt, vt, bt)
+    f_ta = cueq.jit(lambda q_, k_, v_, b_: cueq.triangle_attention(q_, k_, v_, b_, layout="BNSHD")[0])
+    _emit_case(
+        "triattn_out_only",
+        "metal_simd_out_only",
+        {"heads": 8, "head_width": 32},
+        4.0 * (n**3) * 8 * 32,
+        partial(f_ta, qt, kt, vt, bt),
+    )
+    del qt, kt, vt, bt
+
+    # 7. Nested scan (2 recycles x 4 pairformer layers) with stacked fp32 xs weights
+    n_layers, n_recycles = 4, 2
+    hid_p = 4 * pair_width
+    nw_s = mx.ones((n_layers, pair_width), dtype=mx.float32)
+    nb_s = mx.zeros((n_layers, pair_width), dtype=mx.float32)
+    wpi_s = mx.random.normal((n_layers, 2 * pair_width, pair_width), dtype=mx.float32) * (pair_width**-0.5)
+    wgi_s = mx.random.normal((n_layers, 2 * pair_width, pair_width), dtype=mx.float32) * (pair_width**-0.5)
+    wpo_s = mx.random.normal((n_layers, pair_width, pair_width), dtype=mx.float32) * (pair_width**-0.5)
+    wgo_s = mx.random.normal((n_layers, pair_width, pair_width), dtype=mx.float32) * (pair_width**-0.5)
+    w12_s = mx.random.normal((n_layers, 2 * hid_p, pair_width), dtype=mx.float32) * (pair_width**-0.5)
+    w3_s = mx.random.normal((n_layers, pair_width, hid_p), dtype=mx.float32) * (hid_p**-0.5)
+    mx.eval(nw_s, nb_s, wpi_s, wgi_s, wpo_s, wgo_s, w12_s, w3_s)
+
+    def _nested_trunk(z0: jax.Array, m: jax.Array, *ws: jax.Array, _dt: Any = j_dtype) -> jax.Array:
+        def recycle(z: jax.Array, _: None) -> tuple[jax.Array, None]:
+            def layer(z_in: jax.Array, lw: tuple[jax.Array, ...]) -> tuple[jax.Array, None]:
+                nwi, nbi, wpi, wgi, wpo, wgo, m12, m3 = lw
+                z_in = z_in + cueq.triangle_multiplicative_update(
+                    z_in,
+                    direction="outgoing",
+                    mask=m,
+                    norm_in_weight=nwi,
+                    norm_in_bias=nbi,
+                    p_in_weight=wpi.astype(_dt),
+                    g_in_weight=wgi.astype(_dt),
+                    norm_out_weight=nwi,
+                    norm_out_bias=nbi,
+                    p_out_weight=wpo.astype(_dt),
+                    g_out_weight=wgo.astype(_dt),
+                )
+                z_in = z_in + cueq.triangle_multiplicative_update(
+                    z_in,
+                    direction="incoming",
+                    mask=m,
+                    norm_in_weight=nwi,
+                    norm_in_bias=nbi,
+                    p_in_weight=wpi.astype(_dt),
+                    g_in_weight=wgi.astype(_dt),
+                    norm_out_weight=nwi,
+                    norm_out_bias=nbi,
+                    p_out_weight=wpo.astype(_dt),
+                    g_out_weight=wgo.astype(_dt),
+                )
+                z_in = cueq.swiglu_transition(z_in, nwi, nbi, m12.astype(_dt), m3.astype(_dt), residual=True)
+                return z_in, None
+
+            z_out, _ = jax.lax.scan(layer, z, ws)
+            return z_out, None
+
+        z_fin, _ = jax.lax.scan(recycle, z0, None, length=n_recycles)
+        return z_fin
+
+    f_nested = cueq.jit(_nested_trunk)
+    nested_flops = (
+        n_recycles
+        * n_layers
+        * (2.0 * (12.0 * (n**2) * (pair_width**2) + 2.0 * (n**3) * pair_width) + 6.0 * (n**2) * pair_width * hid_p)
+    )
+    _emit_case(
+        f"nested_scan_c{pair_width}",
+        "mlx_jax_runtime",
+        {"recycles": n_recycles, "layers": n_layers, "pair_width": pair_width},
+        nested_flops,
+        partial(f_nested, x_dot, pair_mask, nw_s, nb_s, wpi_s, wgi_s, wpo_s, wgo_s, w12_s, w3_s),
+        rep=max(1, min(repeats, 2)),
+    )
+    del x_dot, nw_s, nb_s, wpi_s, wgi_s, wpo_s, wgo_s, w12_s, w3_s
+
+
 def run_benchmarks(
     *,
     tokens: list[int],
@@ -582,7 +787,7 @@ def run_benchmarks(
         _check_attention_comparison(dtypes)
     if compare_query_tiles and compare_attention_backends:
         raise ValueError("--compare-query-tiles cannot be combined with --compare-attention-backends")
-    selected_ops = set(OP_CHOICES) if ops is None else set(ops)
+    selected_ops = set(DEFAULT_OPS) if ops is None else set(ops)
 
     mx.random.seed(42)
     results: list[dict[str, Any]] = []
@@ -1054,6 +1259,18 @@ def run_benchmarks(
                         z, q, k, v, b_pair, qs, ks, vs, b_single, m_single,
                         nw, nb, wp_in, wg_in, wp_out, wg_out, w12, w3,
                     )
+
+            if not compare_query_tiles and not compare_attention_backends and "jax_runtime" in selected_ops:
+                _run_jax_runtime_benchmarks(
+                    n=n,
+                    dtype=dtype,
+                    dtype_name=dtype_name,
+                    pair_width=pair_widths[-1],
+                    pair_mask=pair_mask,
+                    warmup=warmup,
+                    repeats=repeats,
+                    emit=_emit,
+                )
 
             del mask, pair_mask
             mx.clear_cache()

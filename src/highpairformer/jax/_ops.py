@@ -460,11 +460,14 @@ def biased_attention(
     if fallback is not True and _runtime.is_mlx_tracing() and q.ndim == 4 and d <= 128:
         from highpairformer.jax import _mlx
 
+        # Pass `bias` without pre-expanding over batch so mlx.biased_attention can share
+        # broadcast bias slices across batch rows without materializing a contiguous copy.
+        jnp.broadcast_shapes(bias.shape, (*batch, h, sq, sk))
         return _mlx.mark_attention(
             q,
             k,
             v,
-            bias_b,
+            bias,
             mask_b,
             scale=scale_f,
             fallback=lambda qa, ka, va, ba, ma: _biased_attention_reference(qa, ka, va, ba, ma, scale=scale_f),

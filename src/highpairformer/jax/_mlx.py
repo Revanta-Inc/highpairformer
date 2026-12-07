@@ -133,7 +133,7 @@ def supports_swiglu(dtype: Any, channels: int, w12: Any, w3: Any) -> bool:
     hidden = int(w3.shape[-1])
     return (
         channels % 64 == 0
-        and channels <= 512
+        and channels <= 1024
         and hidden > 0
         and hidden % 32 == 0
         and w3.shape == (channels, hidden)
@@ -191,6 +191,32 @@ def _register_swiglu_handler(name: str, *, residual: bool, has_update: bool, com
             x, nw, nb, w12, w3 = args
             update = None
         comp = _to_mx_dtype(comp_name)
+        rows = math.prod(x.shape[:-1])
+        hidden = int(w3.shape[1])
+        # Row-chunk very large SwiGLU transitions so [rows, hidden] stays bounded to <= 64 MiB.
+        if rows > 0 and rows * hidden * comp.size >= (128 << 20):
+            row_bytes = max(1, hidden * comp.size)
+            chunk_rows = max(64, ((64 << 20) // row_bytes) // 64 * 64)
+            if chunk_rows < rows:
+                x2d = x.reshape(rows, x.shape[-1])
+                u2d = None if update is None else update.reshape(rows, x.shape[-1])
+                chunks: list[Any] = []
+                for start in range(0, rows, chunk_rows):
+                    stop = min(rows, start + chunk_rows)
+                    chunk = hpf.swiglu_transition(
+                        x2d[start:stop],
+                        nw,
+                        nb,
+                        w12,
+                        w3,
+                        eps=eps,
+                        residual=residual,
+                        update=None if u2d is None else u2d[start:stop],
+                        matmul_dtype=comp,
+                    )
+                    mx.eval(chunk)
+                    chunks.append(chunk)
+                return mx.concatenate(chunks, axis=0).reshape(x.shape)
         return hpf.swiglu_transition(
             x, nw, nb, w12, w3, eps=eps, residual=residual, update=update, matmul_dtype=comp
         )
@@ -312,18 +338,23 @@ def mark_triattn(
     """Emit a named ``jit`` node for triangle attention that lowers to ``highpairformer.mlx``."""
     has_mask = mask is not None
     name = f"hpf_mlx_triattn_{int(has_mask)}_{layout}_{_encode_eps(scale)}"
+    out_only_name = f"{name}_out_only"
 
     if name not in _CUSTOM_HANDLERS:
         _register_triattn_handler(name, has_mask=has_mask, scale=float(scale), layout=layout)
+        _register_triattn_handler(out_only_name, has_mask=has_mask, scale=float(scale), layout=layout, out_only=True)
 
     if has_mask:
         return _named_jit(name, lambda qa, ka, va, ba, ma: fallback(qa, ka, va, ba, ma))(q, k, v, bias, mask)
     return _named_jit(name, lambda qa, ka, va, ba: fallback(qa, ka, va, ba, None))(q, k, v, bias)
 
 
-def _register_triattn_handler(name: str, *, has_mask: bool, scale: float, layout: str) -> None:
+def _register_triattn_handler(
+    name: str, *, has_mask: bool, scale: float, layout: str, out_only: bool = False
+) -> None:
     def handler(*args: Any) -> Any:
         from highpairformer import mlx as hpf
+        from highpairformer.mlx.triattn import _triangle_attention_output_only
 
         if has_mask:
             q, k, v, bias, mask = args
@@ -332,9 +363,11 @@ def _register_triattn_handler(name: str, *, has_mask: bool, scale: float, layout
             mask = None
         if q.ndim != 5 or q.shape[-1] > 128 or q.size == 0 or k.size == 0:
             return None
+        if out_only:
+            return _triangle_attention_output_only(q, k, v, bias, mask, scale=scale, layout=layout)
         return hpf.triangle_attention(q, k, v, bias, mask, scale=scale, layout=layout)
 
-    _register_custom(name, handler, nin=5 if has_mask else 4, nout=3)
+    _register_custom(name, handler, nin=5 if has_mask else 4, nout=1 if out_only else 3)
 
 
 # ---------------------------------------------------------------------------
@@ -470,10 +503,42 @@ def _to_jax(arr: Any, aval: Any) -> Any:
 
 
 # ---------------------------------------------------------------------------
-# Bit-exact JAX Threefry2x32 PRNG in MLX
+# Bit-exact JAX Threefry2x32 PRNG in MLX (fused Metal kernels + CPU fallback)
 
 _THREEFRY_ROTATIONS = (13, 15, 26, 6, 17, 29, 16, 24)
 _THREEFRY_CONST = 0x1BD11BDA
+
+
+def _grid_2d(count: int, batch: int) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    gx = min(count, 65536)
+    gy = (count + 65535) // 65536
+    return (gx, gy, batch), (min(gx, 256), 1, 1)
+
+
+@functools.cache
+def _threefry_bits_kernel() -> Callable[..., Any]:
+    from highpairformer.kernels.metal._shaders import THREEFRY_BITS, THREEFRY_HEADER
+
+    return mx.fast.metal_kernel(
+        name="hpf_threefry2x32_bits",
+        input_names=["keys", "n_out"],
+        output_names=["out"],
+        header=THREEFRY_HEADER,
+        source=THREEFRY_BITS,
+    )
+
+
+@functools.cache
+def _threefry_apply_kernel() -> Callable[..., Any]:
+    from highpairformer.kernels.metal._shaders import THREEFRY_APPLY, THREEFRY_HEADER
+
+    return mx.fast.metal_kernel(
+        name="hpf_threefry2x32_apply",
+        input_names=["keys", "x0", "x1"],
+        output_names=["y0", "y1"],
+        header=THREEFRY_HEADER,
+        source=THREEFRY_APPLY,
+    )
 
 
 @functools.cache
@@ -497,6 +562,56 @@ def _threefry_compiled() -> Callable[[Any, Any, Any, Any], tuple[Any, Any]]:
     return mx.compile(_threefry2x32)
 
 
+def _threefry_pair(key: Any, x0: Any, x1: Any) -> tuple[Any, Any]:
+    """Run Threefry2x32 on ``key [..., 2]`` and uint32 counters ``x0, x1``."""
+    x_shape = mx.broadcast_shapes(x0.shape, x1.shape)
+    lead_key = key.shape[:-1]
+    if _mlx_gpu_available() and mx.default_device() == mx.gpu and math.prod(x_shape) > 0:
+        if x_shape and len(lead_key) <= len(x_shape):
+            # Keep trailing counter dims flattened into `count` when key broadcasts over them.
+            key_ndim = len(lead_key)
+            b_shape = mx.broadcast_shapes(lead_key, x_shape[:key_ndim]) if key_ndim else ()
+            tail_shape = x_shape[key_ndim:]
+            batch = math.prod(b_shape) if b_shape else 1
+            count = math.prod(tail_shape) if tail_shape else 1
+            full_shape = (*b_shape, *tail_shape)
+            keys_2d = (
+                mx.broadcast_to(key, (*b_shape, 2)).reshape(batch, 2).astype(mx.uint32)
+                if b_shape
+                else key.reshape(1, 2).astype(mx.uint32)
+            )
+            x0_2d = mx.broadcast_to(x0, full_shape).reshape(batch, count).astype(mx.uint32)
+            x1_2d = mx.broadcast_to(x1, full_shape).reshape(batch, count).astype(mx.uint32)
+            grid, tg = _grid_2d(count, batch)
+            y0, y1 = _threefry_apply_kernel()(
+                inputs=[keys_2d, x0_2d, x1_2d],
+                grid=grid,
+                threadgroup=tg,
+                output_shapes=[(batch, count), (batch, count)],
+                output_dtypes=[mx.uint32, mx.uint32],
+            )
+            return y0.reshape(full_shape), y1.reshape(full_shape)
+        full_shape = mx.broadcast_shapes(lead_key, x_shape)
+        batch = math.prod(full_shape) if full_shape else 1
+        keys_2d = mx.broadcast_to(key, (*full_shape, 2)).reshape(batch, 2).astype(mx.uint32)
+        x0_2d = mx.broadcast_to(x0, full_shape).reshape(batch, 1).astype(mx.uint32)
+        x1_2d = mx.broadcast_to(x1, full_shape).reshape(batch, 1).astype(mx.uint32)
+        grid, tg = _grid_2d(1, batch)
+        y0, y1 = _threefry_apply_kernel()(
+            inputs=[keys_2d, x0_2d, x1_2d],
+            grid=grid,
+            threadgroup=tg,
+            output_shapes=[(batch, 1), (batch, 1)],
+            output_dtypes=[mx.uint32, mx.uint32],
+        )
+        return y0.reshape(full_shape), y1.reshape(full_shape)
+    k0, k1 = key[..., 0], key[..., 1]
+    while k0.ndim < x0.ndim:
+        k0 = mx.expand_dims(k0, axis=-1)
+        k1 = mx.expand_dims(k1, axis=-1)
+    return _threefry_compiled()(k0, k1, x0, x1)
+
+
 def _threefry_2x32_apply(key: Any, count: Any) -> Any:
     """Apply Threefry2x32 to key ``[..., 2]`` and uint32 counter ``[..., n]`` -> ``[..., n]``."""
     n = count.shape[-1]
@@ -506,13 +621,7 @@ def _threefry_2x32_apply(key: Any, count: Any) -> Any:
     half = count.shape[-1] // 2
     x0 = count[..., :half]
     x1 = count[..., half:]
-    k0 = key[..., 0:1]
-    k1 = key[..., 1:2]
-    # Broadcast key over extra dims if needed
-    while k0.ndim < x0.ndim:
-        k0 = mx.expand_dims(k0, axis=-2)
-        k1 = mx.expand_dims(k1, axis=-2)
-    y0, y1 = _threefry_compiled()(k0, k1, x0, x1)
+    y0, y1 = _threefry_pair(key, x0, x1)
     out = mx.concatenate([y0, y1], axis=-1)
     return out[..., :n] if pad else out
 
@@ -520,9 +629,24 @@ def _threefry_2x32_apply(key: Any, count: Any) -> Any:
 def _prng_split(key: Any, shape: tuple[int, ...]) -> Any:
     # Matches JAX's default ``threefry_partitionable=True`` (``_threefry_split_foldlike``).
     num = math.prod(shape)
+    lead = key.shape[:-1]
+    if num == 0:
+        return mx.zeros((*lead, *shape, 2), dtype=mx.uint32)
+    if _mlx_gpu_available() and mx.default_device() == mx.gpu:
+        batch = math.prod(lead) if lead else 1
+        keys_2d = key.reshape(batch, 2).astype(mx.uint32)
+        grid, tg = _grid_2d(num, batch)
+        out = _threefry_bits_kernel()(
+            inputs=[keys_2d, mx.array([num], dtype=mx.uint64)],
+            template=[("T", mx.uint32), ("BitWidth", 0)],
+            grid=grid,
+            threadgroup=tg,
+            output_shapes=[(batch, num, 2)],
+            output_dtypes=[mx.uint32],
+        )[0]
+        return out.reshape(*lead, *shape, 2)
     c0 = mx.zeros((num,), dtype=mx.uint32)
     c1 = mx.arange(num, dtype=mx.uint32)
-    lead = key.shape[:-1]
     k0, k1 = key[..., 0:1], key[..., 1:2]
     y0, y1 = _threefry_compiled()(k0, k1, c0, c1)
     return mx.stack([y0, y1], axis=-1).reshape(*lead, *shape, 2)
@@ -531,7 +655,7 @@ def _prng_split(key: Any, shape: tuple[int, ...]) -> Any:
 def _prng_fold_in(key: Any, data: Any) -> Any:
     d = data.astype(mx.uint32)
     z = mx.zeros_like(d)
-    y0, y1 = _threefry_compiled()(key[..., 0], key[..., 1], z, d)
+    y0, y1 = _threefry_pair(key, z, d)
     return mx.stack([y0, y1], axis=-1)
 
 
@@ -539,8 +663,27 @@ def _prng_bits(key: Any, bit_width: int, shape: tuple[int, ...]) -> Any:
     # Matches JAX's default ``threefry_partitionable=True`` (``_raw_bits_to_random_bits``):
     # raw_bits computes (y0, y1) for each element; 64-bit combines (y0 << 32) | y1,
     # while <=32-bit XORs the two streams (y0 ^ y1) and truncates to bit_width.
+    dtype_map = {8: mx.uint8, 16: mx.uint16, 32: mx.uint32, 64: mx.uint64}
+    out_dt = dtype_map.get(bit_width)
+    if out_dt is None:
+        raise ValueError(f"unsupported random_bits width: {bit_width}")
     size = math.prod(shape)
     lead = key.shape[:-1]
+    if size == 0:
+        return mx.zeros((*lead, *shape), dtype=out_dt)
+    if _mlx_gpu_available() and mx.default_device() == mx.gpu:
+        batch = math.prod(lead) if lead else 1
+        keys_2d = key.reshape(batch, 2).astype(mx.uint32)
+        grid, tg = _grid_2d(size, batch)
+        out = _threefry_bits_kernel()(
+            inputs=[keys_2d, mx.array([size], dtype=mx.uint64)],
+            template=[("T", out_dt), ("BitWidth", bit_width)],
+            grid=grid,
+            threadgroup=tg,
+            output_shapes=[(batch, size)],
+            output_dtypes=[out_dt],
+        )[0]
+        return out.reshape((*lead, *shape))
     k0, k1 = key[..., 0:1], key[..., 1:2]
     c0 = mx.zeros((size,), dtype=mx.uint32)
     c1 = mx.arange(size, dtype=mx.uint32)
@@ -549,19 +692,25 @@ def _prng_bits(key: Any, bit_width: int, shape: tuple[int, ...]) -> Any:
         out = mx.bitwise_or(mx.left_shift(y0.astype(mx.uint64), 32), y1.astype(mx.uint64))
     else:
         word = mx.bitwise_xor(y0, y1)
-        if bit_width == 32:
-            out = word
-        elif bit_width == 16:
-            out = word.astype(mx.uint16)
-        elif bit_width == 8:
-            out = word.astype(mx.uint8)
-        else:
-            raise ValueError(f"unsupported random_bits width: {bit_width}")
+        out = word if bit_width == 32 else word.astype(out_dt)
     return out.reshape((*lead, *shape))
 
 
 # ---------------------------------------------------------------------------
 # Primitive lowering helpers
+
+
+@functools.cache
+def _gemm_16_to_fp32_kernel() -> Callable[..., Any]:
+    from highpairformer.kernels.metal._shaders import GEMM_16_TO_FP32
+
+    return mx.fast.metal_kernel(
+        name="hpf_gemm_16_to_fp32",
+        input_names=["A", "B"],
+        output_names=["out"],
+        header="#include <metal_simdgroup_matrix>\n",
+        source=GEMM_16_TO_FP32,
+    )
 
 
 def _dot_general(lhs: Any, rhs: Any, *, dimension_numbers: Any, preferred_element_type: Any = None, **_: Any) -> Any:
@@ -571,9 +720,6 @@ def _dot_general(lhs: Any, rhs: Any, *, dimension_numbers: Any, preferred_elemen
 
     orig_dtype = lhs.dtype
     target_dtype = _to_mx_dtype(preferred_element_type) if preferred_element_type is not None else orig_dtype
-    if preferred_element_type is not None and lhs.dtype != target_dtype:
-        lhs = lhs.astype(target_dtype)
-        rhs = rhs.astype(target_dtype)
 
     lhs_free = tuple(i for i in range(lhs.ndim) if i not in lhs_b and i not in lhs_c)
     rhs_free = tuple(i for i in range(rhs.ndim) if i not in rhs_b and i not in rhs_c)
@@ -583,6 +729,57 @@ def _dot_general(lhs: Any, rhs: Any, *, dimension_numbers: Any, preferred_elemen
     k_size = math.prod(lhs.shape[i] for i in lhs_c)
     m_size = math.prod(m_shape)
     n_size = math.prod(n_shape)
+    b_size = math.prod(b_shape) if b_shape else 1
+
+    # Fused 16-bit -> FP32 GEMM when preferred_element_type=float32 on large fp16/bf16 operands:
+    # avoids materializing full FP32 copies of LHS and RHS in device memory.
+    if (
+        target_dtype == mx.float32
+        and lhs.dtype in (mx.float16, mx.bfloat16)
+        and rhs.dtype == lhs.dtype
+        and (lhs.nbytes + rhs.nbytes) >= (4 << 20)
+        and m_size > 0
+        and n_size > 0
+        and k_size > 0
+        and b_size > 0
+        and b_size < (1 << 31)
+        and m_size < (1 << 31)
+        and n_size < (1 << 31)
+        and _mlx_gpu_available()
+        and mx.default_device() == mx.gpu
+    ):
+        from highpairformer.mlx import _metal
+
+        lhs_perm = lhs_b + lhs_free + lhs_c
+        if lhs_perm != tuple(range(lhs.ndim)):
+            lhs = mx.transpose(lhs, lhs_perm)
+        a_3d = lhs.reshape(b_size, m_size, k_size)
+
+        rhs_nt_perm = rhs_b + rhs_free + rhs_c
+        rhs_nn_perm = rhs_b + rhs_c + rhs_free
+        if rhs_nt_perm == tuple(range(rhs.ndim)):
+            b_3d = rhs.reshape(b_size, n_size, k_size)
+            trans_b = True
+        else:
+            if rhs_nn_perm != tuple(range(rhs.ndim)):
+                rhs = mx.transpose(rhs, rhs_nn_perm)
+            b_3d = rhs.reshape(b_size, k_size, n_size)
+            trans_b = False
+
+        native_tile = lhs.dtype == mx.float16 or _metal.gpu_capabilities().dynamic_caching
+        out = _gemm_16_to_fp32_kernel()(
+            inputs=[a_3d, b_3d],
+            template=[("T", lhs.dtype), ("TransB", trans_b), ("NativeTile", native_tile)],
+            grid=(128 * ((n_size + 63) // 64), (m_size + 63) // 64, b_size),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(b_size, m_size, n_size)],
+            output_dtypes=[mx.float32],
+        )[0]
+        return out.reshape(*b_shape, *m_shape, *n_shape)
+
+    if preferred_element_type is not None and lhs.dtype != target_dtype:
+        lhs = lhs.astype(target_dtype)
+        rhs = rhs.astype(target_dtype)
 
     # Fast path: preserve NT / TN / NN transpose views without copying!
     lhs_perm = lhs_b + lhs_free + lhs_c
@@ -780,16 +977,17 @@ def _gather(
         return gathered
 
     # Windowed gather: broadcast start coordinates over the retained window axes.
+    # Use int64 flat indexing so operands with > 2**31 elements never overflow.
     window_dims = [d for d in range(operand.ndim) if d not in collapsed and d not in op_batch]
     batch_shape = [1] * out_ndim
     for axis, size in zip(batch_out_dims, idx_shape, strict=True):
         batch_shape[axis] = size
-    flat_index = mx.array(0, dtype=mx.int32)
+    flat_index = mx.array(0, dtype=mx.int64)
     valid = mx.array(True)
     for dim, extent in enumerate(operand.shape):
-        coord = mx.array(0, dtype=mx.int32)
+        coord = mx.array(0, dtype=mx.int64)
         if dim in start_map:
-            start = start_indices[..., start_map.index(dim)].reshape(tuple(batch_shape))
+            start = start_indices[..., start_map.index(dim)].reshape(tuple(batch_shape)).astype(mx.int64)
             limit = extent - slice_sizes[dim]
             valid = valid & (start >= 0) & (start <= limit)
             coord = mx.clip(start, 0, limit)
@@ -800,7 +998,7 @@ def _gather(
                 axis, size = offset_dims[window_dims.index(dim)], slice_sizes[dim]
             shape = [1] * out_ndim
             shape[axis] = size
-            coord = coord + mx.arange(size, dtype=mx.int32).reshape(tuple(shape))
+            coord = coord + mx.arange(size, dtype=mx.int64).reshape(tuple(shape))
         flat_index = flat_index * extent + coord
     out = mx.take(operand.reshape(-1), flat_index)
     if getattr(mode, "name", "") == "FILL_OR_DROP" and fill_value is not None:
@@ -1005,16 +1203,80 @@ def _dynamic_update_slice(operand: Any, update: Any, *start_indices: Any) -> Any
     return out
 
 
+@functools.cache
+def _searchsorted_kernel() -> Callable[..., Any]:
+    from highpairformer.kernels.metal._shaders import SEARCHSORTED
+
+    return mx.fast.metal_kernel(
+        name="hpf_searchsorted",
+        input_names=["a", "v"],
+        output_names=["out"],
+        source=SEARCHSORTED,
+    )
+
+
 def _searchsorted(a: Any, v: Any, *, side: str = "left") -> Any:
     # a: [..., N], v: [...] or [..., K] (same leading batch dims or broadcastable)
-    if v.ndim == a.ndim and a.ndim >= 2:
-        a_exp = mx.expand_dims(a, axis=-2)
-        v_exp = mx.expand_dims(v, axis=-1)
+    n = a.shape[-1]
+    if n == 0:
+        out_shape = (
+            (*mx.broadcast_shapes(a.shape[:-1], v.shape[:-1]), v.shape[-1])
+            if (a.ndim >= 2 and v.ndim == a.ndim)
+            else (mx.broadcast_shapes(a.shape[:-1], v.shape) if a.ndim >= 2 else v.shape)
+        )
+        return mx.zeros(out_shape, dtype=mx.int32)
+
+    dt = mx.result_type(a, v)
+    a_c = a.astype(dt)
+    v_c = v.astype(dt)
+    if a_c.ndim == 1:
+        out_shape = v_c.shape
+        batch, k = 1, v_c.size
+        a2 = a_c.reshape(1, n)
+        v2 = v_c.reshape(1, k)
+    elif v_c.ndim == a_c.ndim:
+        b_shape = mx.broadcast_shapes(a_c.shape[:-1], v_c.shape[:-1])
+        k = v_c.shape[-1]
+        out_shape = (*b_shape, k)
+        batch = math.prod(b_shape) if b_shape else 1
+        a2 = mx.broadcast_to(a_c, (*b_shape, n)).reshape(batch, n)
+        v2 = mx.broadcast_to(v_c, out_shape).reshape(batch, k)
     else:
-        a_exp = a
-        v_exp = mx.expand_dims(v, axis=-1)
-    cmp = (a_exp < v_exp) if side == "left" else (a_exp <= v_exp)
-    return mx.sum(cmp, axis=-1).astype(mx.int32)
+        b_shape = mx.broadcast_shapes(a_c.shape[:-1], v_c.shape)
+        out_shape = b_shape
+        batch = math.prod(b_shape) if b_shape else 1
+        k = 1
+        a2 = mx.broadcast_to(a_c, (*b_shape, n)).reshape(batch, n)
+        v2 = mx.broadcast_to(v_c, b_shape).reshape(batch, 1)
+
+    if k == 0 or batch == 0:
+        return mx.zeros(out_shape, dtype=mx.int32)
+
+    if _mlx_gpu_available() and mx.default_device() == mx.gpu:
+        grid, tg = _grid_2d(k, batch)
+        out = _searchsorted_kernel()(
+            inputs=[a2, v2],
+            template=[("T", dt), ("Right", side == "right")],
+            grid=grid,
+            threadgroup=tg,
+            output_shapes=[(batch, k)],
+            output_dtypes=[mx.int32],
+        )[0]
+        return out.reshape(out_shape)
+
+    # Pure-MLX O(log N) binary search fallback (CPU)
+    lo = mx.zeros((batch, k), dtype=mx.int32)
+    hi = mx.full((batch, k), n, dtype=mx.int32)
+    steps = (n).bit_length()
+    for _ in range(steps):
+        mid = mx.right_shift(lo + hi, 1)
+        mid_clamped = mx.minimum(mid, n - 1)
+        vals = mx.take_along_axis(a2, mid_clamped, axis=-1) if a2.shape[0] == batch else mx.take(a2[0], mid_clamped)
+        go_right = mx.logical_not(v2 < vals) if side == "right" else mx.logical_not(v2 <= vals)
+        go_right = go_right & (lo < hi)
+        lo = mx.where(go_right, mid + 1, lo)
+        hi = mx.where(go_right, hi, mx.where(lo < hi, mid, hi))
+    return lo.reshape(out_shape)
 
 
 def _nextafter(x: Any, y: Any) -> Any:
@@ -1448,6 +1710,10 @@ def _eval_eqn(
                     for x, y in zip(carry, updated, strict=True)
                 ]
             carry = updated
+            if not in_compile:
+                carry_arrays = [a for a in carry if isinstance(a, mx.array)]
+                if carry_arrays:
+                    mx.async_eval(*carry_arrays)
 
     if name == "scan":
         return _eval_scan(p, vals, scan_depth=scan_depth, in_compile=in_compile, cache=cache, pending=pending)
@@ -1507,15 +1773,10 @@ class _JaxprPlan:
 
 
 class _ScanPlan:
-    __slots__ = ("const_casts", "xs_casts")
+    __slots__ = ("const_casts",)
 
-    def __init__(
-        self,
-        const_casts: list[tuple[int, Any]],
-        xs_casts: list[tuple[int, Any]],
-    ) -> None:
+    def __init__(self, const_casts: list[tuple[int, Any]]) -> None:
         self.const_casts = const_casts
-        self.xs_casts = xs_casts
 
 
 class _ExecCache:
@@ -1648,12 +1909,16 @@ def _register_ln_handler(name: str, *, has_weight: bool, has_bias: bool, out_dty
             return mx.zeros(shape, dtype=out_dt)
         w32 = None if w is None else w.astype(mx.float32)
         b32 = None if b is None else b.astype(mx.float32)
-        if x.dtype in (mx.float16, mx.bfloat16) and out_dt == x.dtype and c % 32 == 0 and c <= 1024:
+        if x.dtype in (mx.float16, mx.bfloat16) and out_dt in (x.dtype, mx.float32) and c % 32 == 0 and c <= 1024:
             from highpairformer.mlx.trimul import ln_half
 
             nw = mx.ones((c,), mx.float32) if w32 is None else w32
             nb = mx.zeros((c,), mx.float32) if b32 is None else b32
-            return ln_half(x.reshape(rows, c), nw, nb, mx.array([eps], mx.float32)).reshape(shape)
+            return ln_half(x.reshape(rows, c), nw, nb, mx.array([eps], mx.float32), out_dtype=out_dt).reshape(shape)
+        if x.dtype in (mx.float16, mx.bfloat16) and out_dt == x.dtype:
+            w_dt = None if w is None else w.astype(x.dtype)
+            b_dt = None if b is None else b.astype(x.dtype)
+            return mx.fast.layer_norm(x, w_dt, b_dt, eps)
         if x.dtype == mx.float32 and out_dt == mx.float32:
             return mx.fast.layer_norm(x, w32, b32, eps)
         return mx.fast.layer_norm(x.astype(mx.float32), w32, b32, eps).astype(out_dt)
@@ -1725,11 +1990,17 @@ def _fuse_layer_norms(
             cur = src
         return None
 
-    def is_mean_last_axis(var: Any, expected_in: Var, ndim: int, c: int) -> list[int] | None:
+    def is_mean_last_axis(var: Any, expected_in: Var, ndim: int, c: int, *, root_uses: int = 1) -> list[int] | None:
         """Check `mean(expected_in, axis=-1, keepdims=True)` in `div(bcast(sum))` or `bcast(div(sum))` form."""
 
-        def unwrap_scale(v: Any) -> tuple[Any, int] | None:
-            hit = single_def(v)
+        def get_def(v: Any, max_uses: int = 1) -> tuple[int, Any] | None:
+            if not isinstance(v, Var) or v in outvar_set or len(uses.get(v, ())) != max_uses:
+                return None
+            idx = defs.get(v)
+            return None if idx is None else (idx, eqns[idx])
+
+        def unwrap_scale(v: Any, max_uses: int = 1) -> tuple[Any, int] | None:
+            hit = get_def(v, max_uses)
             if hit is None:
                 return None
             idx, eqn = hit
@@ -1745,8 +2016,8 @@ def _fuse_layer_norms(
                         return eqn.invars[1 - slot], idx
             return None
 
-        def unwrap_bcast(v: Any) -> tuple[Any, int] | None:
-            hit = single_def(v)
+        def unwrap_bcast(v: Any, max_uses: int = 1) -> tuple[Any, int] | None:
+            hit = get_def(v, max_uses)
             if hit is None:
                 return None
             idx, eqn = hit
@@ -1757,10 +2028,10 @@ def _fuse_layer_norms(
             return None
 
         for first, second in ((unwrap_scale, unwrap_bcast), (unwrap_bcast, unwrap_scale)):
-            s1 = first(var)
+            s1 = first(var, root_uses)
             if s1 is None:
                 continue
-            s2 = second(s1[0])
+            s2 = second(s1[0], 1)
             if s2 is None:
                 continue
             red = single_def(s2[0])
@@ -1800,7 +2071,7 @@ def _fuse_layer_norms(
             continue
         var_var, eps_val = eps_pair
 
-        # 2. mul(centered, rsqrt_var)
+        # 2. mul(centered, rsqrt_var) -> centered = sub(x32, mean)
         mul_norm_idx, mul_norm_slot, mul_norm_eqn = mul_hit
         if mul_norm_eqn.primitive.name != "mul":
             continue
@@ -1809,17 +2080,55 @@ def _fuse_layer_norms(
             continue
         centered_uses = uses.get(centered_var, ())
         c_aval = getattr(centered_var, "aval", None)
-        if len(centered_uses) != 2 or c_aval is None or c_aval.ndim < 1 or c_aval.dtype != jnp.float32:
+        if c_aval is None or c_aval.ndim < 1 or c_aval.dtype != jnp.float32:
             continue
         ndim, channels = c_aval.ndim, int(c_aval.shape[-1])
         if channels <= 0:
             continue
 
-        # 3. square(centered) -> mean(square(centered)) == var_var
-        sq_candidates = [u_idx for u_idx, _ in centered_uses if u_idx != mul_norm_idx]
-        if len(sq_candidates) != 1:
+        # 3. centered = sub(x32, mean(x32))
+        sub_idx = defs.get(centered_var)
+        if sub_idx is None or eqns[sub_idx].primitive.name != "sub":
             continue
-        sq_idx = sq_candidates[0]
+        x32_var, mean_var = eqns[sub_idx].invars
+        if not isinstance(x32_var, Var):
+            continue
+
+        # 4. square(centered) -> mean(square(centered)) == var_var.
+        # Support both shared `centered = x - mean` (2 uses) and duplicated
+        # `sub(x, mean)` (e.g. `var = mean((x - mean)**2); (x - mean) * rsqrt(...)`).
+        extra_sub_idx: int | None = None
+        if len(centered_uses) == 2:
+            sq_candidates = [u_idx for u_idx, _ in centered_uses if u_idx != mul_norm_idx]
+            if len(sq_candidates) != 1:
+                continue
+            sq_idx = sq_candidates[0]
+        elif len(centered_uses) == 1:
+            # Find the sibling `centered2 = sub(x32_var, mean_var)` used by `square`.
+            sq_idx = -1
+            for u_idx, u_slot in uses.get(x32_var, ()):
+                if u_idx == sub_idx or u_slot != 0:
+                    continue
+                cand_eqn = eqns[u_idx]
+                if cand_eqn.primitive.name != "sub" or cand_eqn.invars[1] is not mean_var:
+                    continue
+                c2_var = cand_eqn.outvars[0]
+                c2_hit = single_use(c2_var)
+                if c2_hit is not None:
+                    extra_sub_idx = u_idx
+                    sq_idx = c2_hit[0]
+                    break
+            if sq_idx < 0:
+                continue
+        else:
+            continue
+
+        mean_idxs = is_mean_last_axis(
+            mean_var, x32_var, ndim, channels, root_uses=2 if extra_sub_idx is not None else 1
+        )
+        if mean_idxs is None:
+            continue
+
         sq_eqn = eqns[sq_idx]
         if not (
             sq_eqn.primitive.name == "square"
@@ -1833,24 +2142,16 @@ def _fuse_layer_norms(
         if var_mean_idxs is None:
             continue
 
-        # 4. centered = sub(x32, mean(x32))
-        sub_idx = defs.get(centered_var)
-        if sub_idx is None or eqns[sub_idx].primitive.name != "sub":
-            continue
-        x32_var, mean_var = eqns[sub_idx].invars
-        if not isinstance(x32_var, Var):
-            continue
-        mean_idxs = is_mean_last_axis(mean_var, x32_var, ndim, channels)
-        if mean_idxs is None:
-            continue
-
         matched_idxs: list[int] = [*mean_idxs, sub_idx, sq_idx, *var_mean_idxs, add_eps_idx, rsqrt_idx, mul_norm_idx]
+        if extra_sub_idx is not None:
+            matched_idxs.append(extra_sub_idx)
 
         # 5. Optional input cast x -> f32
         x_orig: Var = x32_var
+        expected_x32_uses = 3 if extra_sub_idx is not None else 2
         if (
             x32_var not in outvar_set
-            and len(uses.get(x32_var, ())) == 2
+            and len(uses.get(x32_var, ())) == expected_x32_uses
             and (cast_in_idx := defs.get(x32_var)) is not None
         ):
             cast_in_eqn = eqns[cast_in_idx]
@@ -1967,6 +2268,25 @@ def _build_jaxpr_plan(jaxpr: Jaxpr) -> _JaxprPlan:
                             [y_var, *consumer.invars[2:]],
                             list(consumer.outvars),
                         )
+
+    # Skip float32 lse/amax allocations when triangle_attention's statistics outputs are unused.
+    for idx, eqn in enumerate(eqns):
+        if idx in skip or idx in overrides:
+            continue
+        jname = _matches_custom(eqn)
+        if jname is None or not jname.startswith("hpf_mlx_triattn_") or jname.endswith("_out_only"):
+            continue
+        out_only_name = f"{jname}_out_only"
+        if out_only_name not in _CUSTOM_HANDLERS or len(eqn.outvars) != 3:
+            continue
+        lse_var, amax_var = eqn.outvars[1], eqn.outvars[2]
+        if (
+            lse_var not in outvar_set
+            and amax_var not in outvar_set
+            and not uses.get(lse_var)
+            and not uses.get(amax_var)
+        ):
+            overrides[idx] = (out_only_name, list(eqn.invars), [eqn.outvars[0]])
 
     _fuse_layer_norms(eqns, uses, outvar_set, skip, overrides)
 
@@ -2089,22 +2409,25 @@ def _get_scan_plan(
         return cache.scan_plans[key]
 
     const_casts: list[tuple[int, Any]] = []
-    xs_casts: list[tuple[int, Any]] = []
     if length >= 2:
         for idx in range(num_consts):
             dt = _infer_var_cast_target(jaxpr, jaxpr.invars[idx])
             if dt is not None:
                 const_casts.append((idx, dt))
-        xs_offset = num_consts + num_carry
-        for idx in range(len(jaxpr.invars) - xs_offset):
-            dt = _infer_var_cast_target(jaxpr, jaxpr.invars[xs_offset + idx])
-            if dt is not None:
-                xs_casts.append((idx, dt))
 
-    plan = _ScanPlan(const_casts, xs_casts)
+    plan = _ScanPlan(const_casts)
     if cache is not None:
         cache.scan_plans[key] = plan
     return plan
+
+
+def _is_heavy_pair_custom(jname: str, eqn: Any) -> bool:
+    if jname.startswith(("hpf_mlx_trimul_", "hpf_mlx_triattn_")):
+        return True
+    if jname.startswith("hpf_mlx_swiglu_"):
+        x_aval = getattr(eqn.invars[0], "aval", None)
+        return getattr(x_aval, "ndim", 0) >= 3
+    return False
 
 
 def _compilable_scan_cost(jaxpr: Jaxpr) -> int | None:
@@ -2134,7 +2457,10 @@ def _compilable_scan_cost(jaxpr: Jaxpr) -> int | None:
             if cost > 20:
                 return None
         elif name == "jit":
-            if _matches_custom(eqn) is not None:
+            matched = _matches_custom(eqn)
+            if matched is not None:
+                if _is_heavy_pair_custom(matched, eqn):
+                    return None
                 continue
             inner_cost = _compilable_scan_cost(eqn.params["jaxpr"].jaxpr)
             if inner_cost is None:
@@ -2173,13 +2499,12 @@ def _eval_scan(
 
     scan_plan = _get_scan_plan(jaxpr, num_consts, num_carry, length, cache)
 
-    # Hoist loop-invariant weight casts out of the scan loop (LICM).
+    # Hoist loop-invariant constant casts out of the scan loop (LICM).
+    # Intentionally do NOT hoist per-step `xs` casts: each slice `xs[i]` is used once,
+    # so casting the full stacked tensor upfront would duplicate all layers in memory.
     for idx, dt in scan_plan.const_casts:
         if consts[idx].dtype != dt:
             consts[idx] = consts[idx].astype(dt)
-    for idx, dt in scan_plan.xs_casts:
-        if xs[idx].dtype != dt:
-            xs[idx] = xs[idx].astype(dt)
 
     if in_compile:
 
@@ -2213,11 +2538,16 @@ def _eval_scan(
     indices = range(length - 1, -1, -1) if reverse else range(length)
     ys_lists: list[list[Any]] | None = None
 
-    # Async-pipeline GPU command buffers on long scans (or whenever host callbacks are present)
-    # to bound peak memory, saturate Metal, and sync step progress callbacks at step boundaries.
+    # Async-pipeline GPU command buffers on long scans, large carries (regardless of nesting depth),
+    # or whenever host callbacks are present to bound peak memory and saturate Metal.
+    carry_bytes = sum(a.nbytes for a in carry if isinstance(a, mx.array))
     if in_compile:
         eval_stride = 0
-    elif (scan_depth == 0 and length >= 4) or _get_jaxpr_plan(jaxpr, cache).has_host_callback:
+    elif (
+        (scan_depth == 0 and length >= 4)
+        or carry_bytes >= (16 << 20)
+        or _get_jaxpr_plan(jaxpr, cache).has_host_callback
+    ):
         eval_stride = 1
     elif length >= 16:
         eval_stride = 4
@@ -2235,7 +2565,10 @@ def _eval_scan(
             for slot, item in zip(ys_lists, y_i, strict=True):
                 slot.append(item)
         if eval_stride and (step_idx + 1) % eval_stride == 0 and step_idx + 1 < length:
-            mx.async_eval(*carry, *(y_i or ()))
+            if carry_bytes >= (16 << 20):
+                mx.eval(*carry, *(y_i or ()))
+            else:
+                mx.async_eval(*carry, *(y_i or ()))
 
     if ys_lists is None:
         ys_out: list[Any] = []
@@ -2287,11 +2620,13 @@ def _eval_jaxpr(
         if idx in plan.skip:
             continue
         override = plan.overrides.get(idx)
+        heavy_custom = False
         if override is not None:
             handler_name, in_atoms, out_vars = override
             in_vals = [read(atom) for atom in in_atoms]
             result = _CUSTOM_HANDLERS[handler_name][2](*in_vals)
             out_vals = list(result) if isinstance(result, tuple) else [result]
+            heavy_custom = handler_name.startswith(("hpf_mlx_trimul_", "hpf_mlx_triattn_", "hpf_mlx_swiglu_"))
         else:
             in_atoms = eqn.invars
             out_vars = eqn.outvars
@@ -2307,9 +2642,18 @@ def _eval_jaxpr(
             out_vals = _eval_eqn(
                 eqn, in_vals, scan_depth=scan_depth, in_compile=in_compile, cache=cache, pending=active_pending
             )
+            if eqn.primitive.name == "jit":
+                jname = _matches_custom(eqn)
+                heavy_custom = jname is not None and jname.startswith(
+                    ("hpf_mlx_trimul_", "hpf_mlx_triattn_", "hpf_mlx_swiglu_")
+                )
         if idx in release_after:
             for dead in release_after[idx]:
                 env.pop(dead, None)
+        if heavy_custom and not in_compile:
+            large_outs = [v for v in out_vals if isinstance(v, mx.array) and v.nbytes >= (16 << 20)]
+            if large_outs:
+                mx.eval(*large_outs)
         if local_frontier is not None and any(isinstance(v, mx.array) for v in out_vals):
             for atom in in_atoms:
                 if isinstance(atom, Var):

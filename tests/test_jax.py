@@ -1094,3 +1094,160 @@ def test_is_mlx_array_does_not_import_mlx(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.delitem(sys.modules, "mlx.core", raising=False)
     assert not hpf_jax.is_mlx_array(jnp.zeros(2))
     assert "mlx.core" not in sys.modules
+
+
+@requires_mlx_metal
+def test_threefry_prng_all_widths_split_fold_in_and_memory() -> None:
+    import mlx.core as mx
+
+    key = jax.random.key(1234)
+    for dt in (jnp.uint8, jnp.uint16, jnp.uint32):
+        fn = cueq.jit(lambda k, d=dt: jax.random.bits(k, (17, 29), dtype=d))
+        np.testing.assert_array_equal(np.asarray(fn(key)), np.asarray(jax.random.bits(key, (17, 29), dtype=dt)))
+
+    # Batched keys + split + fold_in
+    @cueq.jit
+    def prng_ops(k: jax.Array, vals: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+        ks = jax.random.split(k, (3, 5))
+        folded = jax.vmap(jax.random.fold_in)(ks[0], vals)
+        bits = jax.vmap(lambda kk: jax.random.bits(kk, (11,), dtype=jnp.uint32))(folded)
+        return jax.random.key_data(ks), jax.random.key_data(folded), bits
+
+    vals = jnp.arange(5, dtype=jnp.int32)
+    ks_m, fd_m, bt_m = prng_ops(key, vals)
+    ks_r = jax.random.split(key, (3, 5))
+    fd_r = jax.vmap(jax.random.fold_in)(ks_r[0], vals)
+    bt_r = jax.vmap(lambda kk: jax.random.bits(kk, (11,), dtype=jnp.uint32))(fd_r)
+    np.testing.assert_array_equal(np.asarray(ks_m), np.asarray(jax.random.key_data(ks_r)))
+    np.testing.assert_array_equal(np.asarray(fd_m), np.asarray(jax.random.key_data(fd_r)))
+    np.testing.assert_array_equal(np.asarray(bt_m), np.asarray(bt_r))
+
+    # Peak memory for an 8 MiB uint8 random tensor must stay near 1x output (not 52x = 416 MiB).
+    big_bits = cueq.jit(lambda k: jax.random.bits(k, (256, 256, 128), dtype=jnp.uint8))
+    _ = big_bits(key)
+    mx.synchronize()
+    mx.clear_cache()
+    base = mx.get_active_memory()
+    mx.reset_peak_memory()
+    out = big_bits(key)
+    peak_mb = (max(mx.get_peak_memory(), mx.get_active_memory()) - base) / (1024**2)
+    del out
+    mx.synchronize()
+    mx.clear_cache()
+    assert peak_mb < 24.0
+
+
+@requires_mlx_metal
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_searchsorted_binary_search_parity(side: str) -> None:
+    a = jnp.asarray([1.0, 2.0, 2.0, 5.0, 10.0], dtype=jnp.float32)
+    v = jnp.asarray([[-1.0, 1.0, 2.0, 2.5], [5.0, 10.0, 12.0, float("nan")]], dtype=jnp.float32)
+    got = cueq.jit(lambda x, y: jnp.searchsorted(x, y, side=side))(a, v)
+    ref = jnp.searchsorted(a, v, side=side)
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))
+
+    # Batched searchsorted via vmap + empty array edge case
+    a_b = jnp.asarray([[0.0, 1.0, 3.0], [2.0, 2.0, 4.0]], dtype=jnp.float32)
+    v_b = jnp.asarray([[0.0, 2.0, 5.0], [1.0, 2.0, 4.0]], dtype=jnp.float32)
+    got_b = cueq.jit(lambda x, y: jax.vmap(lambda r, q: jnp.searchsorted(r, q, side=side))(x, y))(a_b, v_b)
+    ref_b = jax.vmap(lambda r, q: jnp.searchsorted(r, q, side=side))(a_b, v_b)
+    np.testing.assert_array_equal(np.asarray(got_b), np.asarray(ref_b))
+
+    empty_got = cueq.jit(lambda x, y: jnp.searchsorted(x, y, side=side))(jnp.zeros((0,), jnp.float32), v)
+    np.testing.assert_array_equal(np.asarray(empty_got), np.zeros(v.shape, dtype=np.int32))
+
+
+@requires_mlx_metal
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16])
+@pytest.mark.parametrize("trans_b", [False, True])
+def test_dot_general_preferred_f32_fused_gemm_parity(dtype: jnp.dtype, trans_b: bool) -> None:
+    rng = np.random.default_rng(707)
+    # > 4 MiB operands with non-multiple-of-64 dimensions to cover edge tiles.
+    m, k, n = 16400, 130, 70
+    a = jnp.asarray((rng.standard_normal((m, k)) * (k**-0.5)).astype(np.float32), dtype=dtype)
+    b_shape = (n, k) if trans_b else (k, n)
+    b = jnp.asarray((rng.standard_normal(b_shape) * (k**-0.5)).astype(np.float32), dtype=dtype)
+    spec = "mk,nk->mn" if trans_b else "mk,kn->mn"
+
+    got = cueq.jit(lambda x, y: jnp.einsum(spec, x, y, preferred_element_type=jnp.float32))(a, b)
+    ref = jnp.einsum(spec, a, b, preferred_element_type=jnp.float32)
+    assert got.dtype == jnp.float32
+    tol = 2e-2 if dtype == jnp.bfloat16 else 5e-3
+    np.testing.assert_allclose(np.asarray(got), np.asarray(ref), atol=tol, rtol=tol)
+
+
+@requires_mlx_metal
+def test_wide_layernorm_fusion_and_duplicated_sub_form() -> None:
+    from highpairformer.jax import _mlx
+
+    rng = np.random.default_rng(717)
+
+    def duplicated_sub_ln(x: jax.Array, w: jax.Array, b: jax.Array) -> jax.Array:
+        xf = x.astype(jnp.float32)
+        mean = xf.mean(axis=-1, keepdims=True)
+        var = jnp.mean(jnp.square(xf - mean), axis=-1, keepdims=True)
+        return ((xf - mean) * jax.lax.rsqrt(var + 1e-5) * w.astype(jnp.float32) + b.astype(jnp.float32)).astype(x.dtype)
+
+    for channels in (100, 1536):
+        x = jnp.asarray(rng.standard_normal((8, channels)).astype(np.float32), dtype=jnp.bfloat16)
+        w = jnp.asarray(rng.uniform(0.8, 1.2, (channels,)).astype(np.float32), dtype=jnp.bfloat16)
+        b = jnp.asarray(rng.standard_normal((channels,)).astype(np.float32) * 0.1, dtype=jnp.bfloat16)
+        closed = jax.make_jaxpr(duplicated_sub_ln)(x, w, b)
+        plan = _mlx._build_jaxpr_plan(closed.jaxpr)
+        assert any(name.startswith("hpf_mlx_ln_") for name, _, _ in plan.overrides.values())
+
+        got = cueq.jit(duplicated_sub_ln)(x, w, b)
+        ref = duplicated_sub_ln(x, w, b)
+        np.testing.assert_allclose(np.asarray(got, np.float32), np.asarray(ref, np.float32), atol=5e-2, rtol=5e-2)
+
+
+@requires_mlx_metal
+def test_triattn_dead_stats_rewritten_to_output_only() -> None:
+    from highpairformer.jax import _mlx
+
+    rng = np.random.default_rng(727)
+    q = jnp.asarray(rng.standard_normal((1, 4, 17, 2, 32)).astype(np.float32), dtype=jnp.bfloat16)
+    k = jnp.asarray(rng.standard_normal((1, 4, 17, 2, 32)).astype(np.float32), dtype=jnp.bfloat16)
+    v = jnp.asarray(rng.standard_normal((1, 4, 17, 2, 32)).astype(np.float32), dtype=jnp.bfloat16)
+    bias = jnp.asarray(rng.standard_normal((1, 1, 2, 17, 17)).astype(np.float32))
+
+    def out_only_fn(qa, ka, va, ba):
+        return cueq.triangle_attention(qa, ka, va, ba, layout="BNSHD")[0]
+
+    with _mlx.tracing():
+        closed = jax.make_jaxpr(out_only_fn)(q, k, v, bias)
+    plan = _mlx._build_jaxpr_plan(closed.jaxpr)
+    assert any(name.endswith("_out_only") for name, _, _ in plan.overrides.values())
+
+    got = cueq.jit(out_only_fn)(q, k, v, bias)
+    ref = cueq.triangle_attention(q, k, v, bias, layout="BNSHD", fallback=True)[0]
+    np.testing.assert_allclose(np.asarray(got, np.float32), np.asarray(ref, np.float32), atol=4e-2, rtol=4e-2)
+
+
+@requires_mlx_metal
+def test_scan_no_xs_cast_hoist_and_while_loop_parity() -> None:
+    from highpairformer.jax import _mlx
+
+    def run_scan(z: jax.Array, ws: jax.Array) -> jax.Array:
+        def step(carry: jax.Array, w: jax.Array) -> tuple[jax.Array, None]:
+            return carry + w.astype(jnp.bfloat16), None
+
+        out, _ = jax.lax.scan(step, z, ws)
+        return out
+
+    z0 = jnp.zeros((4, 4), dtype=jnp.bfloat16)
+    ws = jnp.ones((3, 4, 4), dtype=jnp.float32)
+    closed = jax.make_jaxpr(run_scan)(z0, ws)
+    scan_eqn = next(e for e in closed.jaxpr.eqns if e.primitive.name == "scan")
+    plan = _mlx._get_scan_plan(scan_eqn.params["jaxpr"].jaxpr, 0, 1, 3, None)
+    assert not hasattr(plan, "xs_casts")
+    np.testing.assert_allclose(
+        np.asarray(cueq.jit(run_scan)(z0, ws), np.float32), np.asarray(run_scan(z0, ws), np.float32), atol=1e-3
+    )
+
+    @cueq.jit
+    def run_while(x0: jax.Array) -> jax.Array:
+        _, fin = jax.lax.while_loop(lambda s: s[0] < 5, lambda s: (s[0] + 1, s[1] * 2.0 + 1.0), (jnp.int32(0), x0))
+        return fin
+
+    np.testing.assert_allclose(np.asarray(run_while(jnp.asarray([1.0, 2.0], jnp.float32))), [63.0, 95.0], atol=1e-5)
