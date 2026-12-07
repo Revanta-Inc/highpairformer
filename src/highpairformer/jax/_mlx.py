@@ -89,14 +89,31 @@ def _register_custom(name: str, handler: Callable[..., Any], *, nin: int, nout: 
     _CUSTOM_HANDLERS[name] = (nin, nout, handler)
 
 
+@functools.cache
+def _ad_tracer_types() -> tuple[type, ...]:
+    from jax.interpreters import ad as public_ad
+
+    types: list[type] = [public_ad.JVPTracer]
+    linearize = getattr(public_ad, "LinearizeTracer", None)
+    if linearize is None:
+        try:
+            from jax._src.interpreters import ad as src_ad
+
+            linearize = getattr(src_ad, "LinearizeTracer", None)
+        except ImportError:
+            linearize = None
+    if isinstance(linearize, type) and linearize not in types:
+        types.append(linearize)
+    return tuple(types)
+
+
 def _has_ad_tracer(args: Sequence[Any]) -> bool:
     """True when any argument is a JAX forward/reverse AD tracer (possibly inside vmap)."""
-    from jax.interpreters.ad import JVPTracer
-
+    ad_tracers = _ad_tracer_types()
     for arg in args:
         cur = arg
         while isinstance(cur, jax.core.Tracer):
-            if isinstance(cur, JVPTracer):
+            if isinstance(cur, ad_tracers):
                 return True
             cur = getattr(cur, "val", None)
     return False
@@ -1703,6 +1720,77 @@ def _is_channel_vec(aval: Any, channels: int) -> bool:
     )
 
 
+def _can_broadcast_to(src: tuple[int, ...], dst: tuple[int, ...]) -> bool:
+    if len(src) > len(dst):
+        return False
+    return all(s == 1 or s == d for s, d in zip(src, dst[len(dst) - len(src) :], strict=True))
+
+
+def _matches_attention_custom(jname: str, eqn: Any, sub: Jaxpr) -> str | None:
+    q_aval, k_aval, v_aval, bias_aval = (getattr(v, "aval", None) for v in eqn.invars[:4])
+    out_aval = getattr(eqn.outvars[0], "aval", None)
+    if (
+        q_aval is None
+        or k_aval is None
+        or v_aval is None
+        or bias_aval is None
+        or out_aval != q_aval
+        or q_aval.dtype not in (jnp.float16, jnp.bfloat16, jnp.float32)
+        or k_aval.shape != v_aval.shape
+    ):
+        return None
+    if jname.startswith("hpf_mlx_biased_attn_"):
+        if getattr(q_aval, "ndim", -1) != 4 or getattr(k_aval, "ndim", -1) != 4:
+            return None
+        b, sq, h, d = q_aval.shape
+        kb, sk, kh, kd = k_aval.shape
+        if (kb, kh, kd) != (b, h, d) or not (0 < d <= 128) or sk <= 0:
+            return None
+        if not _can_broadcast_to(bias_aval.shape, (b, h, sq, sk)):
+            return None
+        if len(eqn.invars) == 5:
+            mask_aval = getattr(eqn.invars[4], "aval", None)
+            if (
+                mask_aval is None
+                or getattr(mask_aval, "ndim", -1) < 3
+                or mask_aval.shape[-3:] != (1, 1, sk)
+                or not _can_broadcast_to(mask_aval.shape, (b, 1, 1, sk))
+            ):
+                return None
+    else:
+        parts = jname.split("_")
+        layout = parts[4] if len(parts) > 4 else ""
+        if layout not in ("BNHSD", "BNSHD"):
+            return None
+        if getattr(q_aval, "ndim", -1) != 5 or getattr(k_aval, "ndim", -1) != 5:
+            return None
+        seq_axis, head_axis = (2, 3) if layout == "BNSHD" else (3, 2)
+        b, n = q_aval.shape[:2]
+        sq, h, d = q_aval.shape[seq_axis], q_aval.shape[head_axis], q_aval.shape[-1]
+        sk = k_aval.shape[seq_axis]
+        if (
+            k_aval.shape[:2] != (b, n)
+            or k_aval.shape[head_axis] != h
+            or k_aval.shape[-1] != d
+            or not (0 < d <= 128)
+            or sk <= 0
+        ):
+            return None
+        if not _can_broadcast_to(bias_aval.shape, (b, 1, h, sq, sk)):
+            return None
+        if len(eqn.invars) == 5:
+            mask_aval = getattr(eqn.invars[4], "aval", None)
+            if mask_aval is None or not _can_broadcast_to(mask_aval.shape, (b, n, 1, 1, sk)):
+                return None
+        if len(eqn.outvars) == 3:
+            stat_shape = (b, n, h, sq, 1)
+            for stat_var in eqn.outvars[1:]:
+                s_aval = getattr(stat_var, "aval", None)
+                if s_aval is None or s_aval.shape != stat_shape or s_aval.dtype != jnp.float32:
+                    return None
+    return jname if _subjaxpr_has_prim(sub, "exp") else None
+
+
 def _matches_custom(eqn: Any) -> str | None:
     if eqn.primitive.name != "jit":
         return None
@@ -1752,7 +1840,7 @@ def _matches_custom(eqn: Any) -> str | None:
             return None
         return jname if _subjaxpr_has_prim(sub, "logistic") else None
     if jname.startswith("hpf_mlx_biased_attn_") or jname.startswith("hpf_mlx_triattn_"):
-        return jname if _subjaxpr_has_prim(sub, "exp") else None
+        return _matches_attention_custom(jname, eqn, sub)
     return jname
 
 
