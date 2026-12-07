@@ -739,3 +739,53 @@ def test_triangle_attention_output_only_parity(layout: str, masked: bool) -> Non
     np.testing.assert_allclose(
         np.asarray(out_only.astype(mx.float32)), np.asarray(out_full.astype(mx.float32)), atol=1e-3, rtol=1e-3
     )
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16, mx.float32])
+def test_attention_d32_nan_inf_scale_and_unaligned_offset(dtype: mx.Dtype) -> None:
+    rng = np.random.default_rng(151)
+
+    # 1. All-NaN row (both sk=1 tail and sk=32 FullTiles) + +inf bias row must match reference amax/lse.
+    for sq, sk in ((8, 1), (64, 32)):
+        q = mx.array(rng.standard_normal((1, 2, sq, 2, 32)).astype(np.float32) * 0.5).astype(dtype)
+        k = mx.array(rng.standard_normal((1, 2, sk, 2, 32)).astype(np.float32) * 0.5).astype(dtype)
+        v = mx.array(rng.standard_normal((1, 2, sk, 2, 32)).astype(np.float32) * 0.5).astype(dtype)
+        # Odd-offset contiguous bias storage tests alignment safety on FullTiles=True.
+        b_storage = mx.array(rng.standard_normal(1 + 2 * sq * sk).astype(np.float32))
+        bias_np = np.asarray(b_storage[1:]).reshape(1, 1, 2, sq, sk).copy()
+        bias_np[0, 0, 0, 0, :] = np.nan
+        bias_np[0, 0, 0, 1, 0] = np.inf
+        bias = mx.array(np.concatenate([np.zeros((1,), np.float32), bias_np.ravel()]))[1:].reshape(1, 1, 2, sq, sk)
+        mx.eval(q, k, v, bias)
+
+        out_m, lse_m, amax_m = hp.triangle_attention(q, k, v, bias, layout="BNSHD", fallback=False)
+        out_r, lse_r, amax_r = hp.triangle_attention(q, k, v, bias, layout="BNSHD", fallback=True)
+        mx.eval(out_m, lse_m, amax_m, out_r, lse_r, amax_r)
+
+        assert np.all(np.isnan(np.asarray(amax_m)[0, :, 0, 0, 0]))
+        assert np.all(np.isnan(np.asarray(lse_m)[0, :, 0, 0, 0]))
+        assert np.all(np.isposinf(np.asarray(amax_m)[0, :, 0, 1, 0]))
+        assert np.all(np.isnan(np.asarray(lse_m)[0, :, 0, 1, 0]))
+        tol = 4e-2 if dtype == mx.bfloat16 else (2e-2 if dtype == mx.float16 else 1e-4)
+        np.testing.assert_allclose(
+            np.asarray(out_m.astype(mx.float32))[..., 2:, :, :],
+            np.asarray(out_r.astype(mx.float32))[..., 2:, :, :],
+            atol=tol,
+            rtol=tol,
+        )
+
+    # 2. Extreme scales must not overflow/underflow pre-scaled 16-bit Q registers.
+    if dtype in (mx.float16, mx.bfloat16):
+        q = mx.array(rng.standard_normal((1, 2, 16, 2, 32)).astype(np.float32) * 2.0).astype(dtype)
+        k = mx.array(rng.standard_normal((1, 2, 16, 2, 32)).astype(np.float32) * 2.0).astype(dtype)
+        v = mx.array(rng.standard_normal((1, 2, 16, 2, 32)).astype(np.float32) * 0.5).astype(dtype)
+        bias = mx.zeros((1, 1, 2, 16, 16), dtype=mx.float32)
+        for custom_scale in (1.0, 1e-4):
+            om, lm, am = hp.triangle_attention(q, k, v, bias, scale=custom_scale, layout="BNSHD", fallback=False)
+            or_, lr, ar = hp.triangle_attention(q, k, v, bias, scale=custom_scale, layout="BNSHD", fallback=True)
+            mx.eval(om, lm, am, or_, lr, ar)
+            tol = 5e-2 if dtype == mx.bfloat16 else 2e-2
+            np.testing.assert_allclose(
+                np.asarray(om.astype(mx.float32)), np.asarray(or_.astype(mx.float32)), atol=tol, rtol=tol
+            )
+            np.testing.assert_allclose(np.asarray(am), np.asarray(ar), atol=tol, rtol=tol)

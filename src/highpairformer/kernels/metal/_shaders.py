@@ -113,7 +113,7 @@ LN_CHFIRST_HALF = """
     const uint pos = pos0 + lx;
     constexpr uint K = C / 4;
     threadgroup float partial[4][32];
-    threadgroup T tile[32][36];
+    alignas(16) threadgroup T tile[32][36];
     float vals[K];
     float sum = 0.0f;
     if (pos < M) {
@@ -435,8 +435,8 @@ GEMM_RESIDUAL_FP16 = """
     const uint sg_r = (sg / 2) * 32;
     const uint sg_c = (sg % 2) * 32;
 
-    threadgroup half Gs[64 * 40];
-    threadgroup half Ws[64 * 40];
+    alignas(16) threadgroup half Gs[64 * 40];
+    alignas(16) threadgroup half Ws[64 * 40];
 
     simdgroup_matrix<float, 8, 8> acc[4][4];
     #pragma clang loop unroll(full)
@@ -773,9 +773,9 @@ TRIMUL_OUT_GATE_FP16 = """
     const uint sg_r = (sg / 2) * 32;
     const uint sg_c = (sg % 2) * 32;
 
-    threadgroup T As[64 * 40];
-    threadgroup T Ws[64 * 40];
-    threadgroup T Pbuf[64 * 64];
+    alignas(16) threadgroup T As[64 * 40];
+    alignas(16) threadgroup T Ws[64 * 40];
+    alignas(16) threadgroup T Pbuf[64 * 64];
 
     {
         simdgroup_matrix<float, 8, 8> acc[4][4];
@@ -1059,19 +1059,37 @@ ATTENTION = """
 """
 
 # High-throughput D=32 attention shader: 16 queries per simdgroup (4 SGs = 128 threads, BQ=64, BK=16).
-# Reuses every K and V simdgroup_load across 2 query rows, folds scale*log2(e) into Q registers,
-# uses float2 bias loads on full tiles, and computes online softmax with native hardware exp2.
-ATTENTION_D32_16Q = """
-    const uint lane = thread_index_in_simdgroup;
-    const uint simd = simdgroup_index_in_threadgroup;
-    const uint tid = thread_index_in_threadgroup;
-    const uint rows = q_shape[1];
-    const ulong heads = q_shape[SequenceMajor ? 3 : 2];
-    const ulong sq = q_shape[SequenceMajor ? 2 : 3];
-    const ulong sk = k_shape[SequenceMajor ? 2 : 3];
-    const ulong row = threadgroup_position_in_grid.y;
-    const ulong head = threadgroup_position_in_grid.z;
-    const uint query = threadgroup_position_in_grid.x * 64;
+# Reuses every K and V simdgroup_load across 2 query rows, folds scale*log2(e) into FP32 Q registers,
+# uses float2 bias loads on full aligned tiles, and computes online softmax with native hardware exp2.
+ATTENTION_D32_16Q_HEADER = """
+template <typename T, bool SequenceMajor, bool HasMask, bool WidenBF16, bool FullTiles, bool BiasAligned,
+          typename QPtr, typename KPtr, typename VPtr, typename BiasPtr, typename KeepPtr>
+static inline void hpf_attention_d32_16q(
+    QPtr q,
+    KPtr k,
+    VPtr v,
+    BiasPtr bias,
+    KeepPtr keep,
+    float scale,
+    device T* out,
+#ifndef HPF_OUTPUT_ONLY
+    device float* lse,
+    device float* amax,
+#endif
+    uint rows,
+    ulong heads,
+    ulong sq,
+    ulong sk,
+    uint3 tgpig,
+    uint tid,
+    uint simd,
+    uint lane,
+    threadgroup conditional_t<WidenBF16, float, T>* keys,
+    threadgroup conditional_t<WidenBF16, float, T>* values
+) {
+    const ulong row = tgpig.y;
+    const ulong head = tgpig.z;
+    const uint query = tgpig.x * 64;
     const ulong stride = SequenceMajor ? heads * 32 : 32;
     const ulong q_base = row * heads * sq * 32 + head * (SequenceMajor ? 32 : sq * 32);
     const ulong kv_base = row * heads * sk * 32 + head * (SequenceMajor ? 32 : sk * 32);
@@ -1082,27 +1100,43 @@ ATTENTION_D32_16Q = """
     const uint s1 = s0 + 8;
     const uint col = ((lane & 8) >> 1) + ((lane & 1) << 1);
     constexpr float LOG2E = 1.4426950408889634f;
+#ifndef HPF_OUTPUT_ONLY
     constexpr float LN2 = 0.6931471805599453f;
+#endif
     const float sc_log2 = scale * LOG2E;
 
-    using TileT = conditional_t<RegisterQ && !is_same_v<T, half>, float, T>;
+    using TileT = conditional_t<WidenBF16, float, T>;
+    constexpr bool PreScaleQ = is_same_v<TileT, float>;
     constexpr uint PITCH = 32 + 8;
-    alignas(16) threadgroup TileT keys[16 * PITCH], values[16 * PITCH];
     simdgroup_matrix<TileT, 8, 8> q_reg[2][4];
     #pragma clang loop unroll(full)
     for (uint d = 0; d < 4; ++d) {
         ulong off0 = q_base + s0 * stride + d * 8 + col;
         ulong off1 = q_base + s1 * stride + d * 8 + col;
-        if constexpr (FullTiles) {
-            q_reg[0][d].thread_elements()[0] = TileT(float(q[off0]) * sc_log2);
-            q_reg[0][d].thread_elements()[1] = TileT(float(q[off0 + 1]) * sc_log2);
-            q_reg[1][d].thread_elements()[0] = TileT(float(q[off1]) * sc_log2);
-            q_reg[1][d].thread_elements()[1] = TileT(float(q[off1 + 1]) * sc_log2);
+        if constexpr (PreScaleQ) {
+            if constexpr (FullTiles) {
+                q_reg[0][d].thread_elements()[0] = float(q[off0]) * sc_log2;
+                q_reg[0][d].thread_elements()[1] = float(q[off0 + 1]) * sc_log2;
+                q_reg[1][d].thread_elements()[0] = float(q[off1]) * sc_log2;
+                q_reg[1][d].thread_elements()[1] = float(q[off1 + 1]) * sc_log2;
+            } else {
+                q_reg[0][d].thread_elements()[0] = s0 < sq ? float(q[off0]) * sc_log2 : 0.0f;
+                q_reg[0][d].thread_elements()[1] = s0 < sq ? float(q[off0 + 1]) * sc_log2 : 0.0f;
+                q_reg[1][d].thread_elements()[0] = s1 < sq ? float(q[off1]) * sc_log2 : 0.0f;
+                q_reg[1][d].thread_elements()[1] = s1 < sq ? float(q[off1 + 1]) * sc_log2 : 0.0f;
+            }
         } else {
-            q_reg[0][d].thread_elements()[0] = s0 < sq ? TileT(float(q[off0]) * sc_log2) : TileT(0);
-            q_reg[0][d].thread_elements()[1] = s0 < sq ? TileT(float(q[off0 + 1]) * sc_log2) : TileT(0);
-            q_reg[1][d].thread_elements()[0] = s1 < sq ? TileT(float(q[off1]) * sc_log2) : TileT(0);
-            q_reg[1][d].thread_elements()[1] = s1 < sq ? TileT(float(q[off1 + 1]) * sc_log2) : TileT(0);
+            if constexpr (FullTiles) {
+                q_reg[0][d].thread_elements()[0] = TileT(q[off0]);
+                q_reg[0][d].thread_elements()[1] = TileT(q[off0 + 1]);
+                q_reg[1][d].thread_elements()[0] = TileT(q[off1]);
+                q_reg[1][d].thread_elements()[1] = TileT(q[off1 + 1]);
+            } else {
+                q_reg[0][d].thread_elements()[0] = s0 < sq ? TileT(q[off0]) : TileT(0);
+                q_reg[0][d].thread_elements()[1] = s0 < sq ? TileT(q[off0 + 1]) : TileT(0);
+                q_reg[1][d].thread_elements()[0] = s1 < sq ? TileT(q[off1]) : TileT(0);
+                q_reg[1][d].thread_elements()[1] = s1 < sq ? TileT(q[off1 + 1]) : TileT(0);
+            }
         }
     }
 
@@ -1122,9 +1156,16 @@ ATTENTION_D32_16Q = """
             using Quad = vec<TileT, 4>;
             Quad kv(0), vv(0);
             if (FullTiles || block + r < sk) {
-                if constexpr (is_same_v<T, TileT>) {
-                    kv = *reinterpret_cast<const device Quad*>(k + off);
-                    vv = *reinterpret_cast<const device Quad*>(v + off);
+                if constexpr (is_same_v<KPtr, const device float*>
+                              && is_same_v<VPtr, const device float*>
+                              && is_same_v<TileT, float>) {
+                    kv = Quad(*reinterpret_cast<const device packed_float4*>(k + off));
+                    vv = Quad(*reinterpret_cast<const device packed_float4*>(v + off));
+                } else if constexpr (is_same_v<KPtr, const device half*>
+                                     && is_same_v<VPtr, const device half*>
+                                     && is_same_v<TileT, half>) {
+                    kv = Quad(*reinterpret_cast<const device packed_half4*>(k + off));
+                    vv = Quad(*reinterpret_cast<const device packed_half4*>(v + off));
                 } else {
                     kv = Quad(k[off], k[off + 1], k[off + 2], k[off + 3]);
                     vv = Quad(v[off], v[off + 1], v[off + 2], v[off + 3]);
@@ -1157,15 +1198,33 @@ ATTENTION_D32_16Q = """
         #pragma clang loop unroll(full)
         for (uint i = 0; i < 2; ++i) {
             uint key = block + i * 8 + col;
+            ulong bo0 = bias_base + s0 * sk + key;
+            ulong bo1 = bias_base + s1 * sk + key;
             if constexpr (FullTiles) {
                 bool m0 = HasMask && !keep[row * sk + key];
                 bool m1 = HasMask && !keep[row * sk + key + 1];
-                float2 b0 = *reinterpret_cast<const device float2*>(bias + bias_base + s0 * sk + key);
-                float2 b1 = *reinterpret_cast<const device float2*>(bias + bias_base + s1 * sk + key);
-                float l00 = m0 ? -1e9f * LOG2E : fma(b0.x, LOG2E, dots[0][i].thread_elements()[0]);
-                float l01 = m1 ? -1e9f * LOG2E : fma(b0.y, LOG2E, dots[0][i].thread_elements()[1]);
-                float l10 = m0 ? -1e9f * LOG2E : fma(b1.x, LOG2E, dots[1][i].thread_elements()[0]);
-                float l11 = m1 ? -1e9f * LOG2E : fma(b1.y, LOG2E, dots[1][i].thread_elements()[1]);
+                float2 b0, b1;
+                if constexpr (BiasAligned && is_same_v<BiasPtr, const device float*>) {
+                    b0 = *reinterpret_cast<const device float2*>(bias + bo0);
+                    b1 = *reinterpret_cast<const device float2*>(bias + bo1);
+                } else {
+                    b0 = float2(bias[bo0], bias[bo0 + 1]);
+                    b1 = float2(bias[bo1], bias[bo1 + 1]);
+                }
+                float l00, l01, l10, l11;
+                if constexpr (PreScaleQ) {
+                    l00 = m0 ? -1e9f * LOG2E : fma(b0.x, LOG2E, dots[0][i].thread_elements()[0]);
+                    l01 = m1 ? -1e9f * LOG2E : fma(b0.y, LOG2E, dots[0][i].thread_elements()[1]);
+                    l10 = m0 ? -1e9f * LOG2E : fma(b1.x, LOG2E, dots[1][i].thread_elements()[0]);
+                    l11 = m1 ? -1e9f * LOG2E : fma(b1.y, LOG2E, dots[1][i].thread_elements()[1]);
+                } else {
+                    b0 *= LOG2E;
+                    b1 *= LOG2E;
+                    l00 = m0 ? -1e9f * LOG2E : fma(dots[0][i].thread_elements()[0], sc_log2, b0.x);
+                    l01 = m1 ? -1e9f * LOG2E : fma(dots[0][i].thread_elements()[1], sc_log2, b0.y);
+                    l10 = m0 ? -1e9f * LOG2E : fma(dots[1][i].thread_elements()[0], sc_log2, b1.x);
+                    l11 = m1 ? -1e9f * LOG2E : fma(dots[1][i].thread_elements()[1], sc_log2, b1.y);
+                }
                 dots[0][i].thread_elements()[0] = l00;
                 dots[0][i].thread_elements()[1] = l01;
                 dots[1][i].thread_elements()[0] = l10;
@@ -1175,20 +1234,34 @@ ATTENTION_D32_16Q = """
             } else {
                 bool m0 = HasMask && key < sk && !keep[row * sk + key];
                 bool m1 = HasMask && key + 1 < sk && !keep[row * sk + key + 1];
-                ulong bo0 = bias_base + s0 * sk + key;
-                ulong bo1 = bias_base + s1 * sk + key;
-                float l00 = (s0 < sq && key < sk)
-                    ? (m0 ? -1e9f * LOG2E : fma(bias[bo0], LOG2E, dots[0][i].thread_elements()[0]))
-                    : -INFINITY;
-                float l01 = (s0 < sq && key + 1 < sk)
-                    ? (m1 ? -1e9f * LOG2E : fma(bias[bo0 + 1], LOG2E, dots[0][i].thread_elements()[1]))
-                    : -INFINITY;
-                float l10 = (s1 < sq && key < sk)
-                    ? (m0 ? -1e9f * LOG2E : fma(bias[bo1], LOG2E, dots[1][i].thread_elements()[0]))
-                    : -INFINITY;
-                float l11 = (s1 < sq && key + 1 < sk)
-                    ? (m1 ? -1e9f * LOG2E : fma(bias[bo1 + 1], LOG2E, dots[1][i].thread_elements()[1]))
-                    : -INFINITY;
+                float l00, l01, l10, l11;
+                if constexpr (PreScaleQ) {
+                    l00 = (s0 < sq && key < sk)
+                        ? (m0 ? -1e9f * LOG2E : fma(bias[bo0], LOG2E, dots[0][i].thread_elements()[0]))
+                        : -INFINITY;
+                    l01 = (s0 < sq && key + 1 < sk)
+                        ? (m1 ? -1e9f * LOG2E : fma(bias[bo0 + 1], LOG2E, dots[0][i].thread_elements()[1]))
+                        : -INFINITY;
+                    l10 = (s1 < sq && key < sk)
+                        ? (m0 ? -1e9f * LOG2E : fma(bias[bo1], LOG2E, dots[1][i].thread_elements()[0]))
+                        : -INFINITY;
+                    l11 = (s1 < sq && key + 1 < sk)
+                        ? (m1 ? -1e9f * LOG2E : fma(bias[bo1 + 1], LOG2E, dots[1][i].thread_elements()[1]))
+                        : -INFINITY;
+                } else {
+                    l00 = (s0 < sq && key < sk)
+                        ? (m0 ? -1e9f * LOG2E : fma(dots[0][i].thread_elements()[0], sc_log2, bias[bo0] * LOG2E))
+                        : -INFINITY;
+                    l01 = (s0 < sq && key + 1 < sk)
+                        ? (m1 ? -1e9f * LOG2E : fma(dots[0][i].thread_elements()[1], sc_log2, bias[bo0 + 1] * LOG2E))
+                        : -INFINITY;
+                    l10 = (s1 < sq && key < sk)
+                        ? (m0 ? -1e9f * LOG2E : fma(dots[1][i].thread_elements()[0], sc_log2, bias[bo1] * LOG2E))
+                        : -INFINITY;
+                    l11 = (s1 < sq && key + 1 < sk)
+                        ? (m1 ? -1e9f * LOG2E : fma(dots[1][i].thread_elements()[1], sc_log2, bias[bo1 + 1] * LOG2E))
+                        : -INFINITY;
+                }
                 dots[0][i].thread_elements()[0] = l00;
                 dots[0][i].thread_elements()[1] = l01;
                 dots[1][i].thread_elements()[0] = l10;
@@ -1205,17 +1278,20 @@ ATTENTION_D32_16Q = """
         float resc0 = max0 == -INFINITY ? 0.0f : metal::fast::exp2(max0 - nmax0);
         float resc1 = max1 == -INFINITY ? 0.0f : metal::fast::exp2(max1 - nmax1);
         float lsum0 = 0.0f, lsum1 = 0.0f;
-        simdgroup_matrix<TileT, 8, 8> p_m[2][2];
+        using ProbT = conditional_t<is_same_v<TileT, half>, half, float>;
+        simdgroup_matrix<ProbT, 8, 8> p_m[2][2];
         #pragma clang loop unroll(full)
         for (uint i = 0; i < 2; ++i) {
-            float w00 = nmax0 == -INFINITY ? 0.0f : metal::fast::exp2(dots[0][i].thread_elements()[0] - nmax0);
-            float w01 = nmax0 == -INFINITY ? 0.0f : metal::fast::exp2(dots[0][i].thread_elements()[1] - nmax0);
-            float w10 = nmax1 == -INFINITY ? 0.0f : metal::fast::exp2(dots[1][i].thread_elements()[0] - nmax1);
-            float w11 = nmax1 == -INFINITY ? 0.0f : metal::fast::exp2(dots[1][i].thread_elements()[1] - nmax1);
-            p_m[0][i].thread_elements()[0] = TileT(w00);
-            p_m[0][i].thread_elements()[1] = TileT(w01);
-            p_m[1][i].thread_elements()[0] = TileT(w10);
-            p_m[1][i].thread_elements()[1] = TileT(w11);
+            float d00 = dots[0][i].thread_elements()[0], d01 = dots[0][i].thread_elements()[1];
+            float d10 = dots[1][i].thread_elements()[0], d11 = dots[1][i].thread_elements()[1];
+            float w00 = d00 == -INFINITY ? 0.0f : metal::fast::exp2(d00 - nmax0);
+            float w01 = d01 == -INFINITY ? 0.0f : metal::fast::exp2(d01 - nmax0);
+            float w10 = d10 == -INFINITY ? 0.0f : metal::fast::exp2(d10 - nmax1);
+            float w11 = d11 == -INFINITY ? 0.0f : metal::fast::exp2(d11 - nmax1);
+            p_m[0][i].thread_elements()[0] = ProbT(w00);
+            p_m[0][i].thread_elements()[1] = ProbT(w01);
+            p_m[1][i].thread_elements()[0] = ProbT(w10);
+            p_m[1][i].thread_elements()[1] = ProbT(w11);
             lsum0 += w00 + w01;
             lsum1 += w10 + w11;
         }
@@ -1238,19 +1314,15 @@ ATTENTION_D32_16Q = """
             for (uint i = 0; i < 2; ++i) {
                 simdgroup_matrix<TileT, 8, 8> vm;
                 simdgroup_load(vm, values + i * 8 * PITCH + d * 8, PITCH);
-                if constexpr (is_same_v<TileT, float> || is_same_v<TileT, half>) {
+                if constexpr (is_same_v<TileT, ProbT>) {
                     simdgroup_multiply_accumulate(num[0][d], p_m[0][i], vm, num[0][d]);
                     simdgroup_multiply_accumulate(num[1][d], p_m[1][i], vm, num[1][d]);
                 } else {
-                    simdgroup_float8x8 vf, p0f, p1f;
+                    simdgroup_float8x8 vf;
                     vf.thread_elements()[0] = float(vm.thread_elements()[0]);
                     vf.thread_elements()[1] = float(vm.thread_elements()[1]);
-                    p0f.thread_elements()[0] = float(p_m[0][i].thread_elements()[0]);
-                    p0f.thread_elements()[1] = float(p_m[0][i].thread_elements()[1]);
-                    p1f.thread_elements()[0] = float(p_m[1][i].thread_elements()[0]);
-                    p1f.thread_elements()[1] = float(p_m[1][i].thread_elements()[1]);
-                    simdgroup_multiply_accumulate(num[0][d], p0f, vf, num[0][d]);
-                    simdgroup_multiply_accumulate(num[1][d], p1f, vf, num[1][d]);
+                    simdgroup_multiply_accumulate(num[0][d], p_m[0][i], vf, num[0][d]);
+                    simdgroup_multiply_accumulate(num[1][d], p_m[1][i], vf, num[1][d]);
                 }
             }
         }
@@ -1273,13 +1345,57 @@ ATTENTION_D32_16Q = """
 #ifndef HPF_OUTPUT_ONLY
             if (col == 0) {
                 ulong idx = (row * heads + head) * sq + sq_i;
-                float m = isnan(tot_pair[qm]) ? NAN : max_pair[qm] * LN2;
+                float m = (isnan(tot_pair[qm]) && max_pair[qm] != INFINITY) ? NAN : max_pair[qm] * LN2;
                 lse[idx] = tot_pair[qm] == 0.0f ? NAN : m + log(tot_pair[qm]);
                 amax[idx] = m;
             }
 #endif
         }
     }
+}
+"""
+
+ATTENTION_D32_16Q = """
+    using TileT = conditional_t<WidenBF16, float, T>;
+    constexpr uint PITCH = 32 + 8;
+    alignas(16) threadgroup TileT keys[16 * PITCH], values[16 * PITCH];
+    const uint rows = q_shape[1];
+    const ulong heads = q_shape[SequenceMajor ? 3 : 2];
+    const ulong sq = q_shape[SequenceMajor ? 2 : 3];
+    const ulong sk = k_shape[SequenceMajor ? 2 : 3];
+    if constexpr (FullTiles) {
+        if ((reinterpret_cast<ulong>(bias) & 7UL) == 0) {
+            hpf_attention_d32_16q<T, SequenceMajor, HasMask, WidenBF16, true, true>(
+                q, k, v, bias, keep, scale, out,
+#ifndef HPF_OUTPUT_ONLY
+                lse, amax,
+#endif
+                rows, heads, sq, sk,
+                threadgroup_position_in_grid, thread_index_in_threadgroup,
+                simdgroup_index_in_threadgroup, thread_index_in_simdgroup,
+                keys, values);
+            return;
+        }
+        hpf_attention_d32_16q<T, SequenceMajor, HasMask, WidenBF16, true, false>(
+            q, k, v, bias, keep, scale, out,
+#ifndef HPF_OUTPUT_ONLY
+            lse, amax,
+#endif
+            rows, heads, sq, sk,
+            threadgroup_position_in_grid, thread_index_in_threadgroup,
+            simdgroup_index_in_threadgroup, thread_index_in_simdgroup,
+            keys, values);
+        return;
+    }
+    hpf_attention_d32_16q<T, SequenceMajor, HasMask, WidenBF16, false, false>(
+        q, k, v, bias, keep, scale, out,
+#ifndef HPF_OUTPUT_ONLY
+        lse, amax,
+#endif
+        rows, heads, sq, sk,
+        threadgroup_position_in_grid, thread_index_in_threadgroup,
+        simdgroup_index_in_threadgroup, thread_index_in_simdgroup,
+        keys, values);
 """
 
 THREEFRY_HEADER = """

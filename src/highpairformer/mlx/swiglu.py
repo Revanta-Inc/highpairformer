@@ -96,8 +96,11 @@ def _fused_fp16_reference(
     residual: bool,
 ) -> mx.array:
     stream = x + update if has_update else x
-    eps_val = float(cast(float, eps.item()))
-    normalized = mx.fast.layer_norm(stream.astype(mx.float32), nw, nb, eps_val).astype(mx.float16)
+    xf = stream.astype(mx.float32)
+    centered = xf - xf.mean(axis=-1, keepdims=True)
+    normalized = (centered * mx.rsqrt(mx.square(centered).mean(axis=-1, keepdims=True) + eps) * nw + nb).astype(
+        mx.float16
+    )
     a, b = mx.split(normalized @ w12.T, 2, axis=-1)
     out = ((a * mx.sigmoid(a)) * b) @ w3.T
     return stream + out if residual else out
