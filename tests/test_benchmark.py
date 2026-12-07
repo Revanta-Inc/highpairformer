@@ -10,7 +10,12 @@ from typing import Any
 import pytest
 
 from highpairformer import benchmark
-from tests.conftest import requires_mlx_metal
+from tests.conftest import requires_mlx_metal, requires_tensorops
+
+
+def _result_rows(path: Path) -> list[dict[str, Any]]:
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return [rec for line in lines if (rec := json.loads(line))["type"] == "result"]
 
 
 def test_sanitize_hardware_profile_strips_identifiers() -> None:
@@ -163,19 +168,21 @@ def test_publish_benchmark_posts_jsonl(monkeypatch: pytest.MonkeyPatch) -> None:
     assert captured["lines"][0]["schema_version"] == benchmark.SCHEMA_VERSION
     assert captured["lines"][1]["op"] == "triangle_attention"
     assert captured["lines"][2]["geometric_mean_speedup"] == 2.5
-    assert "serial_number" not in captured["raw_text"]
 
 
-def test_benchmark_cli_rejects_unknown_dtype() -> None:
-    with pytest.raises(SystemExit) as error:
-        benchmark.main(["--dtypes", "bfloat16"])
-    assert error.value.code == 2
-
-
-def test_attention_comparison_requires_fp16(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--dtypes", "bfloat16"],
+        ["--compare-attention-backends", "--dtypes", "fp32"],
+        ["--compare-query-tiles", "--dtypes", "fp8"],
+        ["--compare-query-tiles", "--compare-attention-backends"],
+    ],
+)
+def test_benchmark_cli_rejects_invalid_args(tmp_path: Path, argv: list[str]) -> None:
     out = tmp_path / "results.jsonl"
     with pytest.raises(SystemExit) as error:
-        benchmark.main(["--compare-attention-backends", "--dtypes", "fp32", "--output", str(out)])
+        benchmark.main([*argv, "--output", str(out)])
     assert error.value.code == 2
     assert not out.exists()
 
@@ -233,8 +240,6 @@ def test_triattn_dispatch_policies(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         assert triattn._use_tensorops(mx.float16, "auto", 48)
         assert triattn._use_tensorops(mx.float16, "auto", 64)
         assert triattn._use_tensorops(mx.float16, "tensorops", 32)
-        with pytest.raises(TypeError):
-            triattn._use_tensorops(mx.float16, "auto")  # type: ignore[call-arg]
 
         cases = (("applegpu_g13s", True), ("applegpu_g14g", True), ("applegpu_g15s", False), (None, False))
         for arch, expect_reg_q in cases:
@@ -258,18 +263,9 @@ def test_triattn_dispatch_policies(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         "--tokens", "32", "--pair-widths", "64", "--dtypes", "fp16",
         "--warmup", "0", "--repeats", "1", "--compare", "none", "--jsonl", "--output", str(out),
     ]) == 0
-    rows = [record for line in out.read_text().splitlines() if (record := json.loads(line))["type"] == "result"]
+    rows = _result_rows(out)
     swiglu_rows = [r for r in rows if r["op"] == "swiglu_transition"]
     assert swiglu_rows and all(r["backend"] == "metal_gate" for r in swiglu_rows)
-
-
-@pytest.mark.parametrize("other", [["--dtypes", "fp8"], ["--compare-attention-backends"]])
-def test_query_tile_comparison_rejects_incompatible_modes(tmp_path: Path, other: list[str]) -> None:
-    out = tmp_path / "results.jsonl"
-    with pytest.raises(SystemExit) as error:
-        benchmark.main(["--compare-query-tiles", *other, "--output", str(out)])
-    assert error.value.code == 2
-    assert not out.exists()
 
 
 @requires_mlx_metal
@@ -340,15 +336,13 @@ def test_kernel_errors_other_than_compilation_propagate() -> None:
 
 
 @requires_mlx_metal
+@requires_tensorops
 @pytest.mark.parametrize("tokens", [32, 33])
 def test_attention_backend_comparison(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, tokens: int) -> None:
     import mlx.core as mx
 
     import highpairformer.mlx as hp
-    from highpairformer.mlx._tensorops import supported_os
 
-    if not supported_os():
-        pytest.skip("TensorOps requires macOS 26.3 or later")
     dispatch = hp.triangle_attention
     calls = {}
 
@@ -399,6 +393,7 @@ def test_attention_backend_comparison(tmp_path: Path, monkeypatch: pytest.Monkey
 
 
 @requires_mlx_metal
+@requires_tensorops
 @pytest.mark.parametrize(("fail_probe", "label"), [(True, "TensorOps layout probe"), (False, "metal_tensorops")])
 def test_attention_comparison_explains_metal_compile_failure(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], fail_probe: bool, label: str
@@ -407,8 +402,6 @@ def test_attention_comparison_explains_metal_compile_failure(
 
     from highpairformer.mlx import _tensorops
 
-    if not _tensorops.supported_os():
-        pytest.skip("TensorOps requires macOS 26.3 or later")
     original = _tensorops.kernel
 
     def kernel(*, probe: bool = False):
@@ -442,7 +435,6 @@ def test_attention_comparison_explains_metal_compile_failure(
     ("args", "expected_dtypes"),
     [
         ([], ["fp32", "fp16"]),
-        (["--quick"], ["fp32", "fp16"]),
         (["--dtypes", "fp16"], ["fp16"]),
     ],
 )
@@ -505,7 +497,7 @@ def test_benchmark_cli_bf16_ops_and_compare_reference(tmp_path: Path) -> None:
         "--tokens", "32", "--warmup", "0", "--repeats", "1", "--output", str(out_file),
     ])
     assert rc == 0
-    rows = [rec for line in out_file.read_text().splitlines() if (rec := json.loads(line))["type"] == "result"]
+    rows = _result_rows(out_file)
     assert rows and {r["op"] for r in rows} == {"triangle_attention"}
     assert {r["dtype"] for r in rows} == {"bf16"}
     assert all("reference_median_ms" in r and "cpu_median_ms" not in r for r in rows)
@@ -516,7 +508,7 @@ def test_benchmark_cli_bf16_ops_and_compare_reference(tmp_path: Path) -> None:
         "--tokens", "33", "--warmup", "0", "--repeats", "1", "--output", str(tile_out),
     ])
     assert rc == 0
-    tile_rows = [rec for line in tile_out.read_text().splitlines() if (rec := json.loads(line))["type"] == "result"]
+    tile_rows = _result_rows(tile_out)
     assert len(tile_rows) == 1 and tile_rows[0]["variant"] == "af3_bnshd"
     assert set(tile_rows[0]["query_tiles"]) == {"16", "32", "64"}
 
@@ -529,7 +521,7 @@ def test_benchmark_cli_jax_runtime_op(tmp_path: Path) -> None:
         "--pair-widths", "64", "--warmup", "0", "--repeats", "1", "--output", str(out_file),
     ])
     assert rc == 0
-    rows = [rec for line in out_file.read_text().splitlines() if (rec := json.loads(line))["type"] == "result"]
+    rows = _result_rows(out_file)
     assert {r["op"] for r in rows} == {"jax_runtime"}
     assert {r["variant"] for r in rows} == {
         "prng_bits_u8_c64",

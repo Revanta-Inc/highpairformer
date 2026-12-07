@@ -10,6 +10,35 @@ import highpairformer.torch as hpt
 from tests.conftest import requires_torch_mps
 
 
+def _assert_forward_and_grad_parity(
+    fn_metal,
+    fn_ref,
+    tensors: tuple[torch.Tensor, ...],
+    *,
+    fwd_atol: float | None = None,
+    grad_atol: float = 1e-3,
+    grad_rtol: float = 1e-3,
+    square_loss: bool = True,
+) -> None:
+    metal_in = tuple(t.detach().clone().requires_grad_(True) for t in tensors)
+    ref_in = tuple(t.detach().clone().requires_grad_(True) for t in tensors)
+    om = fn_metal(*metal_in)
+    or_ = fn_ref(*ref_in)
+    if fwd_atol is not None:
+        np.testing.assert_allclose(
+            om.detach().float().cpu().numpy(), or_.detach().float().cpu().numpy(), atol=fwd_atol, rtol=fwd_atol
+        )
+    loss_m = (om.float() * om.float()).sum() if square_loss else om.float().sum()
+    loss_r = (or_.float() * or_.float()).sum() if square_loss else or_.float().sum()
+    loss_m.backward()
+    loss_r.backward()
+    for tm, tr in zip(metal_in, ref_in, strict=True):
+        assert tm.grad is not None and tr.grad is not None
+        np.testing.assert_allclose(
+            tm.grad.float().cpu().numpy(), tr.grad.float().cpu().numpy(), atol=grad_atol, rtol=grad_rtol
+        )
+
+
 @requires_torch_mps
 @pytest.mark.parametrize("layout", ["BNHSD", "BNSHD"])
 @pytest.mark.parametrize(
@@ -45,15 +74,15 @@ def test_triangle_attention_mps_parity_and_backward(
     np.testing.assert_allclose(amax.cpu().numpy(), ref_amax.cpu().numpy(), atol=atol, rtol=atol)
 
     if dtype == torch.float32 and layout == "BNHSD":
-        qm, km, vm, bm = (t.detach().clone().requires_grad_(True) for t in (q, k, v, bias))
-        qr, kr, vr, br = (t.detach().clone().requires_grad_(True) for t in (q, k, v, bias))
-        om = hpt.triangle_attention(qm, km, vm, bm, mask, return_aux=False, layout=layout, fallback=False)
-        or_ = hpt.triangle_attention(qr, kr, vr, br, mask, return_aux=False, layout=layout, fallback=True)
-        (om * om).sum().backward()
-        (or_ * or_).sum().backward()
-        for gm, gr in zip((qm.grad, km.grad, vm.grad, bm.grad), (qr.grad, kr.grad, vr.grad, br.grad), strict=True):
-            assert gm is not None and gr is not None
-            np.testing.assert_allclose(gm.cpu().numpy(), gr.cpu().numpy(), atol=1e-3, rtol=1e-3)
+        _assert_forward_and_grad_parity(
+            lambda qm, km, vm, bm: hpt.triangle_attention(
+                qm, km, vm, bm, mask, return_aux=False, layout=layout, fallback=False
+            ),
+            lambda qr, kr, vr, br: hpt.triangle_attention(
+                qr, kr, vr, br, mask, return_aux=False, layout=layout, fallback=True
+            ),
+            (q, k, v, bias),
+        )
 
 
 @requires_torch_mps
@@ -68,17 +97,12 @@ def test_biased_attention_mps_parity_and_backward(masked: bool) -> None:
     bias = torch.randn((b, h, s, s), device=dev, dtype=torch.float32)
     mask = (torch.rand((b, 1, 1, s), device=dev) > 0.2).float() if masked else None
 
-    qm, km, vm, bm = (t.detach().clone().requires_grad_(True) for t in (q, k, v, bias))
-    qr, kr, vr, br = (t.detach().clone().requires_grad_(True) for t in (q, k, v, bias))
-    om = hpt.biased_attention(qm, km, vm, bm, mask, fallback=False)
-    or_ = hpt.biased_attention(qr, kr, vr, br, mask, fallback=True)
-    np.testing.assert_allclose(om.detach().cpu().numpy(), or_.detach().cpu().numpy(), atol=1e-4, rtol=1e-4)
-
-    (om * om).sum().backward()
-    (or_ * or_).sum().backward()
-    for gm, gr in zip((qm.grad, km.grad, vm.grad, bm.grad), (qr.grad, kr.grad, vr.grad, br.grad), strict=True):
-        assert gm is not None and gr is not None
-        np.testing.assert_allclose(gm.cpu().numpy(), gr.cpu().numpy(), atol=1e-3, rtol=1e-3)
+    _assert_forward_and_grad_parity(
+        lambda qm, km, vm, bm: hpt.biased_attention(qm, km, vm, bm, mask, fallback=False),
+        lambda qr, kr, vr, br: hpt.biased_attention(qr, kr, vr, br, mask, fallback=True),
+        (q, k, v, bias),
+        fwd_atol=1e-4,
+    )
 
 
 @requires_torch_mps
@@ -100,9 +124,6 @@ def test_trimul_mps_fp16_parity_and_backward(direction: str, residual: bool) -> 
     wp_out = (torch.randn((c, c), device=dev) * scale).half()
     wg_out = (torch.randn((c, c), device=dev) * scale).half()
 
-    xm, wpm = x.detach().clone().requires_grad_(True), wp_out.detach().clone().requires_grad_(True)
-    xr, wpr = x.detach().clone().requires_grad_(True), wp_out.detach().clone().requires_grad_(True)
-
     common = {
         "direction": direction,
         "mask": mask,
@@ -115,17 +136,15 @@ def test_trimul_mps_fp16_parity_and_backward(direction: str, residual: bool) -> 
         "g_out_weight": wg_out,
         "residual": residual,
     }
-    om = hpt.triangle_multiplicative_update(xm, p_out_weight=wpm, **common, fallback=False)
-    or_ = hpt.triangle_multiplicative_update(xr, p_out_weight=wpr, **common, fallback=True)
-    np.testing.assert_allclose(
-        om.detach().float().cpu().numpy(), or_.detach().float().cpu().numpy(), atol=3e-2, rtol=3e-2
+    _assert_forward_and_grad_parity(
+        lambda xm, wpm: hpt.triangle_multiplicative_update(xm, p_out_weight=wpm, **common, fallback=False),
+        lambda xr, wpr: hpt.triangle_multiplicative_update(xr, p_out_weight=wpr, **common, fallback=True),
+        (x, wp_out),
+        fwd_atol=3e-2,
+        grad_atol=2e-2,
+        grad_rtol=2e-2,
+        square_loss=False,
     )
-
-    om.float().sum().backward()
-    or_.float().sum().backward()
-    assert xm.grad is not None and xr.grad is not None and wpm.grad is not None and wpr.grad is not None
-    np.testing.assert_allclose(xm.grad.float().cpu().numpy(), xr.grad.float().cpu().numpy(), atol=2e-2, rtol=2e-2)
-    np.testing.assert_allclose(wpm.grad.float().cpu().numpy(), wpr.grad.float().cpu().numpy(), atol=2e-2, rtol=2e-2)
 
 
 @requires_torch_mps
@@ -171,19 +190,15 @@ def test_swiglu_mps_fp16_parity_and_backward(with_update: bool, residual: bool) 
     w12 = (torch.randn((2 * h, c), device=dev) * (c**-0.5)).half()
     w3 = (torch.randn((c, h), device=dev) * (h**-0.5)).half()
 
-    xm, w3m = x.detach().clone().requires_grad_(True), w3.detach().clone().requires_grad_(True)
-    xr, w3r = x.detach().clone().requires_grad_(True), w3.detach().clone().requires_grad_(True)
-    om = hpt.swiglu_transition(xm, nw, nb, w12, w3m, residual=residual, update=upd, fallback=False)
-    or_ = hpt.swiglu_transition(xr, nw, nb, w12, w3r, residual=residual, update=upd, fallback=True)
-    np.testing.assert_allclose(
-        om.detach().float().cpu().numpy(), or_.detach().float().cpu().numpy(), atol=3e-2, rtol=3e-2
+    _assert_forward_and_grad_parity(
+        lambda xm, w3m: hpt.swiglu_transition(xm, nw, nb, w12, w3m, residual=residual, update=upd, fallback=False),
+        lambda xr, w3r: hpt.swiglu_transition(xr, nw, nb, w12, w3r, residual=residual, update=upd, fallback=True),
+        (x, w3),
+        fwd_atol=3e-2,
+        grad_atol=2e-2,
+        grad_rtol=2e-2,
+        square_loss=False,
     )
-
-    om.float().sum().backward()
-    or_.float().sum().backward()
-    assert xm.grad is not None and xr.grad is not None and w3m.grad is not None and w3r.grad is not None
-    np.testing.assert_allclose(xm.grad.float().cpu().numpy(), xr.grad.float().cpu().numpy(), atol=2e-2, rtol=2e-2)
-    np.testing.assert_allclose(w3m.grad.float().cpu().numpy(), w3r.grad.float().cpu().numpy(), atol=2e-2, rtol=2e-2)
 
 
 def test_cpu_fallback_works() -> None:
@@ -223,7 +238,9 @@ def test_torch_cueq_4d_triattn_kv_lengths_and_3d_biased_attn() -> None:
     q3 = torch.randn((s, h, d), device=dev, dtype=torch.float16)
     b4 = torch.randn((1, h, s, s), device=dev, dtype=torch.float32)
     o3 = hpt.biased_attention(q3, q3, q3, b4, fallback=False)
+    o3_ref = hpt.biased_attention(q3, q3, q3, b4, fallback=True)
     assert o3.shape == (s, h, d)
+    np.testing.assert_allclose(o3.float().cpu().numpy(), o3_ref.float().cpu().numpy(), atol=2e-2, rtol=2e-2)
 
 
 @requires_torch_mps
@@ -264,12 +281,12 @@ def test_mps_attention_register_q_follows_gpu_generation(monkeypatch: pytest.Mon
     q = torch.randn((1, 1, 16, 2, 32), device=dev, dtype=torch.bfloat16)
     bias = torch.randn((1, 2, 16, 16), device=dev, dtype=torch.float32)
 
+    keep = torch.ones((1, 1, 1), dtype=torch.bool, device=dev)
     for chip_name, expected in (("Apple M1 Max", True), ("Apple M2", True), ("Apple M3 Pro", False), (None, False)):
         if chip_name is None:
             monkeypatch.delattr(torch.backends.mps, "get_name", raising=False)
         else:
             monkeypatch.setattr(torch.backends.mps, "get_name", lambda c=chip_name: c)
-        keep = torch.ones((1, 1, 1), dtype=torch.bool, device=dev)
         _mps.mps_attention_forward(
             q, q, q, bias, keep, 1.0, sequence_major=True, has_mask=False, stats=False
         )

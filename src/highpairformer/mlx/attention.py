@@ -22,11 +22,11 @@ def _reference(
 ) -> mx.array:
     dtype = q.dtype
     b_outer, rows, sq, heads, _ = q.shape
+    if b_outer == 0 or rows == 0:
+        return q
     sk = k.shape[2]
     a, b, c = (x.swapaxes(2, 3) for x in (q, k, v))
     bias_5d = bias[:, None]
-    if b_outer == 0 or rows == 0:
-        return q
 
     def _attend(bs: slice, rs: slice) -> mx.array:
         qi, ki, vi = (x[bs, rs].astype(mx.float32) for x in (a, b, c))
@@ -38,7 +38,7 @@ def _reference(
     # Bound any individual float32 logits tensor across both outer batch and shared rows.
     logits_per_row = max(1, heads * sq * sk)
     batch_chunk = max(1, (1 << 20) // logits_per_row)
-    row_chunk = max(1, (1 << 20) // max(1, min(b_outer, batch_chunk) * logits_per_row))
+    row_chunk = max(1, (1 << 20) // (min(b_outer, batch_chunk) * logits_per_row))
     if batch_chunk >= b_outer and row_chunk >= rows:
         out = _attend(slice(None), slice(None))
     else:
@@ -104,12 +104,9 @@ def biased_attention(
     )
     bias_target = (*batch[:split], heads, sq, sk)
     bias_keep = max(0, len(bias_prefix) - (len(batch) - split))
-    if bias_keep < len(bias_prefix):
-        # Validate trailing broadcast dims (all size 1) and squeeze them before broadcasting.
-        mx.broadcast_shapes(bias.shape, (*batch, heads, sq, sk))
-        bias_squeezed = bias.reshape(*bias_prefix[:bias_keep], *bias.shape[-3:])
-    else:
-        bias_squeezed = bias
+    bias_squeezed = (
+        bias.reshape(*bias_prefix[:bias_keep], *bias.shape[-3:]) if bias_keep < len(bias_prefix) else bias
+    )
     bias = mx.broadcast_to(bias_squeezed.astype(mx.float32), bias_target).reshape(b_outer, heads, sq, sk)
     has_mask = mask is not None
     keep = (

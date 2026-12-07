@@ -2,15 +2,22 @@
 
 from collections.abc import Callable
 from functools import cache
-from typing import Any
+from typing import Any, cast
 
 import mlx.core as mx
 
 from highpairformer.kernels.metal._device import AppleGPUCapabilities, apple_gpu_capabilities
 
+SIMD_HEADER = "#include <metal_simdgroup_matrix>\n"
+
 
 class Unavailable(RuntimeError):
     """A requested Metal implementation cannot run."""
+
+
+def metal_kernel(**kwargs: Any) -> Callable:
+    """Typed wrapper around ``mx.fast.metal_kernel``."""
+    return cast(Callable, mx.fast.metal_kernel(**kwargs))
 
 
 @cache

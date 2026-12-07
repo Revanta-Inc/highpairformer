@@ -120,7 +120,6 @@ kernel void hpf_ln_half(
 ) {{
     constexpr uint C = {c};
     constexpr bool HasUpdate = {_msl_bool(has_update)};
-    using T = half;
     using O = half;
     const uint x_shape[2] = {{M_dim, C}};
     const float eps[1] = {{eps_val}};
@@ -322,8 +321,7 @@ def mps_attention_forward(
     sq, heads = (q2, q3) if sequence_major else (q3, q2)
     dtype_name = _DTYPE_TO_MSL[q.dtype]
     get_name = getattr(torch.backends.mps, "get_name", None)
-    caps = apple_gpu_capabilities(get_name() if get_name is not None else None)
-    register_q = width == 32 and caps.generation is not None and not caps.dynamic_caching
+    register_q = width == 32 and apple_gpu_capabilities(get_name() if get_name is not None else None).static_registers
     tile = simd_attention_tile(width, dtype_name, sq, stats=stats, register_q=register_q)
     bq, bk, dp = tile.queries_per_threadgroup, tile.keys_per_tile, tile.padded_head_width
     threads = tile.simdgroups_per_threadgroup * 32
@@ -332,23 +330,20 @@ def mps_attention_forward(
 
     out = torch.empty_like(q)
     kernel = _compile_attention(dtype_name, dp, bq, bk, sequence_major, has_mask, stats, tile.register_q)
-    if stats:
-        stat_shape = (batch, rows, heads, sq, 1)
-        lse = torch.empty(stat_shape, device=q.device, dtype=torch.float32)
-        amax = torch.empty(stat_shape, device=q.device, dtype=torch.float32)
-        kernel(
-            q, k, v, bias, keep, float(scale), out, lse, amax,
-            batch, rows, q2, q3, k2, k3, width,
-            threads=grid, group_size=group,
+    extra = (
+        (
+            torch.empty((batch, rows, heads, sq, 1), device=q.device, dtype=torch.float32),
+            torch.empty((batch, rows, heads, sq, 1), device=q.device, dtype=torch.float32),
         )
-        return out, lse, amax
-
+        if stats
+        else ()
+    )
     kernel(
-        q, k, v, bias, keep, float(scale), out,
+        q, k, v, bias, keep, float(scale), out, *extra,
         batch, rows, q2, q3, k2, k3, width,
         threads=grid, group_size=group,
     )
-    return (out,)
+    return (out, *extra)
 
 
 def mps_fused_fp16_trimul_forward(
@@ -377,14 +372,12 @@ def mps_fused_fp16_trimul_forward(
     dev = x.device
     x2d = x.reshape(rows, c).to(dtype=torch.float16).contiguous()
     dummy = torch.zeros((1,), device=dev, dtype=torch.float16)
-    nw_in_f = nw_in.to(dtype=torch.float32).contiguous()
-    nb_in_f = nb_in.to(dtype=torch.float32).contiguous()
-    nw_out_f = nw_out.to(dtype=torch.float32).contiguous()
-    nb_out_f = nb_out.to(dtype=torch.float32).contiguous()
-    wp_in_h = wp_in.to(dtype=torch.float16).contiguous()
-    wg_in_h = wg_in.to(dtype=torch.float16).contiguous()
-    wp_out_h = wp_out.to(dtype=torch.float16).contiguous()
-    wg_out_h = wg_out.to(dtype=torch.float16).contiguous()
+    nw_in_f, nb_in_f, nw_out_f, nb_out_f = (
+        t.to(dtype=torch.float32).contiguous() for t in (nw_in, nb_in, nw_out, nb_out)
+    )
+    wp_in_h, wg_in_h, wp_out_h, wg_out_h = (
+        t.to(dtype=torch.float16).contiguous() for t in (wp_in, wg_in, wp_out, wg_out)
+    )
     has_mask = mask is not None
     mask_h = mask.reshape(rows).to(dtype=torch.float16).contiguous() if mask is not None else dummy
 
@@ -443,13 +436,13 @@ def mps_fused_fp16_swiglu_forward(
     has_update = update is not None
     stream_dtype = x.dtype if update is None else torch.promote_types(x.dtype, update.dtype)
     x_s = x.to(dtype=stream_dtype).contiguous()
-    dummy_s = torch.zeros((1,), device=dev, dtype=stream_dtype)
-    u_s = update.to(dtype=stream_dtype).contiguous() if update is not None else dummy_s
-    dummy_h = torch.zeros((1,), device=dev, dtype=torch.float16)
-    nw_f = nw.to(dtype=torch.float32).contiguous()
-    nb_f = nb.to(dtype=torch.float32).contiguous()
-    w12_h = w12.to(dtype=torch.float16).contiguous()
-    w3_h = w3.to(dtype=torch.float16).contiguous()
+    u_s = (
+        update.to(dtype=stream_dtype).contiguous()
+        if update is not None
+        else torch.zeros((1,), device=dev, dtype=stream_dtype)
+    )
+    nw_f, nb_f = (t.to(dtype=torch.float32).contiguous() for t in (nw, nb))
+    w12_h, w3_h = (t.to(dtype=torch.float16).contiguous() for t in (w12, w3))
 
     xn = torch.empty((rows, channels), device=dev, dtype=torch.float16)
     _compile_ln_half(_DTYPE_TO_MSL[stream_dtype], channels, has_update)(
@@ -466,6 +459,12 @@ def mps_fused_fp16_swiglu_forward(
     )
 
     out = torch.empty((rows, channels), device=dev, dtype=torch.float16)
+    if residual and has_update:
+        dummy_h = None
+    elif not has_update and stream_dtype == torch.float16:
+        dummy_h = u_s
+    else:
+        dummy_h = torch.zeros((1,), device=dev, dtype=torch.float16)
     x_res = x_s if residual else dummy_h
     u_res = u_s if (residual and has_update) else dummy_h
     _compile_gemm_residual(hidden, channels, residual, has_update)(

@@ -7,39 +7,33 @@ from typing import cast
 import mlx.core as mx
 
 from highpairformer.kernels.metal._attention import AttentionTile, simd_attention_tile
-from highpairformer.kernels.metal._shaders import ATTENTION as _ATTENTION
-from highpairformer.kernels.metal._shaders import ATTENTION_D32_16Q as _ATTENTION_D32_16Q
-from highpairformer.kernels.metal._shaders import ATTENTION_D32_16Q_HEADER as _ATTENTION_D32_16Q_HEADER
+from highpairformer.kernels.metal._shaders import ATTENTION, ATTENTION_D32_16Q, ATTENTION_D32_16Q_HEADER
 from highpairformer.mlx import _metal, _tensorops
-from highpairformer.mlx._metal import Unavailable, use_metal, with_transforms
+from highpairformer.mlx._metal import SIMD_HEADER, Unavailable, metal_kernel, use_metal, with_transforms
 
 _MSL_DTYPE = {mx.float32: "float", mx.float16: "half", mx.bfloat16: "bfloat"}
 
 
 @cache
 def _attention_kernel(*, stats: bool = True) -> Callable:
-    kernel = mx.fast.metal_kernel(
+    return metal_kernel(
         name="hpf_triangle_attention" if stats else "hpf_biased_attention",
         input_names=["q", "k", "v", "bias", "keep", "scale"],
         output_names=["out", "lse", "amax"] if stats else ["out"],
-        header=("" if stats else "#define HPF_OUTPUT_ONLY 1\n") + "#include <metal_simdgroup_matrix>\n",
-        source=_ATTENTION,
+        header=("" if stats else "#define HPF_OUTPUT_ONLY 1\n") + SIMD_HEADER,
+        source=ATTENTION,
     )
-    return cast(Callable, kernel)
 
 
 @cache
 def _attention_d32_16q_kernel(*, stats: bool = True) -> Callable:
-    kernel = mx.fast.metal_kernel(
+    return metal_kernel(
         name="hpf_triangle_attention_d32_16q" if stats else "hpf_biased_attention_d32_16q",
         input_names=["q", "k", "v", "bias", "keep", "scale"],
         output_names=["out", "lse", "amax"] if stats else ["out"],
-        header=("" if stats else "#define HPF_OUTPUT_ONLY 1\n")
-        + "#include <metal_simdgroup_matrix>\n"
-        + _ATTENTION_D32_16Q_HEADER,
-        source=_ATTENTION_D32_16Q,
+        header=("" if stats else "#define HPF_OUTPUT_ONLY 1\n") + SIMD_HEADER + ATTENTION_D32_16Q_HEADER,
+        source=ATTENTION_D32_16Q,
     )
-    return cast(Callable, kernel)
 
 
 def _attention_tile(width: int, dtype: mx.Dtype, sq: int, *, tensorops: bool, stats: bool = True) -> AttentionTile:
@@ -47,13 +41,12 @@ def _attention_tile(width: int, dtype: mx.Dtype, sq: int, *, tensorops: bool, st
         dp = (width + 15) // 16 * 16
         nax = mx.metal.is_nax_available()
         return AttentionTile(32 if nax and dp <= 32 else 16, 32, dp, 4 if nax and dp <= 64 else 2)
-    caps = _metal.gpu_capabilities()
     return simd_attention_tile(
         width,
         _MSL_DTYPE[dtype],
         sq,
         stats=stats,
-        register_q=width == 32 and caps.generation is not None and not caps.dynamic_caching,
+        register_q=width == 32 and _metal.gpu_capabilities().static_registers,
     )
 
 
@@ -212,15 +205,12 @@ def _tensorops_forward(
 
 @cache
 def _forward(sequence_major: bool, has_mask: bool, tensorops: bool) -> Callable:
+    dispatch = _tensorops_forward if tensorops else _simd_forward
+
     def metal(
         q: mx.array, k: mx.array, v: mx.array, bias: mx.array, keep: mx.array, scale: mx.array
     ) -> tuple[mx.array, mx.array, mx.array]:
-        if tensorops:
-            out, lse, amax = _tensorops_forward(
-                q, k, v, bias, keep, scale, sequence_major=sequence_major, has_mask=has_mask
-            )
-            return out, lse, amax
-        out, lse, amax = _simd_forward(q, k, v, bias, keep, scale, sequence_major=sequence_major, has_mask=has_mask)
+        out, lse, amax = dispatch(q, k, v, bias, keep, scale, sequence_major=sequence_major, has_mask=has_mask)
         return out, lse, amax
 
     return with_transforms(metal, partial(_reference, sequence_major=sequence_major, has_mask=has_mask), outputs=3)

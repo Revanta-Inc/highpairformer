@@ -1,11 +1,11 @@
-"""CLI benchmark suite for highpairformer Metal kernels with telemetry publishing.
+"""CLI benchmark suite for highpairformer Metal kernels with opt-in telemetry publishing.
 
 Invoke via ``uvx --from "highpairformer[mlx]" hpfbench``.
-Runs an extensive grid of real-world biomolecular pairformer shapes (Boltz-2,
-AlphaFold3, ESMFold2, and Protenix-v2 templates, trunks, and diffusion layers),
-collects sanitized Apple Silicon hardware metadata via ``system_profiler``,
-warns when macOS Low Power Mode is enabled, and publishes results to
-``https://bench.revanta.bio/v1/highpairformer``.
+Runs real-world biomolecular pairformer shapes (Boltz-2, AlphaFold3, ESMFold2,
+and Protenix-v2), collects sanitized Apple Silicon hardware metadata via
+``system_profiler``, warns when macOS Low Power Mode is enabled, and optionally
+publishes results to ``https://bench.revanta.bio/v1/highpairformer`` with
+``--publish``.
 """
 
 from __future__ import annotations
@@ -336,47 +336,19 @@ def _evaluate_kernel(name: str, fn: Callable[[], Any]) -> Any:
     return output
 
 
-def _measure_case(
-    fn: Callable[[], Any],
-    *,
-    warmup: int,
-    repeats: int,
-    on_cpu: bool = False,
-    measure_memory: bool = True,
-) -> dict[str, float]:
+def _measure_cpu_median_ms(fn: Callable[[], Any], *, warmup: int, repeats: int) -> float:
     import mlx.core as mx
 
-    ctx = mx.stream(mx.cpu) if on_cpu else contextlib.nullcontext()
-    with ctx:
+    with mx.stream(mx.cpu):
         for _ in range(warmup):
             _evaluate(fn())
         mx.synchronize()
-
         timings_ms: list[float] = []
         for _ in range(repeats):
             start = time.perf_counter()
             _evaluate(fn())
             timings_ms.append(1000.0 * (time.perf_counter() - start))
-
-        peak_bytes = 0
-        if measure_memory:
-            mx.synchronize()
-            baseline = mx.get_active_memory()
-            mx.reset_peak_memory()
-            out = fn()
-            _evaluate(out)
-            peak_bytes = max(0, max(mx.get_peak_memory(), mx.get_active_memory()) - baseline)
-            del out
-            mx.synchronize()
-
-    sorted_t = sorted(timings_ms)
-    p95_idx = min(len(sorted_t) - 1, max(0, math.ceil(0.95 * len(sorted_t)) - 1))
-    return {
-        "median_ms": round(statistics.median(sorted_t), 3),
-        "min_ms": round(sorted_t[0], 3),
-        "p95_ms": round(sorted_t[p95_idx], 3),
-        "peak_memory_mb": round(peak_bytes / (1024**2), 2),
-    }
+    return round(statistics.median(timings_ms), 3)
 
 
 class _TimingStats(TypedDict):
@@ -514,6 +486,7 @@ def _record_case(
     if query_tile_fns is not None:
         baseline = query_tile_fns[16]()
         mx.eval(*baseline)
+        outputs = baseline
         entry["query_tiles"] = {}
         for bq, fn in query_tile_fns.items():
             timing = gpu_stats[f"BQ{bq}"]
@@ -535,11 +508,9 @@ def _record_case(
     if compare_cpu and ref_fn is not None:
         cpu_repeats = max(1, min(repeats, 2 if tokens <= 256 else 1))
         cpu_warmup = min(warmup, 1)
-        c_stats = _measure_case(ref_fn, warmup=cpu_warmup, repeats=cpu_repeats, on_cpu=True, measure_memory=False)
-        entry["cpu_median_ms"] = c_stats["median_ms"]
-        entry["speedup_vs_cpu"] = (
-            round(c_stats["median_ms"] / m_stats["median_ms"], 2) if m_stats["median_ms"] > 0 else None
-        )
+        cpu_ms = _measure_cpu_median_ms(ref_fn, warmup=cpu_warmup, repeats=cpu_repeats)
+        entry["cpu_median_ms"] = cpu_ms
+        entry["speedup_vs_cpu"] = round(cpu_ms / m_stats["median_ms"], 2) if m_stats["median_ms"] > 0 else None
     mx.clear_cache()
     return entry
 
@@ -745,6 +716,142 @@ def _run_jax_runtime_benchmarks(
     del x_dot, nw_s, nb_s, wpi_s, wgi_s, wpo_s, wgo_s, w12_s, w3_s
 
 
+def _tile_info(tile: Any) -> dict[str, Any]:
+    info = tile._asdict()
+    info["queries_per_threadgroup"] = tile.queries_per_threadgroup
+    return info
+
+
+def _table_header(
+    *,
+    compare_attention_backends: bool,
+    compare_query_tiles: bool,
+    compare_reference: bool,
+    compare_cpu: bool,
+) -> str:
+    cols = [f"{'op':30s}", f"{'variant':18s}", f"{'dtype':8s}", f"{'N':>4s}"]
+    if compare_attention_backends:
+        cols.extend([f"{'SIMD ms':>9s}", f"{'TensorOps ms':>12s}", f"{'SIMD/TO':>8s}"])
+    elif compare_query_tiles:
+        cols.extend([f"{'BQ16 ms':>9s}", f"{'BQ32 ms':>9s}", f"{'BQ64 ms':>9s}", f"{'16/64':>8s}", "default BQ"])
+    else:
+        cols.append(f"{'metal ms':>9s}")
+    if compare_reference:
+        cols.extend([f"{'ref ms':>9s}", f"{'vs ref':>8s}"])
+    if compare_cpu:
+        cols.extend([f"{'cpu ms':>9s}", f"{'vs cpu':>8s}"])
+    cols.extend([f"{'TFLOPS':>7s}", f"{'MiB':>7s}"])
+    if compare_attention_backends:
+        cols.append("attention tiles (Q/SG x K x SG/group)")
+    return " ".join(cols)
+
+
+def _format_table_row(
+    rec: dict[str, Any],
+    *,
+    compare_attention_backends: bool,
+    compare_query_tiles: bool,
+    compare_reference: bool,
+    compare_cpu: bool,
+) -> str:
+    parts = [f"{rec['op']:30s}", f"{rec['variant']:18s}", f"{rec['dtype']:8s}", f"{rec['tokens']:4d}"]
+    if compare_attention_backends:
+        if "simd" in rec:
+            parts.extend([
+                f"{rec['simd']['median_ms']:9.2f}",
+                f"{rec['median_ms']:12.2f}",
+                f"{rec['paired_speedup_vs_simd']:7.2f}x",
+            ])
+        else:
+            parts.extend([f"{rec['median_ms']:9.2f}", f"{'—':>12s}", f"{'—':>8s}"])
+    elif compare_query_tiles:
+        tiles = rec["query_tiles"]
+        parts.extend(f"{tiles[str(bq)]['median_ms']:9.2f}" for bq in (16, 32, 64))
+        parts.append(f"{tiles['64']['paired_speedup_vs_bq16']:7.2f}x")
+        parts.append(f"{rec['params']['attention_tiles']['simd']['queries_per_threadgroup']:10d}")
+    else:
+        parts.append(f"{rec['median_ms']:9.2f}")
+    for flag, ms_key, spd_key in (
+        (compare_reference, "reference_median_ms", "speedup_vs_reference"),
+        (compare_cpu, "cpu_median_ms", "speedup_vs_cpu"),
+    ):
+        if flag:
+            ms, spd = rec.get(ms_key), rec.get(spd_key)
+            parts.append(f"{ms:9.2f}" if isinstance(ms, (int, float)) else f"{'—':>9s}")
+            parts.append(f"{spd:7.2f}x" if isinstance(spd, (int, float)) else f"{'—':>8s}")
+    parts.extend([f"{rec['tflops']:7.2f}", f"{rec['peak_memory_mb']:7.1f}"])
+    if compare_attention_backends:
+        for name, tile in rec["params"]["attention_tiles"].items():
+            q, k, groups = tile["queries_per_simdgroup"], tile["keys_per_tile"], tile["simdgroups_per_threadgroup"]
+            parts.append(f"{name}={q}x{k}x{groups}")
+    return " ".join(parts)
+
+
+def _geomean_speedup(results: list[dict[str, Any]], key: str) -> float | None:
+    spds = [r[key] for r in results if isinstance(r.get(key), (int, float)) and r[key] > 0]
+    if not spds:
+        return None
+    return round(math.exp(sum(math.log(s) for s in spds) / len(spds)), 2)
+
+
+def _init_trimul_weights(c: int, dtype: Any) -> tuple[Any, ...]:
+    import mlx.core as mx
+
+    scale = c**-0.5
+    return (
+        mx.ones((c,), mx.float32),
+        mx.zeros((c,), mx.float32),
+        mx.random.normal((2 * c, c), dtype=dtype) * scale,
+        mx.random.normal((2 * c, c), dtype=dtype) * scale,
+        mx.random.normal((c, c), dtype=dtype) * scale,
+        mx.random.normal((c, c), dtype=dtype) * scale,
+    )
+
+
+def _init_swiglu_weights(c: int, hidden: int, dtype: Any) -> tuple[Any, Any]:
+    import mlx.core as mx
+
+    return (
+        mx.random.normal((2 * hidden, c), dtype=dtype) * (c**-0.5),
+        mx.random.normal((c, hidden), dtype=dtype) * (hidden**-0.5),
+    )
+
+
+def _run_pairformer_block(
+    ops: tuple[Callable[..., Any], ...],
+    tensors: tuple[Any, ...],
+    dtype: Any,
+    *,
+    fb: bool,
+    backend: str = "auto",
+) -> tuple[Any, Any, Any]:
+    trimul, triattn, swiglu, biased_attn = ops
+    (
+        z, pair_mask, q, k, v, b_pair, mask, qs, ks, vs, b_single, m_single,
+        nw, nb, wp_in, wg_in, wp_out, wg_out, w12, w3,
+    ) = tensors
+    tm_kw: dict[str, Any] = {
+        "mask": pair_mask,
+        "norm_in_weight": nw,
+        "norm_in_bias": nb,
+        "p_in_weight": wp_in,
+        "g_in_weight": wg_in,
+        "norm_out_weight": nw,
+        "norm_out_bias": nb,
+        "p_out_weight": wp_out,
+        "g_out_weight": wg_out,
+        "residual": True,
+        "fallback": fb,
+    }
+    z1 = trimul(z, direction="outgoing", **tm_kw)
+    z2 = trimul(z1, direction="incoming", **tm_kw)
+    a1, _, _ = triattn(q, k, v, b_pair, mask, layout="BNSHD", fallback=fb, backend=backend)
+    a2, _, _ = triattn(q, k, v, b_pair, mask, layout="BNSHD", fallback=fb, backend=backend)
+    z3 = swiglu(z2, nw, nb, w12, w3, residual=True, matmul_dtype=dtype, fallback=fb)
+    s1 = biased_attn(qs, ks, vs, b_single, m_single, fallback=fb)
+    return z3, a1 + a2, s1
+
+
 def run_benchmarks(
     *,
     tokens: list[int],
@@ -803,8 +910,7 @@ def run_benchmarks(
         tiles = {}
         for name in backends:
             tile = _attention_tile(width, q.dtype, sq, tensorops=name == "tensorops", stats=stats)
-            info = tile._asdict()
-            info["queries_per_threadgroup"] = tile.queries_per_threadgroup
+            info = _tile_info(tile)
             if name == "tensorops":
                 info["full_tiles"] = tile.full_tiles(width, sq, sk)
                 if compare_attention_backends:
@@ -832,22 +938,14 @@ def run_benchmarks(
         backend = "tensorops" if _use_tensorops(dtype, "tensorops" if paired else "auto", width) else "simd"
         return backend, f"metal_{backend}", (backend, "simd") if paired else (backend,)
 
+    table_opts = {
+        "compare_attention_backends": compare_attention_backends,
+        "compare_query_tiles": compare_query_tiles,
+        "compare_reference": compare_reference,
+        "compare_cpu": compare_cpu,
+    }
     if not quiet:
-        cols = [f"{'op':30s}", f"{'variant':18s}", f"{'dtype':8s}", f"{'N':>4s}"]
-        if compare_attention_backends:
-            cols.extend([f"{'SIMD ms':>9s}", f"{'TensorOps ms':>12s}", f"{'SIMD/TO':>8s}"])
-        elif compare_query_tiles:
-            cols.extend([f"{'BQ16 ms':>9s}", f"{'BQ32 ms':>9s}", f"{'BQ64 ms':>9s}", f"{'16/64':>8s}", "default BQ"])
-        else:
-            cols.append(f"{'metal ms':>9s}")
-        if compare_reference:
-            cols.extend([f"{'ref ms':>9s}", f"{'vs ref':>8s}"])
-        if compare_cpu:
-            cols.extend([f"{'cpu ms':>9s}", f"{'vs cpu':>8s}"])
-        cols.extend([f"{'TFLOPS':>7s}", f"{'MiB':>7s}"])
-        if compare_attention_backends:
-            cols.append("attention tiles (Q/SG x K x SG/group)")
-        header = " ".join(cols)
+        header = _table_header(**table_opts)
         print(header)
         print("-" * len(header))
 
@@ -855,45 +953,8 @@ def run_benchmarks(
         results.append(rec)
         if on_result is not None:
             on_result(rec)
-        if quiet:
-            return
-        parts = [
-            f"{rec['op']:30s}",
-            f"{rec['variant']:18s}",
-            f"{rec['dtype']:8s}",
-            f"{rec['tokens']:4d}",
-        ]
-        if compare_attention_backends:
-            if "simd" in rec:
-                parts.extend([
-                    f"{rec['simd']['median_ms']:9.2f}", f"{rec['median_ms']:12.2f}",
-                    f"{rec['paired_speedup_vs_simd']:7.2f}x",
-                ])
-            else:
-                parts.extend([f"{rec['median_ms']:9.2f}", f"{'—':>12s}", f"{'—':>8s}"])
-        elif compare_query_tiles:
-            tiles = rec["query_tiles"]
-            parts.extend(f"{tiles[str(bq)]['median_ms']:9.2f}" for bq in (16, 32, 64))
-            parts.append(f"{tiles['64']['paired_speedup_vs_bq16']:7.2f}x")
-            parts.append(f"{rec['params']['attention_tiles']['simd']['queries_per_threadgroup']:10d}")
-        else:
-            parts.append(f"{rec['median_ms']:9.2f}")
-        if compare_reference:
-            rms = rec.get("reference_median_ms")
-            rspd = rec.get("speedup_vs_reference")
-            parts.append(f"{rms:9.2f}" if isinstance(rms, (int, float)) else f"{'—':>9s}")
-            parts.append(f"{rspd:7.2f}x" if isinstance(rspd, (int, float)) else f"{'—':>8s}")
-        if compare_cpu:
-            cms = rec.get("cpu_median_ms")
-            cspd = rec.get("speedup_vs_cpu")
-            parts.append(f"{cms:9.2f}" if isinstance(cms, (int, float)) else f"{'—':>9s}")
-            parts.append(f"{cspd:7.2f}x" if isinstance(cspd, (int, float)) else f"{'—':>8s}")
-        parts.extend([f"{rec['tflops']:7.2f}", f"{rec['peak_memory_mb']:7.1f}"])
-        if compare_attention_backends:
-            for name, tile in rec["params"]["attention_tiles"].items():
-                q, k, groups = tile["queries_per_simdgroup"], tile["keys_per_tile"], tile["simdgroups_per_threadgroup"]
-                parts.append(f"{name}={q}x{k}x{groups}")
-        print(" ".join(parts), flush=True)
+        if not quiet:
+            print(_format_table_row(rec, **table_opts), flush=True)
 
     for dtype_name in dtypes:
         dtype = getattr(mx, MLX_DTYPES[dtype_name])
@@ -1001,12 +1062,7 @@ def run_benchmarks(
                                     "heads": s_heads,
                                     "head_width": s_dim,
                                     "masked": True,
-                                    "attention_tiles": {
-                                        "simd": {
-                                            **simd_tile._asdict(),
-                                            "queries_per_threadgroup": simd_tile.queries_per_threadgroup,
-                                        }
-                                    },
+                                    "attention_tiles": {"simd": _tile_info(simd_tile)},
                                 },
                                 flops=4.0 * (n**2) * s_heads * s_dim,
                                 metal_fn=partial(biased_fn, fallback=False),
@@ -1025,11 +1081,7 @@ def run_benchmarks(
                         x = mx.random.normal((n, n, c), dtype=dtype)
                         nw_in, nb_in = mx.ones((c,), mx.float32), mx.zeros((c,), mx.float32)
                         if "triangle_multiplicative_update" in selected_ops:
-                            nw_out, nb_out = mx.ones((c,), mx.float32), mx.zeros((c,), mx.float32)
-                            wp_in = mx.random.normal((2 * c, c), dtype=dtype) * (c**-0.5)
-                            wg_in = mx.random.normal((2 * c, c), dtype=dtype) * (c**-0.5)
-                            wp_out = mx.random.normal((c, c), dtype=dtype) * (c**-0.5)
-                            wg_out = mx.random.normal((c, c), dtype=dtype) * (c**-0.5)
+                            nw_out, nb_out, wp_in, wg_in, wp_out, wg_out = _init_trimul_weights(c, dtype)
                             mx.eval(x, nw_in, nb_in, nw_out, nb_out, wp_in, wg_in, wp_out, wg_out)
 
                             trimul_flops = 12.0 * (n**2) * (c**2) + 2.0 * (n**3) * c
@@ -1073,8 +1125,7 @@ def run_benchmarks(
                         if "swiglu_transition" in selected_ops:
                             hidden = 4 * c
                             upd = mx.random.normal((n, n, c), dtype=dtype)
-                            w12 = mx.random.normal((2 * hidden, c), dtype=dtype) * (c**-0.5)
-                            w3 = mx.random.normal((c, hidden), dtype=dtype) * (hidden**-0.5)
+                            w12, w3 = _init_swiglu_weights(c, hidden, dtype)
                             mx.eval(x, nw_in, nb_in, upd, w12, w3)
                             sg_fn = partial(
                                 swiglu_transition,
@@ -1115,8 +1166,7 @@ def run_benchmarks(
                     xs = mx.random.normal((n, cs), dtype=dtype)
                     us = mx.random.normal((n, cs), dtype=dtype)
                     nws, nbs = mx.ones((cs,), mx.float32), mx.zeros((cs,), mx.float32)
-                    w12s = mx.random.normal((2 * hs, cs), dtype=dtype) * (cs**-0.5)
-                    w3s = mx.random.normal((cs, hs), dtype=dtype) * (hs**-0.5)
+                    w12s, w3s = _init_swiglu_weights(cs, hs, dtype)
                     mx.eval(xs, us, nws, nbs, w12s, w3s)
                     sgs_fn = partial(
                         swiglu_transition, xs, nws, nbs, w12s, w3s, residual=True, update=us, matmul_dtype=dtype
@@ -1140,8 +1190,9 @@ def run_benchmarks(
                     )
                     del xs, us, nws, nbs, w12s, w3s
 
-            # 5. Headline full Pairformer blocks (Boltz-2/AF3 c_z=128 & ESMFold2/Protenix c_z=256)
-            if not compare_query_tiles and "pairformer_block" in selected_ops:
+            # Full Pairformer blocks matching presets for selected pair widths.
+            if "pairformer_block" in selected_ops:
+                block_ops = (triangle_multiplicative_update, triangle_attention, swiglu_transition, biased_attention)
                 for preset in PAIRFORMER_PRESETS:
                     c = preset["pair_width"]
                     if c not in pair_widths:
@@ -1156,65 +1207,14 @@ def run_benchmarks(
                     qs, ks, vs = (mx.random.normal((1, n, sh, sd), dtype=dtype) for _ in range(3))
                     b_single = mx.random.normal((1, sh, n, n), dtype=mx.float32)
                     m_single = (mx.random.uniform(shape=(1, 1, 1, n)) > 0.1).astype(mx.float32)
-                    nw, nb = mx.ones((c,), mx.float32), mx.zeros((c,), mx.float32)
-                    wp_in = mx.random.normal((2 * c, c), dtype=dtype) * (c**-0.5)
-                    wg_in = mx.random.normal((2 * c, c), dtype=dtype) * (c**-0.5)
-                    wp_out = mx.random.normal((c, c), dtype=dtype) * (c**-0.5)
-                    wg_out = mx.random.normal((c, c), dtype=dtype) * (c**-0.5)
-                    w12 = mx.random.normal((2 * hid, c), dtype=dtype) * (c**-0.5)
-                    w3 = mx.random.normal((c, hid), dtype=dtype) * (hid**-0.5)
-                    mx.eval(
-                        z, q, k, v, b_pair, qs, ks, vs, b_single, m_single,
+                    nw, nb, wp_in, wg_in, wp_out, wg_out = _init_trimul_weights(c, dtype)
+                    w12, w3 = _init_swiglu_weights(c, hid, dtype)
+                    block_tensors = (
+                        z, pair_mask, q, k, v, b_pair, mask, qs, ks, vs, b_single, m_single,
                         nw, nb, wp_in, wg_in, wp_out, wg_out, w12, w3,
                     )
-
-                    def _block(
-                        *,
-                        fb: bool,
-                        backend: str = "auto",
-                        z0: mx.array = z,
-                        pm: mx.array = pair_mask,
-                        q0: mx.array = q,
-                        k0: mx.array = k,
-                        v0: mx.array = v,
-                        bp0: mx.array = b_pair,
-                        am0: mx.array = mask,
-                        qs0: mx.array = qs,
-                        ks0: mx.array = ks,
-                        vs0: mx.array = vs,
-                        bs0: mx.array = b_single,
-                        ms0: mx.array = m_single,
-                        nw0: mx.array = nw,
-                        nb0: mx.array = nb,
-                        wpi0: mx.array = wp_in,
-                        wgi0: mx.array = wg_in,
-                        wpo0: mx.array = wp_out,
-                        wgo0: mx.array = wg_out,
-                        w120: mx.array = w12,
-                        w30: mx.array = w3,
-                        dt: mx.Dtype = dtype,
-                    ) -> tuple[mx.array, mx.array, mx.array]:
-                        z1 = triangle_multiplicative_update(
-                            z0, direction="outgoing", mask=pm,
-                            norm_in_weight=nw0, norm_in_bias=nb0, p_in_weight=wpi0, g_in_weight=wgi0,
-                            norm_out_weight=nw0, norm_out_bias=nb0, p_out_weight=wpo0, g_out_weight=wgo0,
-                            residual=True, fallback=fb,
-                        )
-                        z2 = triangle_multiplicative_update(
-                            z1, direction="incoming", mask=pm,
-                            norm_in_weight=nw0, norm_in_bias=nb0, p_in_weight=wpi0, g_in_weight=wgi0,
-                            norm_out_weight=nw0, norm_out_bias=nb0, p_out_weight=wpo0, g_out_weight=wgo0,
-                            residual=True, fallback=fb,
-                        )
-                        a1, _, _ = triangle_attention(
-                            q0, k0, v0, bp0, am0, layout="BNSHD", fallback=fb, backend=backend
-                        )
-                        a2, _, _ = triangle_attention(
-                            q0, k0, v0, bp0, am0, layout="BNSHD", fallback=fb, backend=backend
-                        )
-                        z3 = swiglu_transition(z2, nw0, nb0, w120, w30, residual=True, matmul_dtype=dt, fallback=fb)
-                        s1 = biased_attention(qs0, ks0, vs0, bs0, ms0, fallback=fb)
-                        return z3, a1 + a2, s1
+                    mx.eval(*block_tensors)
+                    block_fn = partial(_run_pairformer_block, block_ops, block_tensors, dtype)
 
                     block_flops = (
                         2.0 * (12.0 * (n**2) * (c**2) + 2.0 * (n**3) * c)
@@ -1238,9 +1238,9 @@ def run_benchmarks(
                             "attention_tiles": _tile_params(q, k, v, b_pair, mask, "BNSHD", attention_backends),
                         },
                         flops=block_flops,
-                        metal_fn=partial(_block, fb=False, backend=attention),
-                        simd_fn=partial(_block, fb=False, backend="simd") if paired else None,
-                        ref_fn=partial(_block, fb=True),
+                        metal_fn=partial(block_fn, fb=False, backend=attention),
+                        simd_fn=partial(block_fn, fb=False, backend="simd") if paired else None,
+                        ref_fn=partial(block_fn, fb=True),
                         warmup=warmup,
                         repeats=repeats,
                         compare_cpu=compare_cpu,
@@ -1248,12 +1248,10 @@ def run_benchmarks(
                     )
                     _emit(rec)
                     pairformer_block_ms[dtype_name].setdefault(preset["name"], {})[str(n)] = rec["median_ms"]
-                    del (
-                        z, q, k, v, b_pair, qs, ks, vs, b_single, m_single,
-                        nw, nb, wp_in, wg_in, wp_out, wg_out, w12, w3,
-                    )
+                    del block_tensors, block_fn, z, q, k, v, b_pair, qs, ks, vs, b_single, m_single
+                    del nw, nb, wp_in, wg_in, wp_out, wg_out, w12, w3
 
-            if not compare_query_tiles and not compare_attention_backends and "jax_runtime" in selected_ops:
+            if not compare_attention_backends and "jax_runtime" in selected_ops:
                 _run_jax_runtime_benchmarks(
                     n=n,
                     dtype=dtype,
@@ -1273,26 +1271,10 @@ def run_benchmarks(
         "peak_tflops": max((r["tflops"] for r in results), default=0.0),
         "pairformer_block_ms": pairformer_block_ms,
     }
-    if compare_reference:
-        spds = [
-            r["speedup_vs_reference"]
-            for r in results
-            if isinstance(r.get("speedup_vs_reference"), (int, float)) and r["speedup_vs_reference"] > 0
-        ]
-        if spds:
-            summary["geometric_mean_speedup_vs_reference"] = round(
-                math.exp(sum(math.log(s) for s in spds) / len(spds)), 2
-            )
-    if compare_cpu:
-        spds = [
-            r["speedup_vs_cpu"]
-            for r in results
-            if isinstance(r.get("speedup_vs_cpu"), (int, float)) and r["speedup_vs_cpu"] > 0
-        ]
-        if spds:
-            summary["geometric_mean_speedup_vs_cpu"] = round(
-                math.exp(sum(math.log(s) for s in spds) / len(spds)), 2
-            )
+    if compare_reference and (gm := _geomean_speedup(results, "speedup_vs_reference")) is not None:
+        summary["geometric_mean_speedup_vs_reference"] = gm
+    if compare_cpu and (gm := _geomean_speedup(results, "speedup_vs_cpu")) is not None:
+        summary["geometric_mean_speedup_vs_cpu"] = gm
     return results, summary
 
 
@@ -1341,20 +1323,18 @@ def build_payload(
     }
 
 
+def _jsonl_record(kind: str, body: dict[str, Any]) -> str:
+    return json.dumps({"type": kind, **body}, separators=(",", ":"))
+
+
 def payload_to_jsonl_lines(payload: dict[str, Any]) -> list[str]:
     """Serialize a benchmark payload into JSONL lines (``meta``, ``result``..., ``summary``)."""
-    meta = {
-        "type": "meta",
-        "schema_version": payload["schema_version"],
-        "timestamp_utc": payload["timestamp_utc"],
-        "package": payload["package"],
-        "system": payload["system"],
-        "config": payload["config"],
-    }
-    lines = [json.dumps(meta, separators=(",", ":"))]
-    lines.extend(json.dumps({"type": "result", **rec}, separators=(",", ":")) for rec in payload["results"])
-    lines.append(json.dumps({"type": "summary", **payload["summary"]}, separators=(",", ":")))
-    return lines
+    meta = {k: payload[k] for k in ("schema_version", "timestamp_utc", "package", "system", "config")}
+    return [
+        _jsonl_record("meta", meta),
+        *(_jsonl_record("result", rec) for rec in payload["results"]),
+        _jsonl_record("summary", payload["summary"]),
+    ]
 
 
 def _compress_zstd(data: bytes) -> bytes:
@@ -1430,7 +1410,7 @@ def main(argv: list[str] | None = None) -> int:
         nargs="+",
         choices=OP_CHOICES,
         default=None,
-        help="Select operations to benchmark (default: all)",
+        help="Select operations to benchmark (default: core MLX ops; pass jax_runtime to include JAX-to-MLX runtime)",
     )
     parser.add_argument(
         "--pair-widths",
@@ -1523,19 +1503,15 @@ def main(argv: list[str] | None = None) -> int:
 
     with contextlib.ExitStack() as stack:
         out_fh = stack.enter_context(args.output.open("w", encoding="utf-8")) if args.output is not None else None
-        if out_fh is not None:
-            out_fh.write(meta_line + "\n")
-            out_fh.flush()
-        if args.jsonl:
-            print(meta_line, flush=True)
 
-        def _stream_result(rec: dict[str, Any]) -> None:
-            line = json.dumps({"type": "result", **rec}, separators=(",", ":"))
+        def _write_jsonl(line: str) -> None:
             if out_fh is not None:
                 out_fh.write(line + "\n")
                 out_fh.flush()
             if args.jsonl:
                 print(line, flush=True)
+
+        _write_jsonl(meta_line)
 
         try:
             results, summary = run_benchmarks(
@@ -1549,7 +1525,7 @@ def main(argv: list[str] | None = None) -> int:
                 compare_reference=compare_reference,
                 compare_attention_backends=args.compare_attention_backends,
                 compare_query_tiles=args.compare_query_tiles,
-                on_result=_stream_result if (out_fh is not None or args.jsonl) else None,
+                on_result=(lambda rec: _write_jsonl(_jsonl_record("result", rec))) if (out_fh or args.jsonl) else None,
                 quiet=args.jsonl,
             )
         except _MetalCompileError as exc:
@@ -1562,12 +1538,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"For SIMD triangle attention on this Mac, run `hpfbench --dtypes {dtype}`.", file=sys.stderr)
             return 1
 
-        summary_line = json.dumps({"type": "summary", **summary}, separators=(",", ":"))
-        if out_fh is not None:
-            out_fh.write(summary_line + "\n")
-            out_fh.flush()
-        if args.jsonl:
-            print(summary_line, flush=True)
+        _write_jsonl(_jsonl_record("summary", summary))
 
     payload = {**meta_payload, "results": results, "summary": summary}
 
