@@ -189,34 +189,42 @@ def _fused_16bit_trimul_ref(
 
 
 @cache
-def _ln_half_op(has_update: bool) -> Callable:
+def _ln_half_op(has_update: bool, out_dtype: mx.Dtype | None = None) -> Callable:
     def metal(x2d: mx.array, u_in: mx.array, weight: mx.array, bias: mx.array, eps: mx.array) -> mx.array:
         rows, c = x2d.shape
+        out_dt = x2d.dtype if out_dtype is None else out_dtype
         return _ln_half_kernel()(
             inputs=[x2d, u_in, weight, bias, eps],
-            template=[("T", x2d.dtype), ("C", c), ("HasUpdate", has_update)],
+            template=[("T", x2d.dtype), ("O", out_dt), ("C", c), ("HasUpdate", has_update)],
             grid=(128, (rows + 3) // 4, 1),
             threadgroup=(128, 1, 1),
             output_shapes=[(rows, c)],
-            output_dtypes=[x2d.dtype],
+            output_dtypes=[out_dt],
         )[0]
 
     def reference(x2d: mx.array, u_in: mx.array, weight: mx.array, bias: mx.array, eps: mx.array) -> mx.array:
+        out_dt = x2d.dtype if out_dtype is None else out_dtype
         stream = x2d + u_in if has_update else x2d
         xf = stream.astype(mx.float32)
         centered = xf - xf.mean(axis=-1, keepdims=True)
         scale = mx.rsqrt(mx.square(centered).mean(axis=-1, keepdims=True) + eps)
-        return (centered * scale * weight + bias).astype(x2d.dtype)
+        return (centered * scale * weight + bias).astype(out_dt)
 
     return with_transforms(metal, reference)
 
 
 def ln_half(
-    x2d: mx.array, weight: mx.array, bias: mx.array, eps: mx.array, update: mx.array | None = None
+    x2d: mx.array,
+    weight: mx.array,
+    bias: mx.array,
+    eps: mx.array,
+    update: mx.array | None = None,
+    *,
+    out_dtype: mx.Dtype | None = None,
 ) -> mx.array:
     """Apply fused fp16/bf16 LayerNorm (FP32 stats) over `[rows, c]` (`c % 32 == 0, c <= 1024`)."""
     u_in = mx.zeros((1,), dtype=x2d.dtype) if update is None else update
-    return _ln_half_op(update is not None)(x2d, u_in, weight, bias, eps)
+    return _ln_half_op(update is not None, out_dtype)(x2d, u_in, weight, bias, eps)
 
 
 def _ln_chfirst_half(
@@ -257,19 +265,21 @@ def _fused_16bit_trimul(
         xn = ln_half(x2d, nw_in, nb_in, eps)
         packed = _trimul_in_pack_fp16_kernel()(
             inputs=[xn, wp_in, wg_in, mask.reshape(rows) if has_mask else dummy],
-            template=[("T", dtype), ("K_DIM", c), ("HasMask", has_mask)],
+            template=[("T", dtype), ("NativeTile", True), ("K_DIM", c), ("HasMask", has_mask)],
             grid=(128 * ((rows + 63) // 64), 2 * c // 32, 1),
             threadgroup=(128, 1, 1),
             output_shapes=[(2 * c, n, n)],
             output_dtypes=[dtype],
         )[0]
+        # FP16 sums over N can exceed 65504 so store BMM output in FP32; BF16 already has FP32 range.
+        bmm_out_dtype = mx.float32 if dtype == mx.float16 else mx.bfloat16
         mixed = _trimul_bmm_fp16_to_fp32_kernel()(
             inputs=[packed],
-            template=[("T", dtype), ("Outgoing", outgoing)],
+            template=[("T", dtype), ("OutT", bmm_out_dtype), ("Outgoing", outgoing)],
             grid=(128 * ((n + 63) // 64), (n + 63) // 64, c),
             threadgroup=(128, 1, 1),
             output_shapes=[(c, n, n)],
-            output_dtypes=[mx.float32],
+            output_dtypes=[bmm_out_dtype],
         )[0]
         mn = _ln_chfirst_half(mixed.reshape(c, rows), nw_out, nb_out, eps, dtype)
         if steel_out:
@@ -485,13 +495,16 @@ def _steel_bf16_trimul(outgoing: bool, has_mask: bool, residual: bool) -> Callab
     ) -> mx.array:
         n, _, c = x.shape
         rows = n * n
+        dummy = mx.zeros((1,), dtype=mx.bfloat16)
         xn = ln_half(x.reshape(rows, c), nw_in, nb_in, eps)
-        wpg_in = mx.concatenate([wp_in, wg_in], axis=0)
-        pg = (xn @ wpg_in.T).reshape(1, rows, 4 * c)
-        zero_bias = mx.zeros((1,), dtype=mx.float32)
-        packed = _pack(mx.bfloat16, has_mask, has_bias=False, in_dtype=mx.bfloat16)(
-            pg, zero_bias, mask.reshape(1, rows) if has_mask else zero_bias
-        ).reshape(2 * c, n, n)
+        packed = _trimul_in_pack_fp16_kernel()(
+            inputs=[xn, wp_in, wg_in, mask.reshape(rows) if has_mask else dummy],
+            template=[("T", mx.bfloat16), ("NativeTile", False), ("K_DIM", c), ("HasMask", has_mask)],
+            grid=(128 * ((rows + 63) // 64), 2 * c // 32, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(2 * c, n, n)],
+            output_dtypes=[mx.bfloat16],
+        )[0]
         a, b = mx.split(packed, 2, axis=0)
         mixed = (a @ b.swapaxes(-1, -2)) if outgoing else (a.swapaxes(-1, -2) @ b)
         mn = _ln_chfirst_half(mixed.reshape(c, rows), nw_out, nb_out, eps, mx.bfloat16)
@@ -599,9 +612,9 @@ def triangle_multiplicative_update(
             raise ValueError(f"mask must be [..., {n}, {n}], got {mask.shape}")
         batch = mx.broadcast_shapes(batch, mask.shape[:-2])
         x = mx.broadcast_to(x, (*batch, n, n, channels))
-        packed_mask = mx.broadcast_to(mask, (*batch, n, n)).reshape(prod(batch), n * n).astype(mx.float32)
+        raw_mask = mx.broadcast_to(mask, (*batch, n, n)).reshape(prod(batch), n * n)
     else:
-        packed_mask = mx.array([1.0])
+        raw_mask = None
     out_width = next((w.shape[0] for w in (p_out_weight, g_out_weight) if w is not None), channels)
     reason = None
     if dtype not in (mx.float16, mx.bfloat16, mx.float32) or not x.size:
@@ -662,7 +675,7 @@ def triangle_multiplicative_update(
         )
         out = kernel_fn(
             x.reshape(n, n, channels),
-            packed_mask.astype(dtype),
+            mx.array([1.0], dtype=dtype) if raw_mask is None else raw_mask.astype(dtype),
             nw_in,
             nb_in,
             p_in_weight.astype(dtype),
@@ -675,6 +688,7 @@ def triangle_multiplicative_update(
         )
         return out.reshape(*batch, n, n, out_width)
 
+    packed_mask = mx.array([1.0]) if raw_mask is None else raw_mask.astype(mx.float32)
     keys = mx.random.split(key, 4) if key is not None else (None,) * 4
     p_in_weight = _weights_or_init(p_in_weight, (2 * channels, channels), dtype, keys[0])
     g_in_weight = _weights_or_init(g_in_weight, (2 * channels, channels), dtype, keys[1])
@@ -703,13 +717,20 @@ def triangle_multiplicative_update(
                         raise ValueError(f"expected input projection bias shape {bias_shape}, got {bias.shape}")
                     biases.append(bias.astype(mx.float32))
             in_bias = mx.concatenate(biases)
-        projected = normalized @ mx.concatenate([p_in_weight, g_in_weight]).T
-        if metal:
-            packed = _pack(dtype, mask is not None, has_in_bias)(projected, in_bias, packed_mask)
+        # Avoid materializing a huge [B, N^2, 4C] float32 buffer on wide non-fused fallbacks.
+        if not metal or prod(batch) * n * n * 4 * channels * 4 >= (256 << 20):
+            p_proj = normalized @ p_in_weight.T
+            g_proj = normalized @ g_in_weight.T
+            if has_in_bias:
+                p_proj = p_proj + (0.0 if p_in_bias is None else p_in_bias.astype(mx.float32))
+                g_proj = g_proj + (0.0 if g_in_bias is None else g_in_bias.astype(mx.float32))
+            values = p_proj * mx.sigmoid(g_proj)
+            if mask is not None:
+                values = values * packed_mask[..., None]
+            packed = values.astype(dtype).swapaxes(-1, -2)
         else:
-            packed = _pack_reference(
-                projected, in_bias, packed_mask, dtype=dtype, has_mask=mask is not None, has_bias=has_in_bias
-            )
+            projected = normalized @ mx.concatenate([p_in_weight, g_in_weight]).T
+            packed = _pack(dtype, mask is not None, has_in_bias)(projected, in_bias, packed_mask)
 
     planes = packed.reshape(prod(batch), 2 * channels, n, n)
     a, b = mx.split(planes, 2, axis=-3)

@@ -15,6 +15,7 @@ from highpairformer.kernels.metal._shaders import (
 from highpairformer.kernels.metal._shaders import (
     SWIGLU_GATE as _GATE,
 )
+from highpairformer.mlx import _metal
 from highpairformer.mlx._metal import use_metal, with_transforms
 from highpairformer.mlx._normalize import normalize
 
@@ -131,7 +132,7 @@ def _fused_fp16_swiglu(has_update: bool, residual: bool) -> Callable:
         hidden = w3.shape[1]
         xn = _ln_half_kernel()(
             inputs=[x, update, nw, nb, eps],
-            template=[("T", mx.float16), ("C", channels), ("HasUpdate", has_update)],
+            template=[("T", mx.float16), ("O", mx.float16), ("C", channels), ("HasUpdate", has_update)],
             grid=(128, (rows + 3) // 4, 1),
             threadgroup=(128, 1, 1),
             output_shapes=[(rows, channels)],
@@ -139,7 +140,7 @@ def _fused_fp16_swiglu(has_update: bool, residual: bool) -> Callable:
         )[0]
         gated = _swiglu_up_gate_fp16_kernel()(
             inputs=[xn, w12],
-            template=[("K_DIM", channels), ("H_DIM", hidden)],
+            template=[("T", mx.float16), ("NativeTile", True), ("K_DIM", channels), ("H_DIM", hidden)],
             grid=(128 * (hidden // 32), (rows + 63) // 64, 1),
             threadgroup=(128, 1, 1),
             output_shapes=[(rows, hidden)],
@@ -174,9 +175,24 @@ def _fused_fp16_swiglu(has_update: bool, residual: bool) -> Callable:
     return with_transforms(metal, ref)
 
 
-@mx.compile
-def _silu_mul(a: mx.array, b: mx.array) -> mx.array:
-    return (a * mx.sigmoid(a)) * b
+@cache
+def _up_gate_16bit(dtype: mx.Dtype, native_tile: bool) -> Callable:
+    def metal(x: mx.array, w12: mx.array) -> mx.array:
+        rows, channels = x.shape
+        hidden = w12.shape[0] // 2
+        return _swiglu_up_gate_fp16_kernel()(
+            inputs=[x, w12],
+            template=[("T", dtype), ("NativeTile", native_tile), ("K_DIM", channels), ("H_DIM", hidden)],
+            grid=(128 * (hidden // 32), (rows + 63) // 64, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(rows, hidden)],
+            output_dtypes=[dtype],
+        )[0]
+
+    def reference(x: mx.array, w12: mx.array) -> mx.array:
+        return _gate_reference(x @ w12.T)
+
+    return with_transforms(metal, reference)
 
 
 @mx.compile
@@ -236,11 +252,12 @@ def swiglu_transition(
     norm_weight, norm_bias = norm_weight.astype(mx.float32), norm_bias.astype(mx.float32)
     reason = None
     supported = (mx.float16, mx.bfloat16, mx.float32)
-    if not rows or channels > 512 or comp not in supported:
-        reason = "Metal SwiGLU requires nonempty float32, float16 or bfloat16 projections and channel width up to 512"
+    if not rows or channels > 1024 or comp not in supported:
+        reason = "Metal SwiGLU requires nonempty float32, float16 or bfloat16 projections and channel width up to 1024"
     if stream_dtype not in supported:
         reason = "Metal SwiGLU requires a float32, float16 or bfloat16 input stream"
-    if use_metal(fallback, reason):
+    metal = use_metal(fallback, reason)
+    if metal:
         if _uses_fused_fp16(comp, rows, channels, hidden):
             u_in = mx.zeros((1,), dtype=stream_dtype) if update is None else update
             fuse_res = residual and stream_dtype == mx.float16
@@ -273,12 +290,17 @@ def swiglu_transition(
     norm_2d = normalized.reshape(rows, channels)
     w12_c = w12.astype(comp)
     w3_c = w3.astype(comp)
-    # When the concatenated [rows, 2*hidden] buffer would exceed 1 GiB (e.g. wide pairformer
-    # transitions at c_z=512, hidden=2048), split into two [rows, hidden] GEMMs and fuse
-    # silu(a) * b to cut peak memory by ~1.2 GiB at identical throughput.
-    if rows * 2 * hidden * comp.size >= (1 << 30):
-        w1, w2 = mx.split(w12_c, 2, axis=0)
-        gated = _silu_mul(norm_2d @ w1.T, norm_2d @ w2.T)
+    # Fuse up-projection + SiLU*gate directly into [rows, hidden] for large 16-bit pair
+    # transitions so the [rows, 2*hidden] intermediate is never materialized in device memory.
+    if (
+        metal
+        and comp in (mx.float16, mx.bfloat16)
+        and channels % 32 == 0
+        and hidden % 32 == 0
+        and rows * 2 * hidden * comp.size >= (64 << 20)
+    ):
+        native_tile = comp == mx.float16 or _metal.gpu_capabilities().dynamic_caching
+        gated = _up_gate_16bit(comp, native_tile)(norm_2d, w12_c)
     else:
         gated = gate(norm_2d @ w12_c.T)
     if residual and update is None and stream_dtype == comp:

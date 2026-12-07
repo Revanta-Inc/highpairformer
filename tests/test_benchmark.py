@@ -519,3 +519,24 @@ def test_benchmark_cli_bf16_ops_and_compare_reference(tmp_path: Path) -> None:
     tile_rows = [rec for line in tile_out.read_text().splitlines() if (rec := json.loads(line))["type"] == "result"]
     assert len(tile_rows) == 1 and tile_rows[0]["variant"] == "af3_bnshd"
     assert set(tile_rows[0]["query_tiles"]) == {"16", "32", "64"}
+
+
+@requires_mlx_metal
+def test_benchmark_cli_jax_runtime_op(tmp_path: Path) -> None:
+    out_file = tmp_path / "jax_rt.jsonl"
+    rc = benchmark.main([
+        "--ops", "jax_runtime", "--dtypes", "bf16", "--tokens", "32",
+        "--pair-widths", "64", "--warmup", "0", "--repeats", "1", "--output", str(out_file),
+    ])
+    assert rc == 0
+    rows = [rec for line in out_file.read_text().splitlines() if (rec := json.loads(line))["type"] == "result"]
+    assert {r["op"] for r in rows} == {"jax_runtime"}
+    assert {r["variant"] for r in rows} == {
+        "prng_bits_u8_c64",
+        "searchsorted_63bins",
+        "dot_f32_c64",
+        "layernorm_c1536",
+        "biased_attn_bcast64",
+        "triattn_out_only",
+        "nested_scan_c64",
+    }

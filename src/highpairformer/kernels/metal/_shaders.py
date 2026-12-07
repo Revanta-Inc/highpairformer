@@ -99,7 +99,7 @@ LN_HALF = """
     #pragma clang loop unroll(full)
     for (uint i = 0; i < K; ++i) {
         uint c = lane + i * 32;
-        out[base + c] = T(vals[i] * inv * nw[c] + nb[c]);
+        out[base + c] = O(vals[i] * inv * nw[c] + nb[c]);
     }
 """
 
@@ -180,7 +180,7 @@ TRIMUL_BMM_FP16_TO_FP32 = """
     const ulong plane = N * N;
     const device T* A = packed + ch * plane;
     const device T* B = packed + (C_HALF + ch) * plane;
-    device float* O = out + ch * plane;
+    device OutT* O = out + ch * plane;
 
     constexpr uint BK = 32;
     constexpr uint PITCH = Outgoing ? (BK + 8) : (64 + 8);
@@ -268,8 +268,16 @@ TRIMUL_BMM_FP16_TO_FP32 = """
         #pragma clang loop unroll(full)
         for (int i = 0; i < 4; ++i)
             #pragma clang loop unroll(full)
-            for (int j = 0; j < 4; ++j)
-                simdgroup_store(acc[i][j], O + (tg_r + sg_r + i * 8) * N + tg_c + sg_c + j * 8, N);
+            for (int j = 0; j < 4; ++j) {
+                if constexpr (is_same_v<OutT, float>) {
+                    simdgroup_store(acc[i][j], O + (tg_r + sg_r + i * 8) * N + tg_c + sg_c + j * 8, N);
+                } else {
+                    simdgroup_matrix<OutT, 8, 8> o_m;
+                    o_m.thread_elements()[0] = OutT(acc[i][j].thread_elements()[0]);
+                    o_m.thread_elements()[1] = OutT(acc[i][j].thread_elements()[1]);
+                    simdgroup_store(o_m, O + (tg_r + sg_r + i * 8) * N + tg_c + sg_c + j * 8, N);
+                }
+            }
     } else {
         threadgroup float* scratch = reinterpret_cast<threadgroup float*>(As) + sg * 64;
         #pragma clang loop unroll(full)
@@ -284,7 +292,7 @@ TRIMUL_BMM_FP16_TO_FP32 = """
                     uint idx = lane + t * 32;
                     uint gr = tg_r + sg_r + i * 8 + idx / 8;
                     uint gc = tg_c + sg_c + j * 8 + idx % 8;
-                    if (gr < N && gc < N) O[gr * N + gc] = scratch[idx];
+                    if (gr < N && gc < N) O[gr * N + gc] = OutT(scratch[idx]);
                 }
                 simdgroup_barrier(mem_flags::mem_threadgroup);
             }
@@ -292,7 +300,7 @@ TRIMUL_BMM_FP16_TO_FP32 = """
     }
 """
 
-# Fused FP16 SwiGLU up-projection + SiLU*gate (strict FP32 accumulation).
+# Fused 16-bit SwiGLU up-projection + SiLU*gate (strict FP32 accumulation).
 # Computes G[M, H] = silu(X @ W1^T) * (X @ W2^T) without materializing [M, 2H].
 SWIGLU_UP_GATE_FP16 = """
     const uint tid = thread_index_in_threadgroup;
@@ -303,9 +311,20 @@ SWIGLU_UP_GATE_FP16 = """
     const uint sg_r = (sg / 2) * 32;
     const uint sg_c = (sg % 2) * 16;
 
-    threadgroup half As[64 * 40];
-    threadgroup half W1s[32 * 40];
-    threadgroup half W2s[32 * 40];
+    using TileT = conditional_t<NativeTile, T, float>;
+    constexpr uint BK = NativeTile ? 32 : 16;
+    constexpr uint PITCH = NativeTile ? 40 : 20;
+    struct TileBufs {
+        TileT As[64 * PITCH];
+        TileT W1s[32 * PITCH];
+        TileT W2s[32 * PITCH];
+    };
+    union SharedMem {
+        TileBufs tiles;
+        float out_f[64 * 32];
+        T out_t[64 * 32];
+    };
+    alignas(16) threadgroup SharedMem smem;
 
     simdgroup_matrix<float, 8, 8> acc_a[4][2];
     simdgroup_matrix<float, 8, 8> acc_b[4][2];
@@ -316,36 +335,41 @@ SWIGLU_UP_GATE_FP16 = """
             acc_b[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         }
 
-    for (uint k = 0; k < K_DIM; k += 32) {
+    constexpr uint A_ITERS = (64 * BK) / 512;
+    constexpr uint W_ITERS = (32 * BK) / 512;
+
+    for (uint k = 0; k < K_DIM; k += BK) {
         #pragma clang loop unroll(full)
-        for (uint t = 0; t < 4; ++t) {
+        for (uint t = 0; t < A_ITERS; ++t) {
             uint idx = (tid + t * 128) * 4;
-            uint r = idx / 32, c = idx % 32;
+            uint r = idx / BK, c = idx % BK;
             ulong gr = tg_m + r;
-            *reinterpret_cast<threadgroup half4*>(As + r * 40 + c) =
-                gr < M ? *reinterpret_cast<const device half4*>(X + gr * K_DIM + k + c) : half4(0);
+            vec<T, 4> xv = gr < M
+                ? *reinterpret_cast<const device vec<T, 4>*>(X + gr * K_DIM + k + c)
+                : vec<T, 4>(0);
+            *reinterpret_cast<threadgroup vec<TileT, 4>*>(smem.tiles.As + r * PITCH + c) = vec<TileT, 4>(xv);
         }
         #pragma clang loop unroll(full)
-        for (uint t = 0; t < 2; ++t) {
+        for (uint t = 0; t < W_ITERS; ++t) {
             uint idx = (tid + t * 128) * 4;
-            uint r = idx / 32, c = idx % 32;
-            *reinterpret_cast<threadgroup half4*>(W1s + r * 40 + c) =
-                *reinterpret_cast<const device half4*>(W12 + (tg_h + r) * K_DIM + k + c);
-            *reinterpret_cast<threadgroup half4*>(W2s + r * 40 + c) =
-                *reinterpret_cast<const device half4*>(W12 + (H_DIM + tg_h + r) * K_DIM + k + c);
+            uint r = idx / BK, c = idx % BK;
+            vec<T, 4> w1v = *reinterpret_cast<const device vec<T, 4>*>(W12 + ulong(tg_h + r) * K_DIM + k + c);
+            vec<T, 4> w2v = *reinterpret_cast<const device vec<T, 4>*>(W12 + ulong(H_DIM + tg_h + r) * K_DIM + k + c);
+            *reinterpret_cast<threadgroup vec<TileT, 4>*>(smem.tiles.W1s + r * PITCH + c) = vec<TileT, 4>(w1v);
+            *reinterpret_cast<threadgroup vec<TileT, 4>*>(smem.tiles.W2s + r * PITCH + c) = vec<TileT, 4>(w2v);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         #pragma clang loop unroll(full)
-        for (uint kk = 0; kk < 32; kk += 8) {
-            simdgroup_matrix<half, 8, 8> x_m[4], w1_m[2], w2_m[2];
+        for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_matrix<TileT, 8, 8> x_m[4], w1_m[2], w2_m[2];
             #pragma clang loop unroll(full)
             for (int i = 0; i < 4; ++i)
-                simdgroup_load(x_m[i], As + (sg_r + i * 8) * 40 + kk, 40);
+                simdgroup_load(x_m[i], smem.tiles.As + (sg_r + i * 8) * PITCH + kk, PITCH);
             #pragma clang loop unroll(full)
             for (int j = 0; j < 2; ++j) {
-                simdgroup_load(w1_m[j], W1s + (sg_c + j * 8) * 40 + kk, 40, ulong2(0), true);
-                simdgroup_load(w2_m[j], W2s + (sg_c + j * 8) * 40 + kk, 40, ulong2(0), true);
+                simdgroup_load(w1_m[j], smem.tiles.W1s + (sg_c + j * 8) * PITCH + kk, PITCH, ulong2(0), true);
+                simdgroup_load(w2_m[j], smem.tiles.W2s + (sg_c + j * 8) * PITCH + kk, PITCH, ulong2(0), true);
             }
             #pragma clang loop unroll(full)
             for (int i = 0; i < 4; ++i)
@@ -357,40 +381,67 @@ SWIGLU_UP_GATE_FP16 = """
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (tg_m + 64 <= M) {
-        #pragma clang loop unroll(full)
-        for (int i = 0; i < 4; ++i)
-            for (int j = 0; j < 2; ++j) {
-                simdgroup_matrix<half, 8, 8> g_m;
-                float a0 = acc_a[i][j].thread_elements()[0];
-                float a1 = acc_a[i][j].thread_elements()[1];
-                float b0 = acc_b[i][j].thread_elements()[0];
-                float b1 = acc_b[i][j].thread_elements()[1];
-                g_m.thread_elements()[0] = half((a0 / (1.0f + exp(-a0))) * b0);
-                g_m.thread_elements()[1] = half((a1 / (1.0f + exp(-a1))) * b1);
-                simdgroup_store(g_m, G + ulong(tg_m + sg_r + i * 8) * H_DIM + tg_h + sg_c + j * 8, H_DIM);
+    if constexpr (NativeTile) {
+        if (tg_m + 64 <= M) {
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i)
+                for (int j = 0; j < 2; ++j) {
+                    simdgroup_matrix<T, 8, 8> g_m;
+                    float a0 = acc_a[i][j].thread_elements()[0];
+                    float a1 = acc_a[i][j].thread_elements()[1];
+                    float b0 = acc_b[i][j].thread_elements()[0];
+                    float b1 = acc_b[i][j].thread_elements()[1];
+                    g_m.thread_elements()[0] = T((a0 / (1.0f + exp(-a0))) * b0);
+                    g_m.thread_elements()[1] = T((a1 / (1.0f + exp(-a1))) * b1);
+                    simdgroup_store(g_m, G + ulong(tg_m + sg_r + i * 8) * H_DIM + tg_h + sg_c + j * 8, H_DIM);
+                }
+        } else {
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i)
+                for (int j = 0; j < 2; ++j) {
+                    simdgroup_matrix<T, 8, 8> g_m;
+                    float a0 = acc_a[i][j].thread_elements()[0];
+                    float a1 = acc_a[i][j].thread_elements()[1];
+                    float b0 = acc_b[i][j].thread_elements()[0];
+                    float b1 = acc_b[i][j].thread_elements()[1];
+                    g_m.thread_elements()[0] = T((a0 / (1.0f + exp(-a0))) * b0);
+                    g_m.thread_elements()[1] = T((a1 / (1.0f + exp(-a1))) * b1);
+                    simdgroup_store(g_m, smem.out_t + (sg_r + i * 8) * 32 + sg_c + j * 8, 32);
+                }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma clang loop unroll(full)
+            for (uint t = 0; t < 4; ++t) {
+                uint idx = (tid + t * 128) * 4;
+                uint r = idx / 32, c = idx % 32;
+                ulong gr = tg_m + r;
+                if (gr < M)
+                    *reinterpret_cast<device vec<T, 4>*>(G + gr * H_DIM + tg_h + c) =
+                        *reinterpret_cast<threadgroup vec<T, 4>*>(smem.out_t + idx);
             }
+        }
     } else {
         #pragma clang loop unroll(full)
         for (int i = 0; i < 4; ++i)
             for (int j = 0; j < 2; ++j) {
-                simdgroup_matrix<half, 8, 8> g_m;
+                simdgroup_matrix<float, 8, 8> g_m;
                 float a0 = acc_a[i][j].thread_elements()[0];
                 float a1 = acc_a[i][j].thread_elements()[1];
                 float b0 = acc_b[i][j].thread_elements()[0];
                 float b1 = acc_b[i][j].thread_elements()[1];
-                g_m.thread_elements()[0] = half((a0 / (1.0f + exp(-a0))) * b0);
-                g_m.thread_elements()[1] = half((a1 / (1.0f + exp(-a1))) * b1);
-                simdgroup_store(g_m, As + (sg_r + i * 8) * 32 + sg_c + j * 8, 32);
+                g_m.thread_elements()[0] = (a0 / (1.0f + exp(-a0))) * b0;
+                g_m.thread_elements()[1] = (a1 / (1.0f + exp(-a1))) * b1;
+                simdgroup_store(g_m, smem.out_f + (sg_r + i * 8) * 32 + sg_c + j * 8, 32);
             }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
         for (uint t = 0; t < 4; ++t) {
             uint idx = (tid + t * 128) * 4;
             uint r = idx / 32, c = idx % 32;
             ulong gr = tg_m + r;
-            if (gr < M)
-                *reinterpret_cast<device half4*>(G + gr * H_DIM + tg_h + c) =
-                    *reinterpret_cast<threadgroup half4*>(As + idx);
+            if (gr < M) {
+                float4 fv = *reinterpret_cast<threadgroup float4*>(smem.out_f + idx);
+                *reinterpret_cast<device vec<T, 4>*>(G + gr * H_DIM + tg_h + c) = vec<T, 4>(fv);
+            }
         }
     }
 """
@@ -614,9 +665,28 @@ TRIMUL_IN_PACK_FP16 = """
     const uint sg_r = (sg / 2) * 32;
     const uint sg_c = (sg % 2) * 16;
 
-    threadgroup T As[64 * 40];
-    threadgroup T Wps[32 * 40];
-    threadgroup T Wgs[32 * 40];
+    using TileT = conditional_t<NativeTile, T, float>;
+    constexpr uint BK = NativeTile ? 32 : 16;
+    constexpr uint PITCH = NativeTile ? 40 : 20;
+    struct TileBufs {
+        TileT As[64 * PITCH];
+        TileT Wps[32 * PITCH];
+        TileT Wgs[32 * PITCH];
+    };
+    struct OutBufsF {
+        float vals[64 * 36];
+        float mask_s[64];
+    };
+    struct OutBufsT {
+        T vals[64 * 36];
+        T mask_s[64];
+    };
+    union SharedMem {
+        TileBufs tiles;
+        OutBufsF out_f;
+        OutBufsT out_t;
+    };
+    alignas(16) threadgroup SharedMem smem;
 
     simdgroup_matrix<float, 8, 8> acc_p[4][2];
     simdgroup_matrix<float, 8, 8> acc_g[4][2];
@@ -627,36 +697,41 @@ TRIMUL_IN_PACK_FP16 = """
             acc_g[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         }
 
-    for (uint k = 0; k < K_DIM; k += 32) {
+    constexpr uint A_ITERS = (64 * BK) / 512;
+    constexpr uint W_ITERS = (32 * BK) / 512;
+
+    for (uint k = 0; k < K_DIM; k += BK) {
         #pragma clang loop unroll(full)
-        for (uint t = 0; t < 4; ++t) {
+        for (uint t = 0; t < A_ITERS; ++t) {
             uint idx = (tid + t * 128) * 4;
-            uint r = idx / 32, c = idx % 32;
+            uint r = idx / BK, c = idx % BK;
             ulong gr = tg_m + r;
-            *reinterpret_cast<threadgroup vec<T, 4>*>(As + r * 40 + c) =
-                gr < M ? *reinterpret_cast<const device vec<T, 4>*>(X + gr * K_DIM + k + c) : vec<T, 4>(0);
+            vec<T, 4> xv = gr < M
+                ? *reinterpret_cast<const device vec<T, 4>*>(X + gr * K_DIM + k + c)
+                : vec<T, 4>(0);
+            *reinterpret_cast<threadgroup vec<TileT, 4>*>(smem.tiles.As + r * PITCH + c) = vec<TileT, 4>(xv);
         }
         #pragma clang loop unroll(full)
-        for (uint t = 0; t < 2; ++t) {
+        for (uint t = 0; t < W_ITERS; ++t) {
             uint idx = (tid + t * 128) * 4;
-            uint r = idx / 32, c = idx % 32;
-            *reinterpret_cast<threadgroup vec<T, 4>*>(Wps + r * 40 + c) =
-                *reinterpret_cast<const device vec<T, 4>*>(Wp + (tg_c + r) * K_DIM + k + c);
-            *reinterpret_cast<threadgroup vec<T, 4>*>(Wgs + r * 40 + c) =
-                *reinterpret_cast<const device vec<T, 4>*>(Wg + (tg_c + r) * K_DIM + k + c);
+            uint r = idx / BK, c = idx % BK;
+            vec<T, 4> wpv = *reinterpret_cast<const device vec<T, 4>*>(Wp + ulong(tg_c + r) * K_DIM + k + c);
+            vec<T, 4> wgv = *reinterpret_cast<const device vec<T, 4>*>(Wg + ulong(tg_c + r) * K_DIM + k + c);
+            *reinterpret_cast<threadgroup vec<TileT, 4>*>(smem.tiles.Wps + r * PITCH + c) = vec<TileT, 4>(wpv);
+            *reinterpret_cast<threadgroup vec<TileT, 4>*>(smem.tiles.Wgs + r * PITCH + c) = vec<TileT, 4>(wgv);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         #pragma clang loop unroll(full)
-        for (uint kk = 0; kk < 32; kk += 8) {
-            simdgroup_matrix<T, 8, 8> x_m[4], wp_m[2], wg_m[2];
+        for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_matrix<TileT, 8, 8> x_m[4], wp_m[2], wg_m[2];
             #pragma clang loop unroll(full)
             for (int i = 0; i < 4; ++i)
-                simdgroup_load(x_m[i], As + (sg_r + i * 8) * 40 + kk, 40);
+                simdgroup_load(x_m[i], smem.tiles.As + (sg_r + i * 8) * PITCH + kk, PITCH);
             #pragma clang loop unroll(full)
             for (int j = 0; j < 2; ++j) {
-                simdgroup_load(wp_m[j], Wps + (sg_c + j * 8) * 40 + kk, 40, ulong2(0), true);
-                simdgroup_load(wg_m[j], Wgs + (sg_c + j * 8) * 40 + kk, 40, ulong2(0), true);
+                simdgroup_load(wp_m[j], smem.tiles.Wps + (sg_c + j * 8) * PITCH + kk, PITCH, ulong2(0), true);
+                simdgroup_load(wg_m[j], smem.tiles.Wgs + (sg_c + j * 8) * PITCH + kk, PITCH, ulong2(0), true);
             }
             #pragma clang loop unroll(full)
             for (int i = 0; i < 4; ++i)
@@ -668,40 +743,91 @@ TRIMUL_IN_PACK_FP16 = """
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    #pragma clang loop unroll(full)
-    for (int i = 0; i < 4; ++i)
-        for (int j = 0; j < 2; ++j) {
-            simdgroup_matrix<T, 8, 8> v_m;
-            float p0 = acc_p[i][j].thread_elements()[0];
-            float p1 = acc_p[i][j].thread_elements()[1];
-            float g0 = acc_g[i][j].thread_elements()[0];
-            float g1 = acc_g[i][j].thread_elements()[1];
-            v_m.thread_elements()[0] = T(p0 / (1.0f + exp(-g0)));
-            v_m.thread_elements()[1] = T(p1 / (1.0f + exp(-g1)));
-            simdgroup_store(v_m, As + (sg_r + i * 8) * 36 + sg_c + j * 8, 36);
+    if constexpr (NativeTile) {
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 2; ++j) {
+                simdgroup_matrix<T, 8, 8> v_m;
+                float p0 = acc_p[i][j].thread_elements()[0];
+                float p1 = acc_p[i][j].thread_elements()[1];
+                float g0 = acc_g[i][j].thread_elements()[0];
+                float g1 = acc_g[i][j].thread_elements()[1];
+                v_m.thread_elements()[0] = T(p0 / (1.0f + exp(-g0)));
+                v_m.thread_elements()[1] = T(p1 / (1.0f + exp(-g1)));
+                simdgroup_store(v_m, smem.out_t.vals + (sg_r + i * 8) * 36 + sg_c + j * 8, 36);
+            }
+        if (HasMask && tid < 64) {
+            uint gr = tg_m + tid;
+            smem.out_t.mask_s[tid] = gr < M ? T(mask[gr]) : T(0);
         }
-    if (HasMask && tid < 64) {
-        uint gr = tg_m + tid;
-        Wps[tid] = gr < M ? T(mask[gr]) : T(0);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    #pragma clang loop unroll(full)
-    for (uint t = 0; t < 4; ++t) {
-        uint idx = tid + t * 128;
-        uint c = idx / 16;
-        uint p4 = (idx % 16) * 4;
-        uint gp = tg_m + p4;
-        if ((M & 3) == 0 && gp + 4 <= M) {
-            vec<T, 4> vals = vec<T, 4>(As[(p4+0)*36 + c], As[(p4+1)*36 + c], As[(p4+2)*36 + c], As[(p4+3)*36 + c]);
-            if (HasMask) vals *= *reinterpret_cast<threadgroup vec<T, 4>*>(Wps + p4);
-            *reinterpret_cast<device vec<T, 4>*>(packed + (tg_c + c) * M + gp) = vals;
-        } else {
-            for (uint d = 0; d < 4; ++d) {
-                if (gp + d < M) {
-                    T v = As[(p4 + d) * 36 + c];
-                    if (HasMask) v *= Wps[p4 + d];
-                    packed[(tg_c + c) * M + gp + d] = v;
+        #pragma clang loop unroll(full)
+        for (uint t = 0; t < 4; ++t) {
+            uint idx = tid + t * 128;
+            uint c = idx / 16;
+            uint p4 = (idx % 16) * 4;
+            uint gp = tg_m + p4;
+            if ((M & 3) == 0 && gp + 4 <= M) {
+                vec<T, 4> vals = vec<T, 4>(
+                    smem.out_t.vals[(p4 + 0) * 36 + c],
+                    smem.out_t.vals[(p4 + 1) * 36 + c],
+                    smem.out_t.vals[(p4 + 2) * 36 + c],
+                    smem.out_t.vals[(p4 + 3) * 36 + c]
+                );
+                if (HasMask) vals *= *reinterpret_cast<threadgroup vec<T, 4>*>(smem.out_t.mask_s + p4);
+                *reinterpret_cast<device vec<T, 4>*>(packed + ulong(tg_c + c) * M + gp) = vals;
+            } else {
+                for (uint d = 0; d < 4; ++d) {
+                    if (gp + d < M) {
+                        T v = smem.out_t.vals[(p4 + d) * 36 + c];
+                        if (HasMask) v *= smem.out_t.mask_s[p4 + d];
+                        packed[ulong(tg_c + c) * M + gp + d] = v;
+                    }
+                }
+            }
+        }
+    } else {
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 2; ++j) {
+                simdgroup_matrix<float, 8, 8> v_m;
+                float p0 = acc_p[i][j].thread_elements()[0];
+                float p1 = acc_p[i][j].thread_elements()[1];
+                float g0 = acc_g[i][j].thread_elements()[0];
+                float g1 = acc_g[i][j].thread_elements()[1];
+                v_m.thread_elements()[0] = p0 / (1.0f + exp(-g0));
+                v_m.thread_elements()[1] = p1 / (1.0f + exp(-g1));
+                simdgroup_store(v_m, smem.out_f.vals + (sg_r + i * 8) * 36 + sg_c + j * 8, 36);
+            }
+        if (HasMask && tid < 64) {
+            uint gr = tg_m + tid;
+            smem.out_f.mask_s[tid] = gr < M ? float(mask[gr]) : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (uint t = 0; t < 4; ++t) {
+            uint idx = tid + t * 128;
+            uint c = idx / 16;
+            uint p4 = (idx % 16) * 4;
+            uint gp = tg_m + p4;
+            if ((M & 3) == 0 && gp + 4 <= M) {
+                float4 vals = float4(
+                    smem.out_f.vals[(p4 + 0) * 36 + c],
+                    smem.out_f.vals[(p4 + 1) * 36 + c],
+                    smem.out_f.vals[(p4 + 2) * 36 + c],
+                    smem.out_f.vals[(p4 + 3) * 36 + c]
+                );
+                if (HasMask) vals *= *reinterpret_cast<threadgroup float4*>(smem.out_f.mask_s + p4);
+                *reinterpret_cast<device vec<T, 4>*>(packed + ulong(tg_c + c) * M + gp) = vec<T, 4>(vals);
+            } else {
+                for (uint d = 0; d < 4; ++d) {
+                    if (gp + d < M) {
+                        float v = smem.out_f.vals[(p4 + d) * 36 + c];
+                        if (HasMask) v *= smem.out_f.mask_s[p4 + d];
+                        packed[ulong(tg_c + c) * M + gp + d] = T(v);
+                    }
                 }
             }
         }
@@ -1225,6 +1351,242 @@ ATTENTION_D32_16Q = """
                 amax[idx] = m;
             }
 #endif
+        }
+    }
+"""
+
+THREEFRY_HEADER = """
+inline uint hpf_rotl32(uint x, uint r) {
+    return (x << r) | (x >> (32u - r));
+}
+
+inline void hpf_threefry2x32(uint k0, uint k1, uint x0, uint x1, thread uint& y0, thread uint& y1) {
+    const uint ks[3] = {k0, k1, k0 ^ k1 ^ 0x1BD11BDAu};
+    x0 += ks[0];
+    x1 += ks[1];
+    constexpr uint rots[8] = {13u, 15u, 26u, 6u, 17u, 29u, 16u, 24u};
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < 20u; ++r) {
+        x0 += x1;
+        x1 = hpf_rotl32(x1, rots[r & 7u]) ^ x0;
+        if ((r & 3u) == 3u) {
+            uint s = (r + 1u) >> 2u;
+            x0 += ks[s % 3u];
+            x1 += ks[(s + 1u) % 3u] + s;
+        }
+    }
+    y0 = x0;
+    y1 = x1;
+}
+"""
+
+# Fused Threefry2x32 counter-based PRNG: generates random bits (8/16/32/64-bit) or split keys
+# directly from (0, idx) in registers with zero counter or round intermediate allocations.
+THREEFRY_BITS = """
+    const ulong idx = ulong(thread_position_in_grid.y) * 65536UL + ulong(thread_position_in_grid.x);
+    const ulong batch = ulong(thread_position_in_grid.z);
+    const ulong count = n_out[0];
+    if (idx >= count) return;
+    const uint k0 = keys[batch * 2UL];
+    const uint k1 = keys[batch * 2UL + 1UL];
+    uint y0, y1;
+    hpf_threefry2x32(k0, k1, uint(idx >> 32), uint(idx), y0, y1);
+    const ulong base = batch * count + idx;
+    if constexpr (BitWidth == 0) {
+        out[base * 2UL] = y0;
+        out[base * 2UL + 1UL] = y1;
+    } else if constexpr (BitWidth == 64) {
+        out[base] = (ulong(y0) << 32) | ulong(y1);
+    } else {
+        out[base] = T(y0 ^ y1);
+    }
+"""
+
+# General Threefry2x32 over explicit uint32 counter pairs (x0, x1) with per-batch key broadcast.
+THREEFRY_APPLY = """
+    const ulong idx = ulong(thread_position_in_grid.y) * 65536UL + ulong(thread_position_in_grid.x);
+    const ulong batch = ulong(thread_position_in_grid.z);
+    const ulong count = ulong(x0_shape[1]);
+    if (idx >= count) return;
+    const ulong kb = keys_shape[0] == 1 ? 0UL : batch;
+    const uint k0 = keys[kb * 2UL];
+    const uint k1 = keys[kb * 2UL + 1UL];
+    const ulong off = batch * count + idx;
+    uint o0, o1;
+    hpf_threefry2x32(k0, k1, x0[off], x1[off], o0, o1);
+    y0[off] = o0;
+    y1[off] = o1;
+"""
+
+# O(log N) binary search along the last axis of sorted `a` (1D broadcast or batched).
+SEARCHSORTED = """
+    const ulong k = ulong(thread_position_in_grid.y) * 65536UL + ulong(thread_position_in_grid.x);
+    const ulong b = ulong(thread_position_in_grid.z);
+    const ulong K = ulong(v_shape[1]);
+    if (k >= K) return;
+    const ulong n = ulong(a_shape[1]);
+    const ulong ba = a_shape[0] == 1 ? 0UL : b;
+    const ulong row_base = ba * n;
+    const T val = v[b * K + k];
+    ulong lo = 0UL, hi = n;
+    while (lo < hi) {
+        ulong mid = lo + ((hi - lo) >> 1);
+        bool go_right = Right ? !(val < a[row_base + mid]) : !(val <= a[row_base + mid]);
+        if (go_right) lo = mid + 1UL;
+        else hi = mid;
+    }
+    out[b * K + k] = int(lo);
+"""
+
+# Mixed-precision 16-bit -> FP32 batched GEMM: avoids materializing FP32 copies of LHS/RHS
+# when JAX dot_general requests preferred_element_type=float32 on fp16/bf16 operands.
+GEMM_16_TO_FP32 = """
+    const uint tid = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint b = threadgroup_position_in_grid.z;
+    const uint tg_r = threadgroup_position_in_grid.y * 64;
+    const uint tg_c = threadgroup_position_in_grid.x * 64;
+    const uint M = A_shape[1];
+    const uint K = A_shape[2];
+    const uint N = TransB ? B_shape[1] : B_shape[2];
+    const uint sg_r = (sg / 2) * 32;
+    const uint sg_c = (sg % 2) * 32;
+    const ulong ba = A_shape[0] == 1 ? 0UL : ulong(b);
+    const ulong bb = B_shape[0] == 1 ? 0UL : ulong(b);
+    const ulong a_base = ba * ulong(M) * ulong(K);
+    const ulong b_base = bb * ulong(N) * ulong(K);
+    device float* O_ptr = out + ulong(b) * ulong(M) * ulong(N);
+
+    using TileT = conditional_t<NativeTile, T, float>;
+    constexpr uint BK = NativeTile ? 32 : 16;
+    constexpr uint PITCH_A = BK + 4;
+    constexpr uint PITCH_B = TransB ? (BK + 4) : (64 + 4);
+    alignas(16) threadgroup TileT As[64 * PITCH_A];
+    alignas(16) threadgroup TileT Bs[TransB ? (64 * PITCH_B) : (BK * PITCH_B)];
+
+    simdgroup_matrix<float, 8, 8> acc[4][4];
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 4; ++i)
+        #pragma clang loop unroll(full)
+        for (int j = 0; j < 4; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const bool full_r = (tg_r + 64 <= M);
+    const bool full_c = (tg_c + 64 <= N);
+    constexpr uint A_ITERS = (64 * BK) / 128;
+    constexpr uint B_ITERS = (64 * BK) / 128;
+
+    for (uint k = 0; k < K; k += BK) {
+        const bool full_k = (k + BK <= K);
+        if (NativeTile && full_r && full_k && ((K & 3) == 0)) {
+            #pragma clang loop unroll(full)
+            for (uint t = 0; t < A_ITERS / 4; ++t) {
+                uint idx = (tid + t * 128) * 4;
+                uint r = idx / BK, c = idx % BK;
+                ulong off = a_base + ulong(tg_r + r) * ulong(K) + ulong(k + c);
+                *reinterpret_cast<threadgroup vec<TileT, 4>*>(As + r * PITCH_A + c) =
+                    vec<TileT, 4>(A[off], A[off + 1], A[off + 2], A[off + 3]);
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint t = 0; t < A_ITERS; ++t) {
+                uint idx = tid + t * 128;
+                uint r = idx / BK, c = idx % BK;
+                uint gr = tg_r + r, gk = k + c;
+                As[r * PITCH_A + c] = (gr < M && gk < K)
+                    ? TileT(A[a_base + ulong(gr) * ulong(K) + ulong(gk)]) : TileT(0);
+            }
+        }
+        if constexpr (TransB) {
+            if (NativeTile && full_c && full_k && ((K & 3) == 0)) {
+                #pragma clang loop unroll(full)
+                for (uint t = 0; t < B_ITERS / 4; ++t) {
+                    uint idx = (tid + t * 128) * 4;
+                    uint r = idx / BK, c = idx % BK;
+                    ulong off = b_base + ulong(tg_c + r) * ulong(K) + ulong(k + c);
+                    *reinterpret_cast<threadgroup vec<TileT, 4>*>(Bs + r * PITCH_B + c) =
+                        vec<TileT, 4>(B[off], B[off + 1], B[off + 2], B[off + 3]);
+                }
+            } else {
+                #pragma clang loop unroll(full)
+                for (uint t = 0; t < B_ITERS; ++t) {
+                    uint idx = tid + t * 128;
+                    uint r = idx / BK, c = idx % BK;
+                    uint gn = tg_c + r, gk = k + c;
+                    Bs[r * PITCH_B + c] = (gn < N && gk < K)
+                        ? TileT(B[b_base + ulong(gn) * ulong(K) + ulong(gk)]) : TileT(0);
+                }
+            }
+        } else {
+            if (NativeTile && full_c && full_k && ((N & 3) == 0)) {
+                #pragma clang loop unroll(full)
+                for (uint t = 0; t < B_ITERS / 4; ++t) {
+                    uint idx = (tid + t * 128) * 4;
+                    uint r = idx / 64, c = idx % 64;
+                    ulong off = b_base + ulong(k + r) * ulong(N) + ulong(tg_c + c);
+                    *reinterpret_cast<threadgroup vec<TileT, 4>*>(Bs + r * PITCH_B + c) =
+                        vec<TileT, 4>(B[off], B[off + 1], B[off + 2], B[off + 3]);
+                }
+            } else {
+                #pragma clang loop unroll(full)
+                for (uint t = 0; t < B_ITERS; ++t) {
+                    uint idx = tid + t * 128;
+                    uint r = idx / 64, c = idx % 64;
+                    uint gk = k + r, gn = tg_c + c;
+                    Bs[r * PITCH_B + c] = (gk < K && gn < N)
+                        ? TileT(B[b_base + ulong(gk) * ulong(N) + ulong(gn)]) : TileT(0);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_matrix<TileT, 8, 8> a_m[4], b_m[4];
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) {
+                simdgroup_load(a_m[i], As + (sg_r + i * 8) * PITCH_A + kk, PITCH_A);
+                if constexpr (TransB) {
+                    simdgroup_load(b_m[i], Bs + (sg_c + i * 8) * PITCH_B + kk, PITCH_B, ulong2(0), true);
+                } else {
+                    simdgroup_load(b_m[i], Bs + kk * PITCH_B + (sg_c + i * 8), PITCH_B);
+                }
+            }
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i)
+                #pragma clang loop unroll(full)
+                for (int j = 0; j < 4; ++j)
+                    simdgroup_multiply_accumulate(acc[i][j], a_m[i], b_m[j], acc[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (full_r && full_c) {
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 4; ++i)
+            #pragma clang loop unroll(full)
+            for (int j = 0; j < 4; ++j)
+                simdgroup_store(
+                    acc[i][j], O_ptr + ulong(tg_r + sg_r + i * 8) * ulong(N) + ulong(tg_c + sg_c + j * 8), ulong(N)
+                );
+    } else {
+        threadgroup float* scratch = reinterpret_cast<threadgroup float*>(As) + sg * 64;
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 4; ++i) {
+            #pragma clang loop unroll(full)
+            for (int j = 0; j < 4; ++j) {
+                simdgroup_store(acc[i][j], scratch, 8);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                uint lane = tid & 31;
+                #pragma clang loop unroll(full)
+                for (uint t = 0; t < 2; ++t) {
+                    uint idx = lane + t * 32;
+                    uint gr = tg_r + sg_r + i * 8 + idx / 8;
+                    uint gc = tg_c + sg_c + j * 8 + idx % 8;
+                    if (gr < M && gc < N) O_ptr[ulong(gr) * ulong(N) + ulong(gc)] = scratch[idx];
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
         }
     }
 """

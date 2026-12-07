@@ -650,3 +650,92 @@ def test_metal_kernels_64bit_element_indexing() -> None:
     del ab, gated, ref_g_tail, ref_g_head
     gc.collect()
     mx.clear_cache()
+
+
+@pytest.mark.parametrize("bias_shape", [(1, 4, 32, 32), (4, 32, 32)])
+def test_biased_attention_broadcast_batch_and_chunked_fallback(bias_shape: tuple[int, ...]) -> None:
+    rng = np.random.default_rng(121)
+    q = mx.array(rng.standard_normal((8, 32, 4, 32)).astype(np.float32)).astype(mx.bfloat16)
+    k = mx.array(rng.standard_normal((8, 32, 4, 32)).astype(np.float32)).astype(mx.bfloat16)
+    v = mx.array(rng.standard_normal((8, 32, 4, 32)).astype(np.float32)).astype(mx.bfloat16)
+    bias = mx.array(rng.standard_normal(bias_shape).astype(np.float32))
+    mask = mx.array((rng.random((8, 1, 1, 32)) > 0.2).astype(np.float32))
+    mx.eval(q, k, v, bias, mask)
+
+    out = hp.biased_attention(q, k, v, bias, mask, fallback=False)
+    ref = hp.biased_attention(q, k, v, bias, mask, fallback=True)
+    mx.eval(out, ref)
+    np.testing.assert_allclose(
+        np.asarray(out.astype(mx.float32)), np.asarray(ref.astype(mx.float32)), atol=3e-2, rtol=3e-2
+    )
+
+    # 5D batch with mixed broadcast/non-broadcast bias prefix: q=(2, 4, 32, 4, 32), bias=(4, 1, 4, 32, 32)
+    q5 = mx.array(rng.standard_normal((2, 4, 3, 16, 4, 32)).astype(np.float32)).astype(mx.float16)
+    b5 = mx.array(rng.standard_normal((4, 1, 4, 16, 16)).astype(np.float32))
+    o5_m = hp.biased_attention(q5, q5, q5, b5, fallback=False)
+    o5_r = hp.biased_attention(q5, q5, q5, b5, fallback=True)
+    mx.eval(o5_m, o5_r)
+    np.testing.assert_allclose(
+        np.asarray(o5_m.astype(mx.float32)), np.asarray(o5_r.astype(mx.float32)), atol=2e-2, rtol=2e-2
+    )
+
+    # VJP with broadcast bias must reduce gradients back to bias.shape cleanly.
+    q32, k32, v32 = q.astype(mx.float32), k.astype(mx.float32), v.astype(mx.float32)
+    gm = mx.grad(lambda bi: mx.sum(hp.biased_attention(q32, k32, v32, bi, mask, fallback=False)))(bias)
+    gr = mx.grad(lambda bi: mx.sum(hp.biased_attention(q32, k32, v32, bi, mask, fallback=True)))(bias)
+    mx.eval(gm, gr)
+    assert gm.shape == bias.shape
+    np.testing.assert_allclose(np.asarray(gm), np.asarray(gr), atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.parametrize("channels", [768, 1024])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_swiglu_wide_channels_and_up_gate_parity(channels: int, dtype: mx.Dtype) -> None:
+    from highpairformer.mlx import swiglu
+
+    rng = np.random.default_rng(131 + channels)
+    rows, hidden = 77, channels * 2
+    x = mx.array(rng.standard_normal((rows, channels)).astype(np.float32) * 0.5).astype(dtype)
+    nw = mx.array(rng.uniform(0.8, 1.2, (channels,)).astype(np.float32))
+    nb = mx.array(rng.standard_normal((channels,)).astype(np.float32) * 0.1)
+    w12 = mx.array((rng.standard_normal((2 * hidden, channels)) * (channels**-0.5)).astype(np.float32)).astype(dtype)
+    w3 = mx.array((rng.standard_normal((channels, hidden)) * (hidden**-0.5)).astype(np.float32)).astype(dtype)
+    mx.eval(x, nw, nb, w12, w3)
+
+    out_m = hp.swiglu_transition(x, nw, nb, w12, w3, residual=True, matmul_dtype=dtype, fallback=False)
+    out_r = hp.swiglu_transition(x, nw, nb, w12, w3, residual=True, matmul_dtype=dtype, fallback=True)
+    mx.eval(out_m, out_r)
+    tol = 6e-2 if dtype == mx.bfloat16 else 2e-2
+    np.testing.assert_allclose(
+        np.asarray(out_m.astype(mx.float32)), np.asarray(out_r.astype(mx.float32)), atol=tol, rtol=tol
+    )
+
+    # Directly verify fused _up_gate_16bit (both NativeTile=True and False) on non-multiple-of-64 rows.
+    native = dtype == mx.float16
+    g_m = swiglu._up_gate_16bit(dtype, native)(x, w12)
+    g_r = swiglu._gate_reference(x @ w12.T)
+    mx.eval(g_m, g_r)
+    np.testing.assert_allclose(
+        np.asarray(g_m.astype(mx.float32)), np.asarray(g_r.astype(mx.float32)), atol=tol, rtol=tol
+    )
+
+
+@pytest.mark.parametrize("layout", ["BNHSD", "BNSHD"])
+@pytest.mark.parametrize("masked", [False, True])
+def test_triangle_attention_output_only_parity(layout: str, masked: bool) -> None:
+    from highpairformer.mlx.triattn import _triangle_attention_output_only
+
+    rng = np.random.default_rng(141)
+    q_shape = (1, 5, 19, 4, 32) if layout == "BNSHD" else (1, 5, 4, 19, 32)
+    q = mx.array(rng.standard_normal(q_shape).astype(np.float32)).astype(mx.bfloat16)
+    k = mx.array(rng.standard_normal(q_shape).astype(np.float32)).astype(mx.bfloat16)
+    v = mx.array(rng.standard_normal(q_shape).astype(np.float32)).astype(mx.bfloat16)
+    bias = mx.array(rng.standard_normal((1, 1, 4, 19, 19)).astype(np.float32))
+    mask = mx.array((rng.random((1, 5, 1, 1, 19)) > 0.2).astype(np.float32)) if masked else None
+
+    out_only = _triangle_attention_output_only(q, k, v, bias, mask, layout=layout, fallback=False)
+    out_full, _, _ = hp.triangle_attention(q, k, v, bias, mask, layout=layout, fallback=False)
+    mx.eval(out_only, out_full)
+    np.testing.assert_allclose(
+        np.asarray(out_only.astype(mx.float32)), np.asarray(out_full.astype(mx.float32)), atol=1e-3, rtol=1e-3
+    )
