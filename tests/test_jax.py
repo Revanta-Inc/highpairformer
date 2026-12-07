@@ -1192,3 +1192,187 @@ def test_remat_grad_swiglu_hoisted_broadcast_norm_weights() -> None:
     val_ref, grad_ref = jax.jit(jax.value_and_grad(objective))(x0, u0, nw, nb, w12, w3)
     np.testing.assert_allclose(float(val_mlx), float(val_ref), rtol=2e-2, atol=2e-2)
     np.testing.assert_allclose(np.asarray(grad_mlx, np.float32), np.asarray(grad_ref, np.float32), rtol=3e-2, atol=3e-2)
+
+
+def test_has_ad_tracer_detects_forward_and_reverse_mode() -> None:
+    seen: dict[str, bool] = {}
+
+    def probe(tag: str, x: jax.Array) -> jax.Array:
+        seen[tag] = _mlx._has_ad_tracer((x,))
+        return jnp.sum(x * x)
+
+    x = jnp.ones((2, 3), dtype=jnp.float32)
+    seen["concrete"] = _mlx._has_ad_tracer((x,))
+    jax.make_jaxpr(lambda a: probe("jit", a))(x)
+    jax.grad(lambda a: probe("grad", a))(x)
+    jax.jvp(lambda a: probe("jvp", a), (x,), (x,))
+    jax.vmap(jax.grad(lambda a: probe("vmap_grad", a)))(x)
+    jax.grad(lambda a: jnp.sum(jax.vmap(lambda row: probe("grad_vmap", row))(a)))(x)
+
+    assert seen == {
+        "concrete": False,
+        "jit": False,
+        "grad": True,
+        "jvp": True,
+        "vmap_grad": True,
+        "grad_vmap": True,
+    }
+
+    # Under reverse-mode AD, _named_jit must inline instead of emitting hpf_mlx_* jit nodes.
+    q = jnp.ones((2, 8, 2, 16), jnp.float32)
+    bias = jnp.ones((2, 2, 8, 8), jnp.float32)
+
+    def attn_loss(qa: jax.Array, ba: jax.Array) -> jax.Array:
+        return jnp.sum(cueq.biased_attention(qa, qa, qa, ba) ** 2)
+
+    with _mlx.tracing():
+        closed = jax.make_jaxpr(jax.value_and_grad(attn_loss))(q, bias)
+
+    def collect_hpf_jits(jpr) -> list[str]:
+        names: list[str] = []
+        for eqn in jpr.eqns:
+            if eqn.primitive.name == "jit":
+                jname = eqn.params.get("name", "")
+                if jname.startswith("hpf_mlx_"):
+                    names.append(jname)
+                names.extend(collect_hpf_jits(eqn.params["jaxpr"].jaxpr))
+            elif "jaxpr" in eqn.params:
+                sub = eqn.params["jaxpr"]
+                names.extend(collect_hpf_jits(sub.jaxpr if hasattr(sub, "jaxpr") else sub))
+        return names
+
+    assert collect_hpf_jits(closed.jaxpr) == []
+
+
+def test_attention_custom_matcher_validates_shapes() -> None:
+    def _jit_eqn(name: str, fn, *args):
+        fn.__name__ = name
+        closed = jax.make_jaxpr(jax.jit(fn, inline=False))(*args)
+        return next(e for e in closed.jaxpr.eqns if e.primitive.name == "jit")
+
+    # Ensure handlers are registered for masked biased_attention and BNSHD triangle_attention.
+    q4 = jnp.ones((2, 8, 4, 32), jnp.bfloat16)
+    k4 = jnp.ones((2, 10, 4, 32), jnp.bfloat16)
+    b4 = jnp.ones((1, 4, 8, 10), jnp.float32)
+    m4 = jnp.ones((2, 1, 1, 10), jnp.float32)
+    with _mlx.tracing():
+        ba_closed = jax.make_jaxpr(cueq.biased_attention)(q4, k4, k4, b4, m4)
+    ba_name = next(e.params["name"] for e in ba_closed.jaxpr.eqns if e.primitive.name == "jit")
+    assert ba_name.startswith("hpf_mlx_biased_attn_1_") and ba_name in _mlx._CUSTOM_HANDLERS
+
+    # Valid biased_attention matches; rewritten shapes/outputs with exp in body must be rejected.
+    valid_ba = _jit_eqn(ba_name, lambda q, k, v, b, m: jnp.exp(q * 0.0) + q, q4, k4, k4, b4, m4)
+    assert _mlx._matches_custom(valid_ba) == ba_name
+    bad_ba_cases = [
+        # Wrong q rank (5D)
+        _jit_eqn(
+            ba_name, lambda q, k, v, b, m: jnp.exp(q * 0.0), jnp.ones((1, 2, 8, 4, 32), jnp.bfloat16), k4, k4, b4, m4
+        ),
+        # k and v shape mismatch
+        _jit_eqn(
+            ba_name, lambda q, k, v, b, m: jnp.exp(q * 0.0), q4, k4, jnp.ones((2, 8, 4, 32), jnp.bfloat16), b4, m4
+        ),
+        # Non-broadcastable bias (swapped sq/h)
+        _jit_eqn(ba_name, lambda q, k, v, b, m: jnp.exp(q * 0.0), q4, k4, k4, jnp.ones((2, 8, 4, 10), jnp.float32), m4),
+        # Wrong mask shape (full attention matrix instead of [..., 1, 1, sk])
+        _jit_eqn(ba_name, lambda q, k, v, b, m: jnp.exp(q * 0.0), q4, k4, k4, b4, jnp.ones((2, 4, 8, 10), jnp.float32)),
+        # Output shape != q shape (e.g. residual softmax probs instead of attention output)
+        _jit_eqn(ba_name, lambda q, k, v, b, m: jnp.exp(b * 0.0), q4, k4, k4, b4, m4),
+        # Output dtype != q dtype
+        _jit_eqn(ba_name, lambda q, k, v, b, m: jnp.exp(q.astype(jnp.float32) * 0.0), q4, k4, k4, b4, m4),
+    ]
+    assert all(_mlx._matches_custom(eqn) is None for eqn in bad_ba_cases)
+
+    q5 = jnp.ones((1, 3, 8, 4, 32), jnp.bfloat16)
+    k5 = jnp.ones((1, 3, 10, 4, 32), jnp.bfloat16)
+    b5 = jnp.ones((1, 1, 4, 8, 10), jnp.float32)
+    m5 = jnp.ones((1, 3, 1, 1, 10), jnp.float32)
+    stat = jnp.ones((1, 3, 4, 8, 1), jnp.float32)
+    with _mlx.tracing():
+        ta_closed = jax.make_jaxpr(lambda q, k, v, b, m: cueq.triangle_attention(q, k, v, b, m, layout="BNSHD"))(
+            q5, k5, k5, b5, m5
+        )
+    ta_name = next(e.params["name"] for e in ta_closed.jaxpr.eqns if e.primitive.name == "jit")
+    assert ta_name.startswith("hpf_mlx_triattn_1_BNSHD_") and ta_name in _mlx._CUSTOM_HANDLERS
+
+    valid_ta = _jit_eqn(ta_name, lambda q, k, v, b, m: (jnp.exp(q * 0.0), stat, stat), q5, k5, k5, b5, m5)
+    assert _mlx._matches_custom(valid_ta) == ta_name
+    bad_ta_cases = [
+        # Layout mismatch: BNHSD tensor passed to BNSHD marker (bias (1,1,4,8,10) cannot match h=8, sq=4)
+        _jit_eqn(
+            ta_name,
+            lambda q, k, v, b, m: (jnp.exp(q * 0.0), stat, stat),
+            jnp.ones((1, 3, 4, 8, 32), jnp.bfloat16),
+            jnp.ones((1, 3, 4, 10, 32), jnp.bfloat16),
+            jnp.ones((1, 3, 4, 10, 32), jnp.bfloat16),
+            b5,
+            m5,
+        ),
+        # Wrong lse/amax dtype (bfloat16 instead of float32)
+        _jit_eqn(
+            ta_name,
+            lambda q, k, v, b, m: (jnp.exp(q * 0.0), stat.astype(jnp.bfloat16), stat),
+            q5,
+            k5,
+            k5,
+            b5,
+            m5,
+        ),
+        # Wrong lse/amax shape
+        _jit_eqn(
+            ta_name,
+            lambda q, k, v, b, m: (jnp.exp(q * 0.0), jnp.ones((1, 3, 4, 8), jnp.float32), stat),
+            q5,
+            k5,
+            k5,
+            b5,
+            m5,
+        ),
+        # Wrong mask shape
+        _jit_eqn(
+            ta_name,
+            lambda q, k, v, b, m: (jnp.exp(q * 0.0), stat, stat),
+            q5,
+            k5,
+            k5,
+            b5,
+            jnp.ones((1, 3, 4, 8, 10), jnp.float32),
+        ),
+    ]
+    assert all(_mlx._matches_custom(eqn) is None for eqn in bad_ta_cases)
+
+
+@requires_mlx_metal
+def test_grad_of_jitted_custom_ops_parity() -> None:
+    """jax.value_and_grad over jax.jit emits named hpf_mlx_* nodes before AD linearizes/transposes them."""
+    rng = np.random.default_rng(789)
+    n, c, h, d = 8, 64, 2, 32
+    z0 = jnp.asarray(rng.standard_normal((n, n, c)).astype(np.float32) * 0.2)
+    q5 = jnp.asarray(rng.standard_normal((1, n, n, h, d)).astype(np.float32) * 0.2)
+    b5 = jnp.asarray(rng.standard_normal((1, 1, h, n, n)).astype(np.float32) * 0.2)
+    q4 = jnp.asarray(rng.standard_normal((2, n, h, d)).astype(np.float32) * 0.2)
+    b4 = jnp.asarray(rng.standard_normal((1, h, n, n)).astype(np.float32) * 0.2)
+    tm = _trimul_weights(rng, c, jnp.float32)
+    w12 = jnp.asarray((rng.standard_normal((2 * 2 * c, c)) * 0.05).astype(np.float32), jnp.bfloat16)
+    w3 = jnp.asarray((rng.standard_normal((c, 2 * c)) * 0.05).astype(np.float32), jnp.bfloat16)
+
+    @jax.jit
+    def inner(z: jax.Array, qa: jax.Array, ba: jax.Array, qb: jax.Array, bb: jax.Array) -> jax.Array:
+        z1 = cueq.triangle_multiplicative_update(z, **tm)
+        z2 = cueq.swiglu_transition(
+            z, tm["norm_in_weight"], tm["norm_in_bias"], w12, w3, residual=True, update=z1, matmul_dtype=jnp.bfloat16
+        )
+        ta, _, _ = cueq.triangle_attention(qa, qa, qa, ba, layout="BNSHD")
+        ab = cueq.biased_attention(qb, qb, qb, bb)
+        return (
+            jnp.sum(z2.astype(jnp.float32) ** 2)
+            + jnp.sum(ta.astype(jnp.float32) ** 2)
+            + jnp.sum(ab.astype(jnp.float32) ** 2)
+        )
+
+    vg = jax.value_and_grad(inner, argnums=(0, 1, 3))
+    val_m, grads_m = cueq.jit(vg)(z0, q5, b5, q4, b4)
+    val_r, grads_r = jax.jit(vg)(z0, q5, b5, q4, b4)
+    np.testing.assert_allclose(float(val_m), float(val_r), rtol=3e-2, atol=3e-2)
+    for gm, gr in zip(grads_m, grads_r, strict=True):
+        np.testing.assert_allclose(np.asarray(gm, np.float32), np.asarray(gr, np.float32), rtol=5e-2, atol=5e-2)
