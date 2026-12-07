@@ -6,6 +6,7 @@ from typing import cast
 
 import mlx.core as mx
 
+from highpairformer.kernels.metal._shaders import LN_HALF as _LN_HALF
 from highpairformer.kernels.metal._shaders import NORMALIZE as _NORMALIZE
 from highpairformer.mlx._metal import with_transforms
 
@@ -82,3 +83,55 @@ def normalize(channel_first: bool, *, out_dtype: mx.Dtype = mx.float32) -> Calla
         )[0]
 
     return with_transforms(metal, partial(normalize_reference, channel_first=channel_first, out_dtype=out_dtype))
+
+
+@cache
+def _ln_half_kernel() -> Callable:
+    return cast(
+        Callable,
+        mx.fast.metal_kernel(
+            name="hpf_ln_half",
+            input_names=["x", "update", "nw", "nb", "eps"],
+            output_names=["out"],
+            source=_LN_HALF,
+        ),
+    )
+
+
+@cache
+def _ln_half_op(has_update: bool, out_dtype: mx.Dtype | None = None) -> Callable:
+    def metal(x2d: mx.array, u_in: mx.array, weight: mx.array, bias: mx.array, eps: mx.array) -> mx.array:
+        rows, c = x2d.shape
+        out_dt = x2d.dtype if out_dtype is None else out_dtype
+        return _ln_half_kernel()(
+            inputs=[x2d, u_in, weight, bias, eps],
+            template=[("T", x2d.dtype), ("O", out_dt), ("C", c), ("HasUpdate", has_update)],
+            grid=(128, (rows + 3) // 4, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(rows, c)],
+            output_dtypes=[out_dt],
+        )[0]
+
+    def reference(x2d: mx.array, u_in: mx.array, weight: mx.array, bias: mx.array, eps: mx.array) -> mx.array:
+        out_dt = x2d.dtype if out_dtype is None else out_dtype
+        stream = x2d + u_in if has_update else x2d
+        xf = stream.astype(mx.float32)
+        centered = xf - xf.mean(axis=-1, keepdims=True)
+        scale = mx.rsqrt(mx.square(centered).mean(axis=-1, keepdims=True) + eps)
+        return (centered * scale * weight + bias).astype(out_dt)
+
+    return with_transforms(metal, reference)
+
+
+def ln_half(
+    x2d: mx.array,
+    weight: mx.array,
+    bias: mx.array,
+    eps: mx.array,
+    update: mx.array | None = None,
+    *,
+    out_dtype: mx.Dtype | None = None,
+) -> mx.array:
+    """Apply fused fp16/bf16 LayerNorm (FP32 stats) over `[rows, c]` (`c % 32 == 0, c <= 1024`)."""
+    u_in = mx.zeros((1,), dtype=x2d.dtype) if update is None else update
+    return _ln_half_op(update is not None, out_dtype)(x2d, u_in, weight, bias, eps)

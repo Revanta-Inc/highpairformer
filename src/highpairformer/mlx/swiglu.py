@@ -9,7 +9,6 @@ import mlx.core as mx
 
 from highpairformer.kernels.metal._shaders import (
     GEMM_RESIDUAL_FP16,
-    LN_HALF,
     SWIGLU_UP_GATE_FP16,
 )
 from highpairformer.kernels.metal._shaders import (
@@ -17,7 +16,7 @@ from highpairformer.kernels.metal._shaders import (
 )
 from highpairformer.mlx import _metal
 from highpairformer.mlx._metal import use_metal, with_transforms
-from highpairformer.mlx._normalize import normalize
+from highpairformer.mlx._normalize import _ln_half_kernel, ln_half, normalize
 
 _SIMD_HEADER = "#include <metal_simdgroup_matrix>\n"
 
@@ -54,19 +53,6 @@ def _gate() -> Callable:
         )[0]
 
     return with_transforms(metal, _gate_reference)
-
-
-@cache
-def _ln_half_kernel() -> Callable:
-    return cast(
-        Callable,
-        mx.fast.metal_kernel(
-            name="hpf_ln_half",
-            input_names=["x", "update", "nw", "nb", "eps"],
-            output_names=["out"],
-            source=LN_HALF,
-        ),
-    )
 
 
 @cache
@@ -274,8 +260,6 @@ def swiglu_transition(
                 return out_h.reshape(shape)
             return (_residual(x, out_h, update) if residual else out_h).reshape(shape)
         if stream_dtype == comp and comp in (mx.float16, mx.bfloat16) and channels % 32 == 0 and channels <= 1024:
-            from highpairformer.mlx.trimul import ln_half
-
             normalized = ln_half(x, norm_weight, norm_bias, mx.array([eps], mx.float32), update=update)
         else:
             norm = normalize(False, out_dtype=comp)

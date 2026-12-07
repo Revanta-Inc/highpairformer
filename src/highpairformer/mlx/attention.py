@@ -25,35 +25,32 @@ def _reference(
     sk = k.shape[2]
     a, b, c = (x.swapaxes(2, 3) for x in (q, k, v))
     bias_5d = bias[:, None]
-    # Bound the size of any individual float32 logits tensor for fallback and pullback.
-    logits_per_row = max(1, heads * sq * sk)
-    if rows > 1:
-        row_chunk = max(1, (1 << 20) // max(1, b_outer * logits_per_row))
-        chunks = []
-        for start in range(0, rows, row_chunk):
-            stop = start + row_chunk
-            qi, ki, vi = (x[:, start:stop].astype(mx.float32) for x in (a, b, c))
-            logits = (qi @ ki.swapaxes(-1, -2)) * scale + bias_5d
-            if has_mask:
-                logits = mx.where(keep[:, start:stop, None, None, :], logits, -1e9)
-            chunks.append((mx.softmax(logits, axis=-1) @ vi).astype(dtype))
-        out = mx.concatenate(chunks, axis=1) if chunks else a
-    elif b_outer > 1 and b_outer * logits_per_row > (1 << 20):
-        batch_chunk = max(1, (1 << 20) // logits_per_row)
-        chunks = []
-        for start in range(0, b_outer, batch_chunk):
-            stop = start + batch_chunk
-            qi, ki, vi = (x[start:stop].astype(mx.float32) for x in (a, b, c))
-            logits = (qi @ ki.swapaxes(-1, -2)) * scale + bias_5d[start:stop]
-            if has_mask:
-                logits = mx.where(keep[start:stop, :, None, None, :], logits, -1e9)
-            chunks.append((mx.softmax(logits, axis=-1) @ vi).astype(dtype))
-        out = mx.concatenate(chunks, axis=0) if chunks else a
-    else:
-        logits = (a.astype(mx.float32) @ b.astype(mx.float32).swapaxes(-1, -2)) * scale + bias_5d
+    if b_outer == 0 or rows == 0:
+        return q
+
+    def _attend(bs: slice, rs: slice) -> mx.array:
+        qi, ki, vi = (x[bs, rs].astype(mx.float32) for x in (a, b, c))
+        logits = (qi @ ki.swapaxes(-1, -2)) * scale + bias_5d[bs]
         if has_mask:
-            logits = mx.where(keep[:, :, None, None, :], logits, -1e9)
-        out = (mx.softmax(logits, axis=-1) @ c.astype(mx.float32)).astype(dtype)
+            logits = mx.where(keep[bs, rs, None, None, :], logits, -1e9)
+        return (mx.softmax(logits, axis=-1) @ vi).astype(dtype)
+
+    # Bound any individual float32 logits tensor across both outer batch and shared rows.
+    logits_per_row = max(1, heads * sq * sk)
+    batch_chunk = max(1, (1 << 20) // logits_per_row)
+    row_chunk = max(1, (1 << 20) // max(1, min(b_outer, batch_chunk) * logits_per_row))
+    if batch_chunk >= b_outer and row_chunk >= rows:
+        out = _attend(slice(None), slice(None))
+    else:
+        batch_outs = []
+        for b0 in range(0, b_outer, batch_chunk):
+            bs = slice(b0, b0 + batch_chunk)
+            if row_chunk >= rows:
+                batch_outs.append(_attend(bs, slice(None)))
+            else:
+                row_outs = [_attend(bs, slice(r0, r0 + row_chunk)) for r0 in range(0, rows, row_chunk)]
+                batch_outs.append(mx.concatenate(row_outs, axis=1))
+        out = batch_outs[0] if len(batch_outs) == 1 else mx.concatenate(batch_outs, axis=0)
     return out.swapaxes(2, 3)
 
 

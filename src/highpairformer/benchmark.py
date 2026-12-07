@@ -626,9 +626,14 @@ def _run_jax_runtime_benchmarks(
     w_dot = mx.random.normal((pair_width, pair_width), dtype=dtype) * (pair_width**-0.5)
     mx.eval(x_dot, w_dot)
     f_dot = cueq.jit(lambda a, b: jnp.einsum("ijc,cd->ijd", a, b, preferred_element_type=jnp.float32))
+    uses_gemm_f32 = (
+        dtype in (mx.float16, mx.bfloat16)
+        and (x_dot.nbytes + w_dot.nbytes) >= (4 << 20)
+        and ((n * n + 63) // 64) * ((pair_width + 63) // 64) >= 32
+    )
     _emit_case(
         f"dot_f32_c{pair_width}",
-        "metal_gemm_f32" if dtype in (mx.float16, mx.bfloat16) else "mlx_matmul",
+        "metal_gemm_f32" if uses_gemm_f32 else "mlx_matmul",
         {"pair_width": pair_width},
         2.0 * (n**2) * (pair_width**2),
         partial(f_dot, x_dot, w_dot),
@@ -700,32 +705,20 @@ def _run_jax_runtime_benchmarks(
         def recycle(z: jax.Array, _: None) -> tuple[jax.Array, None]:
             def layer(z_in: jax.Array, lw: tuple[jax.Array, ...]) -> tuple[jax.Array, None]:
                 nwi, nbi, wpi, wgi, wpo, wgo, m12, m3 = lw
-                z_in = z_in + cueq.triangle_multiplicative_update(
-                    z_in,
-                    direction="outgoing",
-                    mask=m,
-                    norm_in_weight=nwi,
-                    norm_in_bias=nbi,
-                    p_in_weight=wpi.astype(_dt),
-                    g_in_weight=wgi.astype(_dt),
-                    norm_out_weight=nwi,
-                    norm_out_bias=nbi,
-                    p_out_weight=wpo.astype(_dt),
-                    g_out_weight=wgo.astype(_dt),
-                )
-                z_in = z_in + cueq.triangle_multiplicative_update(
-                    z_in,
-                    direction="incoming",
-                    mask=m,
-                    norm_in_weight=nwi,
-                    norm_in_bias=nbi,
-                    p_in_weight=wpi.astype(_dt),
-                    g_in_weight=wgi.astype(_dt),
-                    norm_out_weight=nwi,
-                    norm_out_bias=nbi,
-                    p_out_weight=wpo.astype(_dt),
-                    g_out_weight=wgo.astype(_dt),
-                )
+                for direction in ("outgoing", "incoming"):
+                    z_in = z_in + cueq.triangle_multiplicative_update(
+                        z_in,
+                        direction=direction,
+                        mask=m,
+                        norm_in_weight=nwi,
+                        norm_in_bias=nbi,
+                        p_in_weight=wpi.astype(_dt),
+                        g_in_weight=wgi.astype(_dt),
+                        norm_out_weight=nwi,
+                        norm_out_bias=nbi,
+                        p_out_weight=wpo.astype(_dt),
+                        g_out_weight=wgo.astype(_dt),
+                    )
                 z_in = cueq.swiglu_transition(z_in, nwi, nbi, m12.astype(_dt), m3.astype(_dt), residual=True)
                 return z_in, None
 

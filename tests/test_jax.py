@@ -1122,6 +1122,12 @@ def test_threefry_prng_all_widths_split_fold_in_and_memory() -> None:
     np.testing.assert_array_equal(np.asarray(fd_m), np.asarray(jax.random.key_data(fd_r)))
     np.testing.assert_array_equal(np.asarray(bt_m), np.asarray(bt_r))
 
+    # Empty key batch must not launch a 0-sized Metal grid.
+    empty_keys = jax.random.split(key, 0)
+    empty_split = cueq.jit(lambda k: jax.vmap(lambda kk: jax.random.split(kk, 3))(k))(empty_keys)
+    empty_bits = cueq.jit(lambda k: jax.vmap(lambda kk: jax.random.bits(kk, (4,), dtype=jnp.uint32))(k))(empty_keys)
+    assert empty_split.shape == (0, 3) and empty_bits.shape == (0, 4)
+
     # Peak memory for an 8 MiB uint8 random tensor must stay near 1x output (not 52x = 416 MiB).
     big_bits = cueq.jit(lambda k: jax.random.bits(k, (256, 256, 128), dtype=jnp.uint8))
     _ = big_bits(key)
@@ -1153,6 +1159,12 @@ def test_searchsorted_binary_search_parity(side: str) -> None:
     ref_b = jax.vmap(lambda r, q: jnp.searchsorted(r, q, side=side))(a_b, v_b)
     np.testing.assert_array_equal(np.asarray(got_b), np.asarray(ref_b))
 
+    # vmap over 2D query tensors (a.ndim=2, v.ndim=3)
+    v_2d = jnp.asarray([[[0.0, 2.0], [3.0, 5.0]], [[1.0, 2.0], [2.5, 4.0]]], dtype=jnp.float32)
+    got_2d = cueq.jit(lambda x, y: jax.vmap(lambda r, q: jnp.searchsorted(r, q, side=side))(x, y))(a_b, v_2d)
+    ref_2d = jax.vmap(lambda r, q: jnp.searchsorted(r, q, side=side))(a_b, v_2d)
+    np.testing.assert_array_equal(np.asarray(got_2d), np.asarray(ref_2d))
+
     empty_got = cueq.jit(lambda x, y: jnp.searchsorted(x, y, side=side))(jnp.zeros((0,), jnp.float32), v)
     np.testing.assert_array_equal(np.asarray(empty_got), np.zeros(v.shape, dtype=np.int32))
 
@@ -1162,18 +1174,25 @@ def test_searchsorted_binary_search_parity(side: str) -> None:
 @pytest.mark.parametrize("trans_b", [False, True])
 def test_dot_general_preferred_f32_fused_gemm_parity(dtype: jnp.dtype, trans_b: bool) -> None:
     rng = np.random.default_rng(707)
-    # > 4 MiB operands with non-multiple-of-64 dimensions to cover edge tiles.
-    m, k, n = 16400, 130, 70
-    a = jnp.asarray((rng.standard_normal((m, k)) * (k**-0.5)).astype(np.float32), dtype=dtype)
-    b_shape = (n, k) if trans_b else (k, n)
-    b = jnp.asarray((rng.standard_normal(b_shape) * (k**-0.5)).astype(np.float32), dtype=dtype)
+    # > 4 MiB operands: both non-multiple-of-64 edge tiles and K%4==0 vectorized fast path.
     spec = "mk,nk->mn" if trans_b else "mk,kn->mn"
+    for m, k, n in ((16400, 130, 70), (16384, 128, 128)):
+        a = jnp.asarray((rng.standard_normal((m, k)) * (k**-0.5)).astype(np.float32), dtype=dtype)
+        b_shape = (n, k) if trans_b else (k, n)
+        b = jnp.asarray((rng.standard_normal(b_shape) * (k**-0.5)).astype(np.float32), dtype=dtype)
 
-    got = cueq.jit(lambda x, y: jnp.einsum(spec, x, y, preferred_element_type=jnp.float32))(a, b)
-    ref = jnp.einsum(spec, a, b, preferred_element_type=jnp.float32)
-    assert got.dtype == jnp.float32
-    tol = 2e-2 if dtype == jnp.bfloat16 else 5e-3
-    np.testing.assert_allclose(np.asarray(got), np.asarray(ref), atol=tol, rtol=tol)
+        got = cueq.jit(lambda x, y: jnp.einsum(spec, x, y, preferred_element_type=jnp.float32))(a, b)
+        ref = jnp.einsum(spec, a, b, preferred_element_type=jnp.float32)
+        assert got.dtype == jnp.float32
+        tol = 2e-2 if dtype == jnp.bfloat16 else 5e-3
+        np.testing.assert_allclose(np.asarray(got), np.asarray(ref), atol=tol, rtol=tol)
+
+    # Small-output, large-K contraction (out_tiles < 32) falls back cleanly to mx.matmul.
+    a_dw = jnp.asarray((rng.standard_normal((64, 16384)) * (16384**-0.5)).astype(np.float32), dtype=dtype)
+    b_dw = jnp.asarray((rng.standard_normal((16384, 64)) * (16384**-0.5)).astype(np.float32), dtype=dtype)
+    got_dw = cueq.jit(lambda x, y: jnp.einsum("mk,kn->mn", x, y, preferred_element_type=jnp.float32))(a_dw, b_dw)
+    ref_dw = jnp.einsum("mk,kn->mn", a_dw, b_dw, preferred_element_type=jnp.float32)
+    np.testing.assert_allclose(np.asarray(got_dw), np.asarray(ref_dw), atol=2e-2, rtol=2e-2)
 
 
 @requires_mlx_metal
@@ -1222,6 +1241,11 @@ def test_triattn_dead_stats_rewritten_to_output_only() -> None:
     got = cueq.jit(out_only_fn)(q, k, v, bias)
     ref = cueq.triangle_attention(q, k, v, bias, layout="BNSHD", fallback=True)[0]
     np.testing.assert_allclose(np.asarray(got, np.float32), np.asarray(ref, np.float32), atol=4e-2, rtol=4e-2)
+
+    # Empty q (rows=0 or sq=0) with unused stats must not poison env with None.
+    q_empty = jnp.zeros((1, 0, 17, 2, 32), dtype=jnp.bfloat16)
+    got_empty = cueq.jit(out_only_fn)(q_empty, q_empty, q_empty, bias)
+    assert got_empty.shape == q_empty.shape
 
 
 @requires_mlx_metal
