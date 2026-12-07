@@ -190,6 +190,8 @@ def _register_swiglu_handler(name: str, *, residual: bool, has_update: bool, com
         else:
             x, nw, nb, w12, w3 = args
             update = None
+        # JAX partial_eval under remat+grad may hoist broadcast_in_dim(nw/nb, (1, ..., C)) outside the jit node.
+        nw, nb = nw.reshape(-1), nb.reshape(-1)
         comp = _to_mx_dtype(comp_name)
         rows = math.prod(x.shape[:-1])
         hidden = int(w3.shape[1])
@@ -262,6 +264,7 @@ def _register_trimul_handler(
             mask = None
         if z.ndim != 3 or wp_in.ndim != 2 or wp_out.ndim != 2:
             return None
+        nw_in, nb_in, nw_out, nb_out = (w.reshape(-1) for w in (nw_in, nb_in, nw_out, nb_out))
         return hpf.triangle_multiplicative_update(
             z,
             direction=direction,
@@ -1765,6 +1768,15 @@ def _is_primal_builtin(jit_name: str, eqn: Any) -> bool:
     return False
 
 
+def _is_channel_vec(aval: Any, channels: int) -> bool:
+    return (
+        aval is not None
+        and getattr(aval, "ndim", -1) >= 1
+        and aval.size == channels
+        and aval.shape[-1] == channels
+    )
+
+
 def _matches_custom(eqn: Any) -> str | None:
     if eqn.primitive.name != "jit":
         return None
@@ -1782,19 +1794,42 @@ def _matches_custom(eqn: Any) -> str | None:
         x_aval = getattr(eqn.invars[0], "aval", None)
         if x_aval is None or getattr(eqn.outvars[0], "aval", None) != x_aval:
             return None
-        if any(getattr(getattr(v, "aval", None), "ndim", -1) != 1 for v in eqn.invars[1:]):
+        if any(not _is_channel_vec(getattr(v, "aval", None), x_aval.shape[-1]) for v in eqn.invars[1:]):
             return None
         return jname if _subjaxpr_has_prim(sub, "rsqrt") else None
     if jname.startswith("hpf_mlx_trimul_"):
         z_aval = getattr(eqn.invars[0], "aval", None)
         wp_aval = getattr(eqn.invars[-2], "aval", None)
-        if getattr(z_aval, "ndim", -1) != 3 or getattr(wp_aval, "ndim", -1) != 2:
+        if z_aval is None or wp_aval is None or getattr(z_aval, "ndim", -1) != 3 or getattr(wp_aval, "ndim", -1) != 2:
+            return None
+        off = 2 if len(eqn.invars) == 10 else 1
+        c_in, c_out = z_aval.shape[-1], wp_aval.shape[-1]
+        if not (
+            _is_channel_vec(getattr(eqn.invars[off], "aval", None), c_in)
+            and _is_channel_vec(getattr(eqn.invars[off + 1], "aval", None), c_in)
+            and _is_channel_vec(getattr(eqn.invars[off + 4], "aval", None), c_out)
+            and _is_channel_vec(getattr(eqn.invars[off + 5], "aval", None), c_out)
+        ):
             return None
         return jname if _subjaxpr_has_prim(sub, "logistic") else None
     if jname.startswith("hpf_mlx_swiglu_"):
+        x_aval = getattr(eqn.invars[0], "aval", None)
         w12_aval = getattr(eqn.invars[-2], "aval", None)
         w3_aval = getattr(eqn.invars[-1], "aval", None)
-        if getattr(w12_aval, "ndim", -1) != 2 or getattr(w3_aval, "ndim", -1) != 2:
+        if (
+            x_aval is None
+            or getattr(x_aval, "ndim", -1) < 2
+            or getattr(eqn.outvars[0], "aval", None) != x_aval
+            or getattr(w12_aval, "ndim", -1) != 2
+            or getattr(w3_aval, "ndim", -1) != 2
+        ):
+            return None
+        nw_idx = 2 if len(eqn.invars) == 6 else 1
+        c = x_aval.shape[-1]
+        if not (
+            _is_channel_vec(getattr(eqn.invars[nw_idx], "aval", None), c)
+            and _is_channel_vec(getattr(eqn.invars[nw_idx + 1], "aval", None), c)
+        ):
             return None
         return jname if _subjaxpr_has_prim(sub, "logistic") else None
     if jname.startswith("hpf_mlx_biased_attn_") or jname.startswith("hpf_mlx_triattn_"):
@@ -1839,8 +1874,8 @@ def _register_ln_handler(name: str, *, has_weight: bool, has_bias: bool, out_dty
         rows = math.prod(shape[:-1])
         if rows == 0:
             return mx.zeros(shape, dtype=out_dt)
-        w32 = None if w is None else w.astype(mx.float32)
-        b32 = None if b is None else b.astype(mx.float32)
+        w32 = None if w is None else w.reshape(-1).astype(mx.float32)
+        b32 = None if b is None else b.reshape(-1).astype(mx.float32)
         if x.dtype in (mx.float16, mx.bfloat16) and out_dt in (x.dtype, mx.float32) and c % 32 == 0 and c <= 1024:
             from highpairformer.mlx._normalize import ln_half
 

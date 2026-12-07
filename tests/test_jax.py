@@ -1275,3 +1275,30 @@ def test_scan_no_xs_cast_hoist_and_while_loop_parity() -> None:
         return fin
 
     np.testing.assert_allclose(np.asarray(run_while(jnp.asarray([1.0, 2.0], jnp.float32))), [63.0, 95.0], atol=1e-5)
+
+
+@requires_mlx_metal
+def test_remat_grad_swiglu_hoisted_broadcast_norm_weights() -> None:
+    """jax.checkpoint + value_and_grad hoists broadcast_in_dim(nw/nb, (1, 1, C)) outside SwiGLU jit nodes."""
+    rng = np.random.default_rng(771)
+    c, h = 64, 128
+    x0 = jnp.asarray(rng.standard_normal((8, 8, c)).astype(np.float32) * 0.2)
+    u0 = jnp.asarray(rng.standard_normal((8, 8, c)).astype(np.float32) * 0.2)
+    nw = jnp.asarray(rng.standard_normal((c,)).astype(np.float32) * 0.1 + 1.0)
+    nb = jnp.asarray(rng.standard_normal((c,)).astype(np.float32) * 0.1)
+    w12 = jnp.asarray(rng.standard_normal((2 * h, c)).astype(np.float32) * 0.05, dtype=jnp.bfloat16)
+    w3 = jnp.asarray(rng.standard_normal((c, h)).astype(np.float32) * 0.05, dtype=jnp.bfloat16)
+
+    @jax.checkpoint
+    def block(x: jax.Array, u: jax.Array, nw_: jax.Array, nb_: jax.Array, m12: jax.Array, m3: jax.Array) -> jax.Array:
+        return cueq.swiglu_transition(x, nw_, nb_, m12, m3, residual=True, update=u, matmul_dtype=jnp.bfloat16)
+
+    def objective(
+        x: jax.Array, u: jax.Array, nw_: jax.Array, nb_: jax.Array, m12: jax.Array, m3: jax.Array
+    ) -> jax.Array:
+        return jnp.sum(jnp.square(block(x, u, nw_, nb_, m12, m3)))
+
+    val_mlx, grad_mlx = cueq.jit(jax.value_and_grad(objective))(x0, u0, nw, nb, w12, w3)
+    val_ref, grad_ref = jax.jit(jax.value_and_grad(objective))(x0, u0, nw, nb, w12, w3)
+    np.testing.assert_allclose(float(val_mlx), float(val_ref), rtol=2e-2, atol=2e-2)
+    np.testing.assert_allclose(np.asarray(grad_mlx, np.float32), np.asarray(grad_ref, np.float32), rtol=3e-2, atol=3e-2)
