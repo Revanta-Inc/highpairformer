@@ -1,14 +1,18 @@
-"""Layer norm that rounds once before the float32 projections."""
+"""Layer normalization ops and Metal kernels for Pairformer streams."""
 
 from collections.abc import Callable
 from functools import cache, partial
-from typing import cast
 
 import mlx.core as mx
 
-from highpairformer.kernels.metal._shaders import LN_HALF as _LN_HALF
-from highpairformer.kernels.metal._shaders import NORMALIZE as _NORMALIZE
-from highpairformer.mlx._metal import with_transforms
+from highpairformer.kernels.metal._shaders import LN_HALF, NORMALIZE
+from highpairformer.mlx._metal import metal_kernel, with_transforms
+
+
+def _layer_norm_f32(x: mx.array, weight: mx.array, bias: mx.array, eps: mx.array) -> mx.array:
+    xf = x.astype(mx.float32)
+    centered = xf - xf.mean(axis=-1, keepdims=True)
+    return centered * mx.rsqrt(mx.square(centered).mean(axis=-1, keepdims=True) + eps) * weight + bias
 
 
 def adaptive_layer_norm(x: mx.array, scale: mx.array, shift: mx.array, *, eps: float = 1e-5) -> mx.array:
@@ -29,13 +33,12 @@ def adaptive_layer_norm(x: mx.array, scale: mx.array, shift: mx.array, *, eps: f
 
 @cache
 def _kernel() -> Callable:
-    kernel = mx.fast.metal_kernel(
+    return metal_kernel(
         name="hpf_triangle_layer_norm",
         input_names=["x", "weight", "bias", "eps", "update"],
         output_names=["out"],
-        source=_NORMALIZE,
+        source=NORMALIZE,
     )
-    return cast(Callable, kernel)
 
 
 def normalize_reference(
@@ -50,10 +53,8 @@ def normalize_reference(
 ) -> mx.array:
     if update is not None:
         x = x + update
-    xf = (x.swapaxes(-1, -2) if channel_first else x).astype(mx.float32)
-    centered = xf - xf.mean(axis=-1, keepdims=True)
-    scale = mx.rsqrt(mx.square(centered).mean(axis=-1, keepdims=True) + eps)
-    return (centered * scale * weight + bias).astype(x.dtype).astype(out_dtype)
+    arr = x.swapaxes(-1, -2) if channel_first else x
+    return _layer_norm_f32(arr, weight, bias, eps).astype(x.dtype).astype(out_dtype)
 
 
 @cache
@@ -87,14 +88,11 @@ def normalize(channel_first: bool, *, out_dtype: mx.Dtype = mx.float32) -> Calla
 
 @cache
 def _ln_half_kernel() -> Callable:
-    return cast(
-        Callable,
-        mx.fast.metal_kernel(
-            name="hpf_ln_half",
-            input_names=["x", "update", "nw", "nb", "eps"],
-            output_names=["out"],
-            source=_LN_HALF,
-        ),
+    return metal_kernel(
+        name="hpf_ln_half",
+        input_names=["x", "update", "nw", "nb", "eps"],
+        output_names=["out"],
+        source=LN_HALF,
     )
 
 
@@ -105,7 +103,7 @@ def _ln_half_op(has_update: bool, out_dtype: mx.Dtype | None = None) -> Callable
         out_dt = x2d.dtype if out_dtype is None else out_dtype
         return _ln_half_kernel()(
             inputs=[x2d, u_in, weight, bias, eps],
-            template=[("T", x2d.dtype), ("O", out_dt), ("C", c), ("HasUpdate", has_update)],
+            template=[("O", out_dt), ("C", c), ("HasUpdate", has_update)],
             grid=(128, (rows + 3) // 4, 1),
             threadgroup=(128, 1, 1),
             output_shapes=[(rows, c)],
@@ -115,10 +113,7 @@ def _ln_half_op(has_update: bool, out_dtype: mx.Dtype | None = None) -> Callable
     def reference(x2d: mx.array, u_in: mx.array, weight: mx.array, bias: mx.array, eps: mx.array) -> mx.array:
         out_dt = x2d.dtype if out_dtype is None else out_dtype
         stream = x2d + u_in if has_update else x2d
-        xf = stream.astype(mx.float32)
-        centered = xf - xf.mean(axis=-1, keepdims=True)
-        scale = mx.rsqrt(mx.square(centered).mean(axis=-1, keepdims=True) + eps)
-        return (centered * scale * weight + bias).astype(out_dt)
+        return _layer_norm_f32(stream, weight, bias, eps).astype(out_dt)
 
     return with_transforms(metal, reference)
 

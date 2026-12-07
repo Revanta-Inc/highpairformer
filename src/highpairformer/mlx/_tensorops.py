@@ -3,9 +3,8 @@
 import platform
 from collections.abc import Callable
 from functools import cache
-from typing import cast
 
-import mlx.core as mx
+from highpairformer.mlx._metal import metal_kernel
 
 _HEADER = """
 #include <metal_tensor>
@@ -292,7 +291,7 @@ def supported_os() -> bool:
 
 @cache
 def kernel(*, probe: bool = False) -> Callable:
-    op = mx.fast.metal_kernel(
+    return metal_kernel(
         name="hpf_tensorops_layout_probe" if probe else "hpf_tensorops_triangle_attention",
         input_names=["q", "k", "v", "bias", "keep", "scale"],
         output_names=["layout_info"] if probe else ["out", "lse", "amax"],
@@ -300,4 +299,3 @@ def kernel(*, probe: bool = False) -> Callable:
         source=_SOURCE,
         ensure_row_contiguous=False,
     )
-    return cast(Callable, op)

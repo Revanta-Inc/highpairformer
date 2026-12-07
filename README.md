@@ -1,6 +1,6 @@
 # highpairformer
 
-highpairformer runs biomolecular Pairformer layers on Apple Silicon. Use its Metal kernels as drop-in replacements for the NVIDIA cuEquivariance triangle operations in JAX and PyTorch, or call them directly from MLX.
+highpairformer runs biomolecular Pairformer layers on Apple Silicon with custom Metal kernels, and dispatches to NVIDIA cuEquivariance on CUDA GPUs. Use it as a drop-in replacement for cuEquivariance triangle operations in JAX and PyTorch, or call the MLX backend directly.
 
 ## Installation
 
@@ -95,9 +95,9 @@ out, lse, amax = hp.triangle_attention(q_proj, k_proj, v_proj, bias, mask=mask, 
 ```
 
 - `triangle_attention` uses FlashAttention-style tiling along each pair row. For a token stream shaped `[..., S, H, D]`, use `biased_attention`. It skips writing the softmax statistics, as does PyTorch triangle attention with `return_aux=False`. Both allow wider query tiles on eligible shapes.
-- `triangle_multiplicative_update` applies an incoming or outgoing update to a square pair tensor. The fused FP16 path packs the projections, accumulates the batched matrix product in FP32 so intermediate sums can exceed 65,504, and gates the output. MLX and PyTorch can fuse the residual addition with `residual=True`.
-- `swiglu_transition` applies LayerNorm, the SwiGLU gate and up projections, and the down projection. Pass `update` to add a previous update before normalization. With `residual=True`, the fused FP16 path can add the residual while writing the output.
-- In MLX, `adaptive_layer_norm(x, scale, shift)` normalizes the last axis and applies broadcastable conditioning. A denoiser can supply `mx.sigmoid(scale_logits)` for a gate or `1 + delta` for residual scaling, pack conditioning projections across layers, and follow with `biased_attention`.
+- `triangle_multiplicative_update` applies an incoming or outgoing update to a square pair tensor. The fused 16-bit paths pack projections, accumulate the batched matrix product in FP32 so FP16 sums cannot overflow 65,504, and gate the output. MLX and PyTorch can fuse the residual addition with `residual=True`.
+- `swiglu_transition` applies LayerNorm, the SwiGLU gate and up projections, and the down projection. Pass `update` to add a previous update before normalization. By default (`residual=True`), the fused FP16 path adds the residual while writing the output.
+- In MLX, `adaptive_layer_norm(x, scale, shift)` normalizes the last axis and applies broadcastable conditioning.
 
 ## Benchmarks
 
@@ -111,7 +111,6 @@ Each prediction used FP32, `--accelerator mps`, seed 42, three recycles, 200 den
 
 Each bar shows the median combined time. Its trunk and diffusion segments average the stage times of the two runs that determine that median. [Boltz revision](https://github.com/Novel-Therapeutics/boltz-community/commit/d91963a31900df736accc2eaf6e722b8ebf9f586)
 
-
 ### Kernel benchmark suite
 
 Run the latest compatible release of `hpfbench` with `uvx` (the short form of `uv tool run`).
@@ -124,7 +123,7 @@ uvx --upgrade --from "highpairformer[mlx]" hpfbench
 | --- | --- |
 | `--quick` | Run at 128 and 256 tokens, pair width 128, 1 warmup, and 3 repeats. |
 | `--dtypes fp32 fp16 bf16` | Choose one or more precisions (defaults to `fp32 fp16`, or `fp32` with `--compare-query-tiles`). |
-| `--ops ...` | Filter operations (`triangle_attention`, `biased_attention`, `triangle_multiplicative_update`, `swiglu_transition`, `pairformer_block`). |
+| `--ops ...` | Filter operations (`triangle_attention`, `biased_attention`, `triangle_multiplicative_update`, `swiglu_transition`, `pairformer_block`, `jax_runtime`). |
 | `--tokens ...` / `--pair-widths ...` | Override sequence lengths `N` and pair channel widths `c_z`. |
 | `--compare` | Choose `reference` (MLX on GPU), `cpu`, `reference,cpu`, or `none` (default: `none`). |
 | `--compare-query-tiles` | Compare SIMD query/key tiles (`16x32`, `32x32`, `64x32` at `D=64` `fp32`; `16x16`, `32x16`, `64x32` at `D=32` `fp16`/`bf16`). |
@@ -133,26 +132,27 @@ uvx --upgrade --from "highpairformer[mlx]" hpfbench
 | `--dry-run` | Run the benchmark and print the full JSONL report locally. |
 | `--publish` | Upload the report to `https://bench.revanta.bio/v1/highpairformer`. |
 
-The report strips serial numbers and raw UUIDs from `system_profiler` metadata. A deterministic scrypt hash identifies repeat submissions from the same Mac. The CLI warns when Low Power Mode is on.
+The report collects only chip, model, core count, memory, and OS version metadata, plus a deterministic scrypt hash of the hardware UUID to identify repeat submissions from the same Mac. The CLI warns when Low Power Mode is on.
 
 #### Compare attention backends
 
-On macOS 26.3 or later, compare `fp16` and/or `bf16` SIMD and TensorOps on the same triangle attention and Pairformer block cases from this checkout.
+On macOS 26.3 or later, compare `fp16` and/or `bf16` SIMD and TensorOps on the same triangle attention and Pairformer block cases:
 
 ```sh
-uv run --extra mlx hpfbench --compare-attention-backends --dtypes fp16 bf16 --tokens 256 384 512 --repeats 15 --output attention.jsonl
+uvx --from "highpairformer[mlx]" hpfbench --compare-attention-backends --dtypes fp16 bf16 --tokens 256 384 512 --repeats 15 --output attention.jsonl
 ```
-
-The TensorOps kernel passes softmax row values and probabilities through threadgroup memory on Metal 4.0. On Metal 4.1 it can keep them in registers when the tensor layouts match.
 
 ## Architecture
 
-All three frontends share the Metal shader sources.
+All three Apple Silicon frontends share the Metal shader sources.
 
 ```text
 src/highpairformer/
 ├── _precision.py     # cuEquivariance-compatible Precision enum
-├── kernels/metal/    # Shared Metal shaders and SIMD attention tile selection
+├── benchmark.py      # hpfbench CLI benchmark suite
+├── kernels/
+│   ├── cueq.py       # NVIDIA CUDA / cuEquivariance JAX backend
+│   └── metal/        # Shared Metal shaders and SIMD attention tile selection
 ├── mlx/              # Native MLX operations built with mx.fast.metal_kernel
 ├── jax/              # JAX operations, Jaxpr-to-MLX runtime, and autodiff
 └── torch/            # PyTorch operations and torch.mps.compile_shader backend

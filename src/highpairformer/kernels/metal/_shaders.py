@@ -1,4 +1,4 @@
-"""Metal sources for MLX custom kernels."""
+"""Shared Metal shader sources for MLX and PyTorch MPS custom kernels."""
 
 NORMALIZE = """
     constexpr uint parts = ChannelFirst ? 4 : 32;
@@ -165,8 +165,8 @@ LN_CHFIRST_HALF = """
     }
 """
 
-# Batched 16-bit->FP32 triangle contraction: A[C, N, N] @ B[C, N, N]^T (outgoing) or A^T @ B (incoming).
-# Accumulates and stores in FP32 so sums over N cannot overflow 16-bit before LayerNorm.
+# Batched 16-bit triangle contraction: A[C, N, N] @ B[C, N, N]^T (outgoing) or A^T @ B (incoming).
+# Accumulates in FP32 and writes OutT (FP32 for FP16 inputs so sums over N cannot overflow before LayerNorm).
 TRIMUL_BMM_FP16_TO_FP32 = """
     const uint tid = thread_index_in_threadgroup;
     const uint sg = simdgroup_index_in_threadgroup;
@@ -811,7 +811,7 @@ TRIMUL_OUT_GATE_FP16 = """
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
-        // Store Pass 1 (p_out) into Pbuf[64][64] so acc registers are freed before Pass 2!
+        // Spill pass-1 projection to threadgroup memory before pass 2.
         #pragma clang loop unroll(full)
         for (int i = 0; i < 4; ++i)
             for (int j = 0; j < 4; ++j) {
@@ -1200,6 +1200,7 @@ static inline void hpf_attention_d32_16q(
             uint key = block + i * 8 + col;
             ulong bo0 = bias_base + s0 * sk + key;
             ulong bo1 = bias_base + s1 * sk + key;
+            float l00, l01, l10, l11;
             if constexpr (FullTiles) {
                 bool m0 = HasMask && !keep[row * sk + key];
                 bool m1 = HasMask && !keep[row * sk + key + 1];
@@ -1211,7 +1212,6 @@ static inline void hpf_attention_d32_16q(
                     b0 = float2(bias[bo0], bias[bo0 + 1]);
                     b1 = float2(bias[bo1], bias[bo1 + 1]);
                 }
-                float l00, l01, l10, l11;
                 if constexpr (PreScaleQ) {
                     l00 = m0 ? -1e9f * LOG2E : fma(b0.x, LOG2E, dots[0][i].thread_elements()[0]);
                     l01 = m1 ? -1e9f * LOG2E : fma(b0.y, LOG2E, dots[0][i].thread_elements()[1]);
@@ -1225,16 +1225,9 @@ static inline void hpf_attention_d32_16q(
                     l10 = m0 ? -1e9f * LOG2E : fma(dots[1][i].thread_elements()[0], sc_log2, b1.x);
                     l11 = m1 ? -1e9f * LOG2E : fma(dots[1][i].thread_elements()[1], sc_log2, b1.y);
                 }
-                dots[0][i].thread_elements()[0] = l00;
-                dots[0][i].thread_elements()[1] = l01;
-                dots[1][i].thread_elements()[0] = l10;
-                dots[1][i].thread_elements()[1] = l11;
-                lmax0 = max(lmax0, max(l00, l01));
-                lmax1 = max(lmax1, max(l10, l11));
             } else {
                 bool m0 = HasMask && key < sk && !keep[row * sk + key];
                 bool m1 = HasMask && key + 1 < sk && !keep[row * sk + key + 1];
-                float l00, l01, l10, l11;
                 if constexpr (PreScaleQ) {
                     l00 = (s0 < sq && key < sk)
                         ? (m0 ? -1e9f * LOG2E : fma(bias[bo0], LOG2E, dots[0][i].thread_elements()[0]))
@@ -1262,13 +1255,13 @@ static inline void hpf_attention_d32_16q(
                         ? (m1 ? -1e9f * LOG2E : fma(dots[1][i].thread_elements()[1], sc_log2, bias[bo1 + 1] * LOG2E))
                         : -INFINITY;
                 }
-                dots[0][i].thread_elements()[0] = l00;
-                dots[0][i].thread_elements()[1] = l01;
-                dots[1][i].thread_elements()[0] = l10;
-                dots[1][i].thread_elements()[1] = l11;
-                lmax0 = max(lmax0, max(l00, l01));
-                lmax1 = max(lmax1, max(l10, l11));
             }
+            dots[0][i].thread_elements()[0] = l00;
+            dots[0][i].thread_elements()[1] = l01;
+            dots[1][i].thread_elements()[0] = l10;
+            dots[1][i].thread_elements()[1] = l11;
+            lmax0 = max(lmax0, max(l00, l01));
+            lmax1 = max(lmax1, max(l10, l11));
         }
         lmax0 = max(lmax0, simd_shuffle_xor(lmax0, ushort(1)));
         lmax0 = max(lmax0, simd_shuffle_xor(lmax0, ushort(8)));
@@ -1363,39 +1356,24 @@ ATTENTION_D32_16Q = """
     const ulong heads = q_shape[SequenceMajor ? 3 : 2];
     const ulong sq = q_shape[SequenceMajor ? 2 : 3];
     const ulong sk = k_shape[SequenceMajor ? 2 : 3];
+#ifndef HPF_OUTPUT_ONLY
+#define HPF_D32_STATS lse, amax,
+#else
+#define HPF_D32_STATS
+#endif
+#define HPF_CALL_D32(FT, BA) \
+    hpf_attention_d32_16q<T, SequenceMajor, HasMask, WidenBF16, FT, BA>( \
+        q, k, v, bias, keep, scale, out, HPF_D32_STATS rows, heads, sq, sk, \
+        threadgroup_position_in_grid, thread_index_in_threadgroup, \
+        simdgroup_index_in_threadgroup, thread_index_in_simdgroup, keys, values)
     if constexpr (FullTiles) {
-        if ((reinterpret_cast<ulong>(bias) & 7UL) == 0) {
-            hpf_attention_d32_16q<T, SequenceMajor, HasMask, WidenBF16, true, true>(
-                q, k, v, bias, keep, scale, out,
-#ifndef HPF_OUTPUT_ONLY
-                lse, amax,
-#endif
-                rows, heads, sq, sk,
-                threadgroup_position_in_grid, thread_index_in_threadgroup,
-                simdgroup_index_in_threadgroup, thread_index_in_simdgroup,
-                keys, values);
-            return;
-        }
-        hpf_attention_d32_16q<T, SequenceMajor, HasMask, WidenBF16, true, false>(
-            q, k, v, bias, keep, scale, out,
-#ifndef HPF_OUTPUT_ONLY
-            lse, amax,
-#endif
-            rows, heads, sq, sk,
-            threadgroup_position_in_grid, thread_index_in_threadgroup,
-            simdgroup_index_in_threadgroup, thread_index_in_simdgroup,
-            keys, values);
-        return;
+        if ((reinterpret_cast<ulong>(bias) & 7UL) == 0) HPF_CALL_D32(true, true);
+        else HPF_CALL_D32(true, false);
+    } else {
+        HPF_CALL_D32(false, false);
     }
-    hpf_attention_d32_16q<T, SequenceMajor, HasMask, WidenBF16, false, false>(
-        q, k, v, bias, keep, scale, out,
-#ifndef HPF_OUTPUT_ONLY
-        lse, amax,
-#endif
-        rows, heads, sq, sk,
-        threadgroup_position_in_grid, thread_index_in_threadgroup,
-        simdgroup_index_in_threadgroup, thread_index_in_simdgroup,
-        keys, values);
+#undef HPF_CALL_D32
+#undef HPF_D32_STATS
 """
 
 THREEFRY_HEADER = """
@@ -1516,34 +1494,22 @@ GEMM_16_TO_FP32 = """
 
     const bool full_r = (tg_r + 64 <= M);
     const bool full_c = (tg_c + 64 <= N);
-    constexpr uint A_ITERS = (64 * BK) / 128;
-    constexpr uint B_ITERS = (64 * BK) / 128;
+    constexpr uint TILE_ITERS = (64 * BK) / 128;
 
     for (uint k = 0; k < K; k += BK) {
         const bool full_k = (k + BK <= K);
-        if constexpr (NativeTile) {
-            if (full_r && full_k && ((K & 3) == 0)) {
-                #pragma clang loop unroll(full)
-                for (uint t = 0; t < A_ITERS / 4; ++t) {
-                    uint idx = (tid + t * 128) * 4;
-                    uint r = idx / BK, c = idx % BK;
-                    ulong off = a_base + ulong(tg_r + r) * ulong(K) + ulong(k + c);
-                    *reinterpret_cast<threadgroup vec<TileT, 4>*>(As + r * PITCH_A + c) =
-                        vec<TileT, 4>(A[off], A[off + 1], A[off + 2], A[off + 3]);
-                }
-            } else {
-                #pragma clang loop unroll(full)
-                for (uint t = 0; t < A_ITERS; ++t) {
-                    uint idx = tid + t * 128;
-                    uint r = idx / BK, c = idx % BK;
-                    uint gr = tg_r + r, gk = k + c;
-                    As[r * PITCH_A + c] = (gr < M && gk < K)
-                        ? TileT(A[a_base + ulong(gr) * ulong(K) + ulong(gk)]) : TileT(0);
-                }
+        if (NativeTile && full_r && full_k && ((K & 3) == 0)) {
+            #pragma clang loop unroll(full)
+            for (uint t = 0; t < TILE_ITERS / 4; ++t) {
+                uint idx = (tid + t * 128) * 4;
+                uint r = idx / BK, c = idx % BK;
+                ulong off = a_base + ulong(tg_r + r) * ulong(K) + ulong(k + c);
+                *reinterpret_cast<threadgroup vec<TileT, 4>*>(As + r * PITCH_A + c) =
+                    vec<TileT, 4>(A[off], A[off + 1], A[off + 2], A[off + 3]);
             }
         } else {
             #pragma clang loop unroll(full)
-            for (uint t = 0; t < A_ITERS; ++t) {
+            for (uint t = 0; t < TILE_ITERS; ++t) {
                 uint idx = tid + t * 128;
                 uint r = idx / BK, c = idx % BK;
                 uint gr = tg_r + r, gk = k + c;
@@ -1552,29 +1518,18 @@ GEMM_16_TO_FP32 = """
             }
         }
         if constexpr (TransB) {
-            if constexpr (NativeTile) {
-                if (full_c && full_k && ((K & 3) == 0)) {
-                    #pragma clang loop unroll(full)
-                    for (uint t = 0; t < B_ITERS / 4; ++t) {
-                        uint idx = (tid + t * 128) * 4;
-                        uint r = idx / BK, c = idx % BK;
-                        ulong off = b_base + ulong(tg_c + r) * ulong(K) + ulong(k + c);
-                        *reinterpret_cast<threadgroup vec<TileT, 4>*>(Bs + r * PITCH_B + c) =
-                            vec<TileT, 4>(B[off], B[off + 1], B[off + 2], B[off + 3]);
-                    }
-                } else {
-                    #pragma clang loop unroll(full)
-                    for (uint t = 0; t < B_ITERS; ++t) {
-                        uint idx = tid + t * 128;
-                        uint r = idx / BK, c = idx % BK;
-                        uint gn = tg_c + r, gk = k + c;
-                        Bs[r * PITCH_B + c] = (gn < N && gk < K)
-                            ? TileT(B[b_base + ulong(gn) * ulong(K) + ulong(gk)]) : TileT(0);
-                    }
+            if (NativeTile && full_c && full_k && ((K & 3) == 0)) {
+                #pragma clang loop unroll(full)
+                for (uint t = 0; t < TILE_ITERS / 4; ++t) {
+                    uint idx = (tid + t * 128) * 4;
+                    uint r = idx / BK, c = idx % BK;
+                    ulong off = b_base + ulong(tg_c + r) * ulong(K) + ulong(k + c);
+                    *reinterpret_cast<threadgroup vec<TileT, 4>*>(Bs + r * PITCH_B + c) =
+                        vec<TileT, 4>(B[off], B[off + 1], B[off + 2], B[off + 3]);
                 }
             } else {
                 #pragma clang loop unroll(full)
-                for (uint t = 0; t < B_ITERS; ++t) {
+                for (uint t = 0; t < TILE_ITERS; ++t) {
                     uint idx = tid + t * 128;
                     uint r = idx / BK, c = idx % BK;
                     uint gn = tg_c + r, gk = k + c;
@@ -1583,29 +1538,18 @@ GEMM_16_TO_FP32 = """
                 }
             }
         } else {
-            if constexpr (NativeTile) {
-                if (full_c && full_k && ((N & 3) == 0)) {
-                    #pragma clang loop unroll(full)
-                    for (uint t = 0; t < B_ITERS / 4; ++t) {
-                        uint idx = (tid + t * 128) * 4;
-                        uint r = idx / 64, c = idx % 64;
-                        ulong off = b_base + ulong(k + r) * ulong(N) + ulong(tg_c + c);
-                        *reinterpret_cast<threadgroup vec<TileT, 4>*>(Bs + r * PITCH_B + c) =
-                            vec<TileT, 4>(B[off], B[off + 1], B[off + 2], B[off + 3]);
-                    }
-                } else {
-                    #pragma clang loop unroll(full)
-                    for (uint t = 0; t < B_ITERS; ++t) {
-                        uint idx = tid + t * 128;
-                        uint r = idx / 64, c = idx % 64;
-                        uint gk = k + r, gn = tg_c + c;
-                        Bs[r * PITCH_B + c] = (gk < K && gn < N)
-                            ? TileT(B[b_base + ulong(gk) * ulong(N) + ulong(gn)]) : TileT(0);
-                    }
+            if (NativeTile && full_c && full_k && ((N & 3) == 0)) {
+                #pragma clang loop unroll(full)
+                for (uint t = 0; t < TILE_ITERS / 4; ++t) {
+                    uint idx = (tid + t * 128) * 4;
+                    uint r = idx / 64, c = idx % 64;
+                    ulong off = b_base + ulong(k + r) * ulong(N) + ulong(tg_c + c);
+                    *reinterpret_cast<threadgroup vec<TileT, 4>*>(Bs + r * PITCH_B + c) =
+                        vec<TileT, 4>(B[off], B[off + 1], B[off + 2], B[off + 3]);
                 }
             } else {
                 #pragma clang loop unroll(full)
-                for (uint t = 0; t < B_ITERS; ++t) {
+                for (uint t = 0; t < TILE_ITERS; ++t) {
                     uint idx = tid + t * 128;
                     uint r = idx / 64, c = idx % 64;
                     uint gk = k + r, gn = tg_c + c;

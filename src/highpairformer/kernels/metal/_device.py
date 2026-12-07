@@ -15,6 +15,10 @@ class AppleGPUCapabilities:
     generation: int | None
     dynamic_caching: bool
 
+    @property
+    def static_registers(self) -> bool:
+        return self.generation is not None and not self.dynamic_caching
+
 
 @cache
 def apple_gpu_generation(identifier: str | None) -> int | None:

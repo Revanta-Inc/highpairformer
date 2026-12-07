@@ -7,10 +7,103 @@ import numpy as np
 import pytest
 
 import highpairformer.mlx as hp
-from highpairformer.mlx import _tensorops
-from tests.conftest import requires_mlx_metal
+from highpairformer.kernels.metal._device import apple_gpu_capabilities
+from highpairformer.mlx import _metal, swiglu, trimul
+from highpairformer.mlx.triattn import _triangle_attention_output_only
+from tests.conftest import requires_mlx_metal, requires_tensorops
 
 pytestmark = requires_mlx_metal
+
+
+def _count_calls(monkeypatch: pytest.MonkeyPatch, obj: object, attr: str) -> list[int]:
+    calls = [0]
+    orig = getattr(obj, attr)
+
+    def wrapper(*args, **kwargs):
+        calls[0] += 1
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(obj, attr, wrapper)
+    return calls
+
+
+def _trimul_inputs(
+    rng: np.random.Generator,
+    n: int,
+    c: int,
+    dtype: mx.Dtype,
+    *,
+    masked: bool = True,
+    scale_x: float = 1.0,
+    share_norms: bool = False,
+) -> tuple[mx.array, dict[str, object]]:
+    scale = 1.0 / np.sqrt(c)
+    x = mx.array(rng.standard_normal((n, n, c)).astype(np.float32) * scale_x).astype(dtype)
+    mask = mx.array((rng.random((n, n)) > 0.2).astype(np.float32)) if masked else None
+    nw_in = mx.array(rng.uniform(0.8, 1.2, (c,)).astype(np.float32))
+    nb_in = mx.array(rng.standard_normal((c,)).astype(np.float32) * 0.1)
+    nw_out = nw_in if share_norms else mx.array(rng.uniform(0.8, 1.2, (c,)).astype(np.float32))
+    nb_out = nb_in if share_norms else mx.array(rng.standard_normal((c,)).astype(np.float32) * 0.1)
+    weights = {
+        "mask": mask,
+        "norm_in_weight": nw_in,
+        "norm_in_bias": nb_in,
+        "p_in_weight": mx.array((rng.standard_normal((2 * c, c)) * scale).astype(np.float32)).astype(dtype),
+        "g_in_weight": mx.array((rng.standard_normal((2 * c, c)) * scale).astype(np.float32)).astype(dtype),
+        "norm_out_weight": nw_out,
+        "norm_out_bias": nb_out,
+        "p_out_weight": mx.array((rng.standard_normal((c, c)) * scale).astype(np.float32)).astype(dtype),
+        "g_out_weight": mx.array((rng.standard_normal((c, c)) * scale).astype(np.float32)).astype(dtype),
+    }
+    return x, weights
+
+
+def _check_trimul_vjp(x: mx.array, kwargs: dict[str, object]) -> None:
+    wpo = kwargs["p_out_weight"]
+    other = {k: v for k, v in kwargs.items() if k != "p_out_weight"}
+
+    def loss(inp: mx.array, po: mx.array, *, fb: bool) -> mx.array:
+        return mx.sum(hp.triangle_multiplicative_update(inp, p_out_weight=po, **other, fallback=fb).astype(mx.float32))
+
+    gm = mx.grad(lambda inp, po: loss(inp, po, fb=False), argnums=(0, 1))(x, wpo)
+    gr = mx.grad(lambda inp, po: loss(inp, po, fb=True), argnums=(0, 1))(x, wpo)
+    mx.eval(*gm, *gr)
+    for a, b_ in zip(gm, gr, strict=True):
+        got = np.asarray(a.astype(mx.float32))
+        want = np.asarray(b_.astype(mx.float32))
+        assert np.max(np.abs(got - want)) <= 2e-2 * max(1.0, float(np.max(np.abs(want))))
+
+
+def _swiglu_inputs(
+    rng: np.random.Generator,
+    m: int,
+    c: int,
+    h: int,
+    dtype: mx.Dtype,
+    *,
+    with_update: bool = False,
+    scale_x: float = 1.0,
+) -> tuple[mx.array, mx.array | None, mx.array, mx.array, mx.array, mx.array]:
+    x = mx.array(rng.standard_normal((m, c)).astype(np.float32) * scale_x).astype(dtype)
+    upd = mx.array(rng.standard_normal((m, c)).astype(np.float32)).astype(dtype) if with_update else None
+    nw = mx.array(rng.uniform(0.8, 1.2, (c,)).astype(np.float32))
+    nb = mx.array(rng.standard_normal((c,)).astype(np.float32) * 0.1)
+    w12 = mx.array((rng.standard_normal((2 * h, c)) * (c**-0.5)).astype(np.float32)).astype(dtype)
+    w3 = mx.array((rng.standard_normal((c, h)) * (h**-0.5)).astype(np.float32)).astype(dtype)
+    return x, upd, nw, nb, w12, w3
+
+
+def _check_swiglu_vjp(x: mx.array, nw: mx.array, nb: mx.array, w12: mx.array, w3: mx.array) -> None:
+    def loss(a: mx.array, m12: mx.array, m3: mx.array, *, fb: bool) -> mx.array:
+        return mx.sum(hp.swiglu_transition(a, nw, nb, m12, m3, fallback=fb).astype(mx.float32))
+
+    gm = mx.grad(lambda a, m12, m3: loss(a, m12, m3, fb=False), argnums=(0, 1, 2))(x, w12, w3)
+    gr = mx.grad(lambda a, m12, m3: loss(a, m12, m3, fb=True), argnums=(0, 1, 2))(x, w12, w3)
+    mx.eval(*gm, *gr)
+    for a, b_ in zip(gm, gr, strict=True):
+        np.testing.assert_allclose(
+            np.asarray(a.astype(mx.float32)), np.asarray(b_.astype(mx.float32)), atol=1e-1, rtol=5e-2
+        )
 
 
 @pytest.mark.parametrize(
@@ -104,7 +197,7 @@ def test_triangle_attention_offset_and_rectangular_tail(width: int, layout: str)
         np.testing.assert_allclose(np.asarray(actual), np.asarray(expected), atol=2e-5, rtol=2e-5)
 
 
-@pytest.mark.skipif(not _tensorops.supported_os(), reason="TensorOps requires macOS 26.3 or later")
+@requires_tensorops
 @pytest.mark.parametrize(
     "layout,dtype,width,sq,sk,step,masked",
     [
@@ -179,23 +272,8 @@ def test_biased_attention_parity_and_vjp(masked: bool) -> None:
 @pytest.mark.parametrize("residual", [False, True])
 def test_trimul_parity(direction: str, dtype: mx.Dtype, atol: float, residual: bool) -> None:
     rng = np.random.default_rng(37)
-    n, c = 37, 64
-    scale = 1.0 / np.sqrt(c)
-    x = mx.array(rng.standard_normal((n, n, c)).astype(np.float32)).astype(dtype)
-    mask = mx.array((rng.random((n, n)) > 0.2).astype(np.float32))
-    kwargs = {
-        "direction": direction,
-        "mask": mask,
-        "norm_in_weight": mx.array(rng.uniform(0.8, 1.2, (c,)).astype(np.float32)),
-        "norm_in_bias": mx.array(rng.standard_normal((c,)).astype(np.float32) * 0.1),
-        "p_in_weight": mx.array((rng.standard_normal((2 * c, c)) * scale).astype(np.float32)).astype(dtype),
-        "g_in_weight": mx.array((rng.standard_normal((2 * c, c)) * scale).astype(np.float32)).astype(dtype),
-        "norm_out_weight": mx.array(rng.uniform(0.8, 1.2, (c,)).astype(np.float32)),
-        "norm_out_bias": mx.array(rng.standard_normal((c,)).astype(np.float32) * 0.1),
-        "p_out_weight": mx.array((rng.standard_normal((c, c)) * scale).astype(np.float32)).astype(dtype),
-        "g_out_weight": mx.array((rng.standard_normal((c, c)) * scale).astype(np.float32)).astype(dtype),
-        "residual": residual,
-    }
+    x, weights = _trimul_inputs(rng, 37, 64, dtype)
+    kwargs = {"direction": direction, "residual": residual, **weights}
     out = hp.triangle_multiplicative_update(x, **kwargs, fallback=False)
     ref = hp.triangle_multiplicative_update(x, **kwargs, fallback=True)
     mx.eval(out, ref)
@@ -299,14 +377,7 @@ def test_trimul_weight_shape_validation_and_vjp() -> None:
 @pytest.mark.parametrize("residual", [False, True])
 def test_swiglu_transition_parity_and_vjp(dtype: mx.Dtype, atol: float, with_update: bool, residual: bool) -> None:
     rng = np.random.default_rng(53)
-    m, c, h = 73, 64, 128
-    scale = 1.0 / np.sqrt(c)
-    x = mx.array(rng.standard_normal((m, c)).astype(np.float32)).astype(dtype)
-    upd = mx.array(rng.standard_normal((m, c)).astype(np.float32)).astype(dtype) if with_update else None
-    nw = mx.array(rng.uniform(0.8, 1.2, (c,)).astype(np.float32))
-    nb = mx.array(rng.standard_normal((c,)).astype(np.float32) * 0.1)
-    w12 = mx.array((rng.standard_normal((2 * h, c)) * scale).astype(np.float32)).astype(dtype)
-    w3 = mx.array((rng.standard_normal((c, h)) * (1.0 / np.sqrt(h))).astype(np.float32)).astype(dtype)
+    x, upd, nw, nb, w12, w3 = _swiglu_inputs(rng, 73, 64, 128, dtype, with_update=with_update)
 
     out = hp.swiglu_transition(x, nw, nb, w12, w3, residual=residual, update=upd, fallback=False)
     ref = hp.swiglu_transition(x, nw, nb, w12, w3, residual=residual, update=upd, fallback=True)
@@ -316,75 +387,28 @@ def test_swiglu_transition_parity_and_vjp(dtype: mx.Dtype, atol: float, with_upd
     )
 
     if dtype == mx.float16 and not with_update and residual:
-        def swiglu_loss(a: mx.array, m12: mx.array, m3: mx.array, *, fb: bool) -> mx.array:
-            return mx.sum(hp.swiglu_transition(a, nw, nb, m12, m3, fallback=fb).astype(mx.float32))
-
-        gm = mx.grad(lambda a, m12, m3: swiglu_loss(a, m12, m3, fb=False), argnums=(0, 1, 2))(x, w12, w3)
-        gr = mx.grad(lambda a, m12, m3: swiglu_loss(a, m12, m3, fb=True), argnums=(0, 1, 2))(x, w12, w3)
-        mx.eval(*gm, *gr)
-        for a, b_ in zip(gm, gr, strict=True):
-            np.testing.assert_allclose(
-                np.asarray(a.astype(mx.float32)), np.asarray(b_.astype(mx.float32)), atol=1e-1, rtol=5e-2
-            )
+        _check_swiglu_vjp(x, nw, nb, w12, w3)
 
 
 @pytest.mark.parametrize(("m", "c", "h", "expect_fused"), [(1024, 256, 512, False), (2048, 128, 512, True)])
 def test_swiglu_fp16_dispatch_parity_and_vjp(
     monkeypatch: pytest.MonkeyPatch, m: int, c: int, h: int, expect_fused: bool
 ) -> None:
-    from highpairformer.mlx import swiglu as swiglu_mod
-
-    calls = 0
-    orig = swiglu_mod._fused_fp16_swiglu
-
-    def spy(has_update: bool, residual: bool):
-        nonlocal calls
-        calls += 1
-        return orig(has_update, residual)
-
-    monkeypatch.setattr(swiglu_mod, "_fused_fp16_swiglu", spy)
-    rng = np.random.default_rng(71 + c)
-    scale = 1.0 / np.sqrt(c)
-    x = mx.array(rng.standard_normal((m, c)).astype(np.float32)).astype(mx.float16)
-    upd = mx.array(rng.standard_normal((m, c)).astype(np.float32)).astype(mx.float16)
-    nw = mx.array(rng.uniform(0.8, 1.2, (c,)).astype(np.float32))
-    nb = mx.array(rng.standard_normal((c,)).astype(np.float32) * 0.1)
-    w12 = mx.array((rng.standard_normal((2 * h, c)) * scale).astype(np.float32)).astype(mx.float16)
-    w3 = mx.array((rng.standard_normal((c, h)) * (1.0 / np.sqrt(h))).astype(np.float32)).astype(mx.float16)
+    calls = _count_calls(monkeypatch, swiglu, "_fused_fp16_swiglu")
+    x, upd, nw, nb, w12, w3 = _swiglu_inputs(np.random.default_rng(71 + c), m, c, h, mx.float16, with_update=True)
 
     out = hp.swiglu_transition(x, nw, nb, w12, w3, residual=True, update=upd, fallback=False)
     ref = hp.swiglu_transition(x, nw, nb, w12, w3, residual=True, update=upd, fallback=True)
     mx.eval(out, ref)
-    assert calls == (1 if expect_fused else 0)
+    assert calls[0] == (1 if expect_fused else 0)
     np.testing.assert_allclose(
         np.asarray(out.astype(mx.float32)), np.asarray(ref.astype(mx.float32)), atol=4e-2, rtol=4e-2
     )
-
-    def loss(a: mx.array, m12: mx.array, m3: mx.array, *, fb: bool) -> mx.array:
-        return mx.sum(hp.swiglu_transition(a, nw, nb, m12, m3, fallback=fb).astype(mx.float32))
-
-    gm = mx.grad(lambda a, m12, m3: loss(a, m12, m3, fb=False), argnums=(0, 1, 2))(x, w12, w3)
-    gr = mx.grad(lambda a, m12, m3: loss(a, m12, m3, fb=True), argnums=(0, 1, 2))(x, w12, w3)
-    mx.eval(*gm, *gr)
-    for a, b_ in zip(gm, gr, strict=True):
-        np.testing.assert_allclose(
-            np.asarray(a.astype(mx.float32)), np.asarray(b_.astype(mx.float32)), atol=1e-1, rtol=5e-2
-        )
+    _check_swiglu_vjp(x, nw, nb, w12, w3)
 
 
 def test_trimul_dynamic_caching_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
-    from highpairformer.kernels.metal._device import apple_gpu_capabilities
-    from highpairformer.mlx import _metal, trimul
-
-    project_calls = 0
-    orig_project = trimul._project_pack
-
-    def spy_project(*args, **kwargs):
-        nonlocal project_calls
-        project_calls += 1
-        return orig_project(*args, **kwargs)
-
-    monkeypatch.setattr(trimul, "_project_pack", spy_project)
+    project_calls = _count_calls(monkeypatch, trimul, "_project_pack")
     rng = np.random.default_rng(79)
     n, c = 32, 64
     x = mx.array(rng.standard_normal((n, n, c)).astype(np.float32))
@@ -398,10 +422,10 @@ def test_trimul_dynamic_caching_dispatch(monkeypatch: pytest.MonkeyPatch) -> Non
 
     monkeypatch.setattr(_metal, "gpu_capabilities", lambda: apple_gpu_capabilities("applegpu_g14g"))
     out_m2 = hp.triangle_multiplicative_update(x, **ws, fallback=False)
-    assert project_calls == 1
+    assert project_calls[0] == 1
     monkeypatch.setattr(_metal, "gpu_capabilities", lambda: apple_gpu_capabilities("applegpu_g15s"))
     out_m3 = hp.triangle_multiplicative_update(x, **ws, fallback=False)
-    assert project_calls == 1
+    assert project_calls[0] == 1
     mx.eval(out_m2, out_m3)
     np.testing.assert_allclose(np.asarray(out_m2), np.asarray(out_m3), atol=1e-4, rtol=1e-4)
 
@@ -410,66 +434,21 @@ def test_trimul_dynamic_caching_dispatch(monkeypatch: pytest.MonkeyPatch) -> Non
 def test_trimul_dynamic_caching_bf16_fused_parity_and_vjp(
     monkeypatch: pytest.MonkeyPatch, direction: str, masked: bool, residual: bool
 ) -> None:
-    from highpairformer.kernels.metal._device import apple_gpu_capabilities
-    from highpairformer.mlx import _metal, trimul
-
     monkeypatch.setattr(_metal, "gpu_capabilities", lambda: apple_gpu_capabilities("applegpu_g15s"))
-    fused_calls = 0
-    orig_fused = trimul._fused_16bit_trimul
-
-    def spy_fused(*args, **kwargs):
-        nonlocal fused_calls
-        fused_calls += 1
-        return orig_fused(*args, **kwargs)
-
-    monkeypatch.setattr(trimul, "_fused_16bit_trimul", spy_fused)
-    rng = np.random.default_rng(83)
-    n, c = 65, 64
-    scale = 1.0 / np.sqrt(c)
-    x = mx.array(rng.standard_normal((n, n, c)).astype(np.float32) * 0.5).astype(mx.bfloat16)
-    mask = mx.array((rng.random((n, n)) > 0.2).astype(np.float32)) if masked else None
-    nw = mx.array(rng.uniform(0.8, 1.2, (c,)).astype(np.float32))
-    nb = mx.array(rng.standard_normal((c,)).astype(np.float32) * 0.1)
-    wpi = mx.array((rng.standard_normal((2 * c, c)) * scale).astype(np.float32)).astype(mx.bfloat16)
-    wgi = mx.array((rng.standard_normal((2 * c, c)) * scale).astype(np.float32)).astype(mx.bfloat16)
-    wpo = mx.array((rng.standard_normal((c, c)) * scale).astype(np.float32)).astype(mx.bfloat16)
-    wgo = mx.array((rng.standard_normal((c, c)) * scale).astype(np.float32)).astype(mx.bfloat16)
-
-    out = hp.triangle_multiplicative_update(
-        x, direction=direction, mask=mask,
-        norm_in_weight=nw, norm_in_bias=nb, p_in_weight=wpi, g_in_weight=wgi,
-        norm_out_weight=nw, norm_out_bias=nb, p_out_weight=wpo, g_out_weight=wgo,
-        residual=residual, fallback=False,
+    fused_calls = _count_calls(monkeypatch, trimul, "_fused_16bit_trimul")
+    x, weights = _trimul_inputs(
+        np.random.default_rng(83), 65, 64, mx.bfloat16, masked=masked, scale_x=0.5, share_norms=True
     )
-    ref = hp.triangle_multiplicative_update(
-        x, direction=direction, mask=mask,
-        norm_in_weight=nw, norm_in_bias=nb, p_in_weight=wpi, g_in_weight=wgi,
-        norm_out_weight=nw, norm_out_bias=nb, p_out_weight=wpo, g_out_weight=wgo,
-        residual=residual, fallback=True,
-    )
+    kwargs = {"direction": direction, "residual": residual, **weights}
+
+    out = hp.triangle_multiplicative_update(x, **kwargs, fallback=False)
+    ref = hp.triangle_multiplicative_update(x, **kwargs, fallback=True)
     mx.eval(out, ref)
-    assert fused_calls == 1
+    assert fused_calls[0] == 1
     np.testing.assert_allclose(
         np.asarray(out.astype(mx.float32)), np.asarray(ref.astype(mx.float32)), atol=5e-2, rtol=5e-2
     )
-
-    def loss(inp: mx.array, po: mx.array, *, fb: bool) -> mx.array:
-        return mx.sum(
-            hp.triangle_multiplicative_update(
-                inp, direction=direction, mask=mask,
-                norm_in_weight=nw, norm_in_bias=nb, p_in_weight=wpi, g_in_weight=wgi,
-                norm_out_weight=nw, norm_out_bias=nb, p_out_weight=po, g_out_weight=wgo,
-                residual=residual, fallback=fb,
-            ).astype(mx.float32)
-        )
-
-    gm = mx.grad(lambda inp, po: loss(inp, po, fb=False), argnums=(0, 1))(x, wpo)
-    gr = mx.grad(lambda inp, po: loss(inp, po, fb=True), argnums=(0, 1))(x, wpo)
-    mx.eval(*gm, *gr)
-    for a, b_ in zip(gm, gr, strict=True):
-        got = np.asarray(a.astype(mx.float32))
-        want = np.asarray(b_.astype(mx.float32))
-        assert np.max(np.abs(got - want)) <= 2e-2 * max(1.0, float(np.max(np.abs(want))))
+    _check_trimul_vjp(x, kwargs)
 
 
 @pytest.mark.parametrize("c", [384, 512])
@@ -477,66 +456,27 @@ def test_trimul_dynamic_caching_bf16_fused_parity_and_vjp(
 def test_trimul_static_gpu_wide_bf16_steel_parity_and_vjp(
     monkeypatch: pytest.MonkeyPatch, c: int, direction: str, masked: bool, residual: bool
 ) -> None:
-    from highpairformer.kernels.metal._device import apple_gpu_capabilities
-    from highpairformer.mlx import _metal, trimul
-
     monkeypatch.setattr(_metal, "gpu_capabilities", lambda: apple_gpu_capabilities("applegpu_g13s"))
     assert trimul._trimul_backend(mx.bfloat16, 33, c) == "metal_steel_bf16"
 
-    rng = np.random.default_rng(91 + c)
-    n = 33
-    scale = 1.0 / np.sqrt(c)
-    x = mx.array(rng.standard_normal((n, n, c)).astype(np.float32) * 0.5).astype(mx.bfloat16)
-    mask = mx.array((rng.random((n, n)) > 0.2).astype(np.float32)) if masked else None
-    nw = mx.array(rng.uniform(0.8, 1.2, (c,)).astype(np.float32))
-    nb = mx.array(rng.standard_normal((c,)).astype(np.float32) * 0.1)
-    wpi = mx.array((rng.standard_normal((2 * c, c)) * scale).astype(np.float32)).astype(mx.bfloat16)
-    wgi = mx.array((rng.standard_normal((2 * c, c)) * scale).astype(np.float32)).astype(mx.bfloat16)
-    wpo = mx.array((rng.standard_normal((c, c)) * scale).astype(np.float32)).astype(mx.bfloat16)
-    wgo = mx.array((rng.standard_normal((c, c)) * scale).astype(np.float32)).astype(mx.bfloat16)
+    x, weights = _trimul_inputs(
+        np.random.default_rng(91 + c), 33, c, mx.bfloat16, masked=masked, scale_x=0.5, share_norms=True
+    )
+    kwargs = {"direction": direction, "residual": residual, **weights}
 
-    out = hp.triangle_multiplicative_update(
-        x, direction=direction, mask=mask,
-        norm_in_weight=nw, norm_in_bias=nb, p_in_weight=wpi, g_in_weight=wgi,
-        norm_out_weight=nw, norm_out_bias=nb, p_out_weight=wpo, g_out_weight=wgo,
-        residual=residual, fallback=False,
-    )
-    ref = hp.triangle_multiplicative_update(
-        x, direction=direction, mask=mask,
-        norm_in_weight=nw, norm_in_bias=nb, p_in_weight=wpi, g_in_weight=wgi,
-        norm_out_weight=nw, norm_out_bias=nb, p_out_weight=wpo, g_out_weight=wgo,
-        residual=residual, fallback=True,
-    )
+    out = hp.triangle_multiplicative_update(x, **kwargs, fallback=False)
+    ref = hp.triangle_multiplicative_update(x, **kwargs, fallback=True)
     mx.eval(out, ref)
     np.testing.assert_allclose(
         np.asarray(out.astype(mx.float32)), np.asarray(ref.astype(mx.float32)), atol=6e-2, rtol=5e-2
     )
 
     if c == 384 and direction == "outgoing":
-        def loss(inp: mx.array, po: mx.array, *, fb: bool) -> mx.array:
-            return mx.sum(
-                hp.triangle_multiplicative_update(
-                    inp, direction=direction, mask=mask,
-                    norm_in_weight=nw, norm_in_bias=nb, p_in_weight=wpi, g_in_weight=wgi,
-                    norm_out_weight=nw, norm_out_bias=nb, p_out_weight=po, g_out_weight=wgo,
-                    residual=residual, fallback=fb,
-                ).astype(mx.float32)
-            )
-
-        gm = mx.grad(lambda inp, po: loss(inp, po, fb=False), argnums=(0, 1))(x, wpo)
-        gr = mx.grad(lambda inp, po: loss(inp, po, fb=True), argnums=(0, 1))(x, wpo)
-        mx.eval(*gm, *gr)
-        for a, b_ in zip(gm, gr, strict=True):
-            got = np.asarray(a.astype(mx.float32))
-            want = np.asarray(b_.astype(mx.float32))
-            assert np.max(np.abs(got - want)) <= 2e-2 * max(1.0, float(np.max(np.abs(want))))
+        _check_trimul_vjp(x, kwargs)
 
 
 def test_production_trimul_dispatch_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
     """Every production 16-bit pair width must hit a fast Metal path on M1-M5+ (never FP32 metal_pack)."""
-    from highpairformer.kernels.metal._device import apple_gpu_capabilities
-    from highpairformer.mlx import _metal, trimul
-
     widths = (64, 128, 256, 384, 512)
     for arch in ("applegpu_g13s", "applegpu_g14g", "applegpu_g15s", "applegpu_g16s"):
         caps = apple_gpu_capabilities(arch)
@@ -604,8 +544,6 @@ def test_metal_kernels_64bit_element_indexing() -> None:
     """Verify exact GPU reads/writes past the 2**32 element boundary without 32-bit wraparound."""
     import gc
 
-    from highpairformer.mlx import swiglu, trimul
-
     rows, c = (1 << 23) + 16, 512  # 4,294,975,488 elements (> 2^32)
     x = mx.zeros((rows, c), dtype=mx.float16)
     tail = mx.arange(c, dtype=mx.float16) * mx.array(0.01, mx.float16)
@@ -669,15 +607,26 @@ def test_biased_attention_broadcast_batch_and_chunked_fallback(bias_shape: tuple
         np.asarray(out.astype(mx.float32)), np.asarray(ref.astype(mx.float32)), atol=3e-2, rtol=3e-2
     )
 
-    # 5D batch with mixed broadcast/non-broadcast bias prefix: q=(2, 4, 32, 4, 32), bias=(4, 1, 4, 32, 32)
-    q5 = mx.array(rng.standard_normal((2, 4, 3, 16, 4, 32)).astype(np.float32)).astype(mx.float16)
+    # 6D batch with mixed broadcast/non-broadcast bias prefix: q=(2, 4, 3, 16, 4, 32), bias=(4, 1, 4, 16, 16)
+    q6 = mx.array(rng.standard_normal((2, 4, 3, 16, 4, 32)).astype(np.float32)).astype(mx.float16)
     b5 = mx.array(rng.standard_normal((4, 1, 4, 16, 16)).astype(np.float32))
-    o5_m = hp.biased_attention(q5, q5, q5, b5, fallback=False)
-    o5_r = hp.biased_attention(q5, q5, q5, b5, fallback=True)
-    mx.eval(o5_m, o5_r)
+    o6_m = hp.biased_attention(q6, q6, q6, b5, fallback=False)
+    o6_r = hp.biased_attention(q6, q6, q6, b5, fallback=True)
+    mx.eval(o6_m, o6_r)
     np.testing.assert_allclose(
-        np.asarray(o5_m.astype(mx.float32)), np.asarray(o5_r.astype(mx.float32)), atol=2e-2, rtol=2e-2
+        np.asarray(o6_m.astype(mx.float32)), np.asarray(o6_r.astype(mx.float32)), atol=2e-2, rtol=2e-2
     )
+
+    if bias_shape == (1, 4, 32, 32):
+        # > 2^20 logits elements exercises the chunked reference fallback path.
+        qc = mx.array(rng.standard_normal((33, 64, 8, 32)).astype(np.float32)).astype(mx.float16)
+        bc = mx.array(rng.standard_normal((1, 8, 64, 64)).astype(np.float32))
+        oc_m = hp.biased_attention(qc, qc, qc, bc, fallback=False)
+        oc_r = hp.biased_attention(qc, qc, qc, bc, fallback=True)
+        mx.eval(oc_m, oc_r)
+        np.testing.assert_allclose(
+            np.asarray(oc_m.astype(mx.float32)), np.asarray(oc_r.astype(mx.float32)), atol=2e-2, rtol=2e-2
+        )
 
     # VJP with broadcast bias must reduce gradients back to bias.shape cleanly.
     q32, k32, v32 = q.astype(mx.float32), k.astype(mx.float32), v.astype(mx.float32)
@@ -691,15 +640,9 @@ def test_biased_attention_broadcast_batch_and_chunked_fallback(bias_shape: tuple
 @pytest.mark.parametrize("channels", [768, 1024])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 def test_swiglu_wide_channels_and_up_gate_parity(channels: int, dtype: mx.Dtype) -> None:
-    from highpairformer.mlx import swiglu
-
-    rng = np.random.default_rng(131 + channels)
-    rows, hidden = 77, channels * 2
-    x = mx.array(rng.standard_normal((rows, channels)).astype(np.float32) * 0.5).astype(dtype)
-    nw = mx.array(rng.uniform(0.8, 1.2, (channels,)).astype(np.float32))
-    nb = mx.array(rng.standard_normal((channels,)).astype(np.float32) * 0.1)
-    w12 = mx.array((rng.standard_normal((2 * hidden, channels)) * (channels**-0.5)).astype(np.float32)).astype(dtype)
-    w3 = mx.array((rng.standard_normal((channels, hidden)) * (hidden**-0.5)).astype(np.float32)).astype(dtype)
+    x, _, nw, nb, w12, w3 = _swiglu_inputs(
+        np.random.default_rng(131 + channels), 77, channels, channels * 2, dtype, scale_x=0.5
+    )
     mx.eval(x, nw, nb, w12, w3)
 
     out_m = hp.swiglu_transition(x, nw, nb, w12, w3, residual=True, matmul_dtype=dtype, fallback=False)
@@ -723,8 +666,6 @@ def test_swiglu_wide_channels_and_up_gate_parity(channels: int, dtype: mx.Dtype)
 @pytest.mark.parametrize("layout", ["BNHSD", "BNSHD"])
 @pytest.mark.parametrize("masked", [False, True])
 def test_triangle_attention_output_only_parity(layout: str, masked: bool) -> None:
-    from highpairformer.mlx.triattn import _triangle_attention_output_only
-
     rng = np.random.default_rng(141)
     q_shape = (1, 5, 19, 4, 32) if layout == "BNSHD" else (1, 5, 4, 19, 32)
     q = mx.array(rng.standard_normal(q_shape).astype(np.float32)).astype(mx.bfloat16)
@@ -742,31 +683,30 @@ def test_triangle_attention_output_only_parity(layout: str, masked: bool) -> Non
 
 
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16, mx.float32])
-def test_attention_d32_nan_inf_scale_and_unaligned_offset(dtype: mx.Dtype) -> None:
+def test_attention_d32_nan_inf_and_unaligned_offset(dtype: mx.Dtype) -> None:
     rng = np.random.default_rng(151)
+    tol = 4e-2 if dtype == mx.bfloat16 else (2e-2 if dtype == mx.float16 else 1e-4)
 
-    # 1. All-NaN row (both sk=1 tail and sk=32 FullTiles) + +inf bias row must match reference amax/lse.
+    # All-NaN row (sk=1 tail and sk=32 FullTiles) + +inf bias row must match reference amax/lse.
     for sq, sk in ((8, 1), (64, 32)):
         q = mx.array(rng.standard_normal((1, 2, sq, 2, 32)).astype(np.float32) * 0.5).astype(dtype)
         k = mx.array(rng.standard_normal((1, 2, sk, 2, 32)).astype(np.float32) * 0.5).astype(dtype)
         v = mx.array(rng.standard_normal((1, 2, sk, 2, 32)).astype(np.float32) * 0.5).astype(dtype)
         # Odd-offset contiguous bias storage tests alignment safety on FullTiles=True.
-        b_storage = mx.array(rng.standard_normal(1 + 2 * sq * sk).astype(np.float32))
-        bias_np = np.asarray(b_storage[1:]).reshape(1, 1, 2, sq, sk).copy()
+        bias_np = rng.standard_normal((1, 1, 2, sq, sk)).astype(np.float32)
         bias_np[0, 0, 0, 0, :] = np.nan
         bias_np[0, 0, 0, 1, 0] = np.inf
         bias = mx.array(np.concatenate([np.zeros((1,), np.float32), bias_np.ravel()]))[1:].reshape(1, 1, 2, sq, sk)
         mx.eval(q, k, v, bias)
 
         out_m, lse_m, amax_m = hp.triangle_attention(q, k, v, bias, layout="BNSHD", fallback=False)
-        out_r, lse_r, amax_r = hp.triangle_attention(q, k, v, bias, layout="BNSHD", fallback=True)
-        mx.eval(out_m, lse_m, amax_m, out_r, lse_r, amax_r)
+        out_r, _, _ = hp.triangle_attention(q, k, v, bias, layout="BNSHD", fallback=True)
+        mx.eval(out_m, lse_m, amax_m, out_r)
 
         assert np.all(np.isnan(np.asarray(amax_m)[0, :, 0, 0, 0]))
         assert np.all(np.isnan(np.asarray(lse_m)[0, :, 0, 0, 0]))
         assert np.all(np.isposinf(np.asarray(amax_m)[0, :, 0, 1, 0]))
         assert np.all(np.isnan(np.asarray(lse_m)[0, :, 0, 1, 0]))
-        tol = 4e-2 if dtype == mx.bfloat16 else (2e-2 if dtype == mx.float16 else 1e-4)
         np.testing.assert_allclose(
             np.asarray(out_m.astype(mx.float32))[..., 2:, :, :],
             np.asarray(out_r.astype(mx.float32))[..., 2:, :, :],
@@ -774,18 +714,23 @@ def test_attention_d32_nan_inf_scale_and_unaligned_offset(dtype: mx.Dtype) -> No
             rtol=tol,
         )
 
-    # 2. Extreme scales must not overflow/underflow pre-scaled 16-bit Q registers.
-    if dtype in (mx.float16, mx.bfloat16):
-        q = mx.array(rng.standard_normal((1, 2, 16, 2, 32)).astype(np.float32) * 2.0).astype(dtype)
-        k = mx.array(rng.standard_normal((1, 2, 16, 2, 32)).astype(np.float32) * 2.0).astype(dtype)
-        v = mx.array(rng.standard_normal((1, 2, 16, 2, 32)).astype(np.float32) * 0.5).astype(dtype)
-        bias = mx.zeros((1, 1, 2, 16, 16), dtype=mx.float32)
-        for custom_scale in (1.0, 1e-4):
-            om, lm, am = hp.triangle_attention(q, k, v, bias, scale=custom_scale, layout="BNSHD", fallback=False)
-            or_, lr, ar = hp.triangle_attention(q, k, v, bias, scale=custom_scale, layout="BNSHD", fallback=True)
-            mx.eval(om, lm, am, or_, lr, ar)
-            tol = 5e-2 if dtype == mx.bfloat16 else 2e-2
-            np.testing.assert_allclose(
-                np.asarray(om.astype(mx.float32)), np.asarray(or_.astype(mx.float32)), atol=tol, rtol=tol
-            )
-            np.testing.assert_allclose(np.asarray(am), np.asarray(ar), atol=tol, rtol=tol)
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_attention_d32_extreme_scales(dtype: mx.Dtype) -> None:
+    """Extreme scales must not overflow/underflow pre-scaled 16-bit Q registers."""
+    rng = np.random.default_rng(157)
+    q = mx.array(rng.standard_normal((1, 2, 16, 2, 32)).astype(np.float32) * 2.0).astype(dtype)
+    k = mx.array(rng.standard_normal((1, 2, 16, 2, 32)).astype(np.float32) * 2.0).astype(dtype)
+    v = mx.array(rng.standard_normal((1, 2, 16, 2, 32)).astype(np.float32) * 0.5).astype(dtype)
+    bias = mx.zeros((1, 1, 2, 16, 16), dtype=mx.float32)
+    tol = 5e-2 if dtype == mx.bfloat16 else 2e-2
+
+    for custom_scale in (1.0, 1e-4):
+        om, lm, am = hp.triangle_attention(q, k, v, bias, scale=custom_scale, layout="BNSHD", fallback=False)
+        or_, lr, ar = hp.triangle_attention(q, k, v, bias, scale=custom_scale, layout="BNSHD", fallback=True)
+        mx.eval(om, lm, am, or_, lr, ar)
+        np.testing.assert_allclose(
+            np.asarray(om.astype(mx.float32)), np.asarray(or_.astype(mx.float32)), atol=tol, rtol=tol
+        )
+        np.testing.assert_allclose(np.asarray(lm), np.asarray(lr), atol=tol, rtol=tol)
+        np.testing.assert_allclose(np.asarray(am), np.asarray(ar), atol=tol, rtol=tol)

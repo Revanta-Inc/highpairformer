@@ -40,28 +40,24 @@ def is_mlx_array(x: Any) -> bool:
     return arr_type is not None and isinstance(x, arr_type)
 
 
-def to_abstract(tree: Any) -> Any:
-    """Replace any ``mx.array`` leaves in ``tree`` with ``jax.ShapeDtypeStruct`` for JAX tracing/``eval_shape``."""
-    leaves, treedef = jax.tree_util.tree_flatten(tree)
+def _map_mlx_leaves(tree: Any, attr: str) -> Any:
+    leaves, treedef = jax.tree.flatten(tree)
     if not any(is_mlx_array(leaf) for leaf in leaves):
         return tree
     from highpairformer.jax import _mlx
 
-    return jax.tree_util.tree_unflatten(
-        treedef, [_mlx.to_jax_aval(leaf) if is_mlx_array(leaf) else leaf for leaf in leaves]
-    )
+    convert = getattr(_mlx, attr)
+    return jax.tree.unflatten(treedef, [convert(leaf) if is_mlx_array(leaf) else leaf for leaf in leaves])
+
+
+def to_abstract(tree: Any) -> Any:
+    """Replace any ``mx.array`` leaves in ``tree`` with ``jax.ShapeDtypeStruct`` for JAX tracing/``eval_shape``."""
+    return _map_mlx_leaves(tree, "to_jax_aval")
 
 
 def _materialize_jax(tree: Any) -> Any:
     """Convert any ``mx.array`` leaves in ``tree`` to ``jax.Array`` for XLA/CPU fallback."""
-    leaves, treedef = jax.tree_util.tree_flatten(tree)
-    if not any(is_mlx_array(leaf) for leaf in leaves):
-        return tree
-    from highpairformer.jax import _mlx
-
-    return jax.tree_util.tree_unflatten(
-        treedef, [_mlx.mx_to_jax(leaf) if is_mlx_array(leaf) else leaf for leaf in leaves]
-    )
+    return _map_mlx_leaves(tree, "mx_to_jax")
 
 
 def _jax_targets_cpu() -> bool:
@@ -162,7 +158,7 @@ def _static_equal(a: Any, b: Any) -> bool:
         return True
     al, at = jax.tree.flatten(a)
     bl, bt = jax.tree.flatten(b)
-    return at == bt and len(al) == len(bl) and all(_leaf_equal(x, y) for x, y in zip(al, bl, strict=True))
+    return at == bt and all(_leaf_equal(x, y) for x, y in zip(al, bl, strict=True))
 
 
 def _leaf_dtype_key(a: Any) -> Any:
@@ -183,6 +179,30 @@ def _cache_key(static: Any, dyn: Any) -> tuple[Any, ...]:
     return (static_key, dyn_key, bool(jax.config.jax_enable_x64))
 
 
+def _run_cached(
+    cache: dict[tuple[Any, ...], tuple[Any, Callable[..., Any]]],
+    target: Callable[..., Any],
+    combine: Callable[[Any, Any], Any],
+    compile_fn: Callable[[Callable[..., Any]], Callable[..., Any]],
+    dyn: Any,
+    static: Any,
+) -> Any:
+    key = _cache_key(static, dyn)
+    entry = cache.get(key)
+    if entry is not None and _static_equal(entry[0], static):
+        return entry[1](dyn)
+    if len(cache) >= 64:
+        cache.clear()
+
+    def call_flat(dynamic_part: Any) -> Any:
+        c_args, c_kwargs = combine(dynamic_part, static)
+        return target(*c_args, **c_kwargs)
+
+    runner = compile_fn(call_flat)
+    cache[key] = (static, runner)
+    return runner(dyn)
+
+
 def filter_jit(fn: Callable[..., Any] | None = None, *, compiler_options: Any = None) -> Any:
     """Equinox-compatible JIT that runs on the active GPU backend when available."""
     import equinox as eqx
@@ -196,7 +216,7 @@ def filter_jit(fn: Callable[..., Any] | None = None, *, compiler_options: Any = 
             if compiler_options is not None
             else eqx.filter_jit(target)
         )
-        compiled_cache: dict[tuple[Any, ...], tuple[Any, Any]] = {}
+        compiled_cache: dict[tuple[Any, ...], tuple[Any, Callable[..., Any]]] = {}
 
         @functools.wraps(target)
         def wrapped(*args: Any, **kwargs: Any) -> Any:
@@ -205,20 +225,9 @@ def filter_jit(fn: Callable[..., Any] | None = None, *, compiler_options: Any = 
                 args, kwargs = _materialize_jax((args, kwargs))
                 return eqx_jitted(*args, **kwargs)
             dyn, static = eqx.partition((args, kwargs), is_dynamic)
-            key = _cache_key(static, dyn)
-            entry = compiled_cache.get(key)
-            if entry is not None and _static_equal(entry[0], static):
-                return entry[1](dyn)
-            if len(compiled_cache) >= 64:
-                compiled_cache.clear()
-
-            def call_flat(dynamic_part: Any) -> Any:
-                c_args, c_kwargs = eqx.combine(dynamic_part, static)
-                return target(*c_args, **c_kwargs)
-
-            executable = mlx.compile_stage(call_flat, (dyn,))
-            compiled_cache[key] = (static, executable)
-            return executable(dyn)
+            return _run_cached(
+                compiled_cache, target, eqx.combine, lambda fn_: mlx.compile_stage(fn_, (dyn,)), dyn, static
+            )
 
         return wrapped
 
@@ -230,19 +239,19 @@ def _is_array_leaf(x: Any) -> bool:
 
 
 def _partition_arrays(tree: Any) -> tuple[Any, Any]:
-    leaves, treedef = jax.tree_util.tree_flatten(tree)
+    leaves, treedef = jax.tree.flatten(tree)
     dyn_leaves = [leaf if _is_array_leaf(leaf) else None for leaf in leaves]
     static_leaves = [None if _is_array_leaf(leaf) else leaf for leaf in leaves]
-    return jax.tree_util.tree_unflatten(treedef, dyn_leaves), jax.tree_util.tree_unflatten(treedef, static_leaves)
+    return jax.tree.unflatten(treedef, dyn_leaves), jax.tree.unflatten(treedef, static_leaves)
 
 
 def _combine_arrays(dyn: Any, static: Any) -> Any:
-    return jax.tree_util.tree_map(lambda d, s: s if d is None else d, dyn, static, is_leaf=lambda x: x is None)
+    return jax.tree.map(lambda d, s: s if d is None else d, dyn, static, is_leaf=lambda x: x is None)
 
 
 def _dispatch_jit(target: Callable[..., Any]) -> Callable[..., Any]:
     """Pure-JAX JIT that compiles for MLX when active or delegates to ``jax.jit``."""
-    compiled_cache: dict[tuple[Any, ...], tuple[Any, Any]] = {}
+    compiled_cache: dict[tuple[Any, ...], tuple[Any, Callable[..., Any]]] = {}
     fallback_cache: dict[tuple[Any, ...], tuple[Any, Callable[..., Any]]] = {}
 
     @functools.wraps(target)
@@ -252,21 +261,9 @@ def _dispatch_jit(target: Callable[..., Any]) -> Callable[..., Any]:
         use_mlx = mlx is not None and not mlx.is_tracing() and not _has_any_tracer((args, kwargs))
         if not use_mlx:
             dyn = _materialize_jax(dyn)
-        key = _cache_key(static, dyn)
         cache = compiled_cache if use_mlx else fallback_cache
-        entry = cache.get(key)
-        if entry is not None and _static_equal(entry[0], static):
-            return entry[1](dyn)
-        if len(cache) >= 64:
-            cache.clear()
-
-        def call_flat(dynamic_part: Any) -> Any:
-            c_args, c_kwargs = _combine_arrays(dynamic_part, static)
-            return target(*c_args, **c_kwargs)
-
-        runner = mlx.compile_stage(call_flat, (dyn,)) if use_mlx else jax.jit(call_flat)
-        cache[key] = (static, runner)
-        return runner(dyn)
+        compile_fn = (lambda fn_: mlx.compile_stage(fn_, (dyn,))) if use_mlx else jax.jit
+        return _run_cached(cache, target, _combine_arrays, compile_fn, dyn, static)
 
     return wrapped
 

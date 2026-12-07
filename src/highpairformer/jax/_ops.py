@@ -52,6 +52,38 @@ def _linear(x: jax.Array, w: jax.Array, b: jax.Array | None, precision: Any) -> 
     return y if b is None else y + b.astype(jnp.float32)
 
 
+_MLX_FLOAT_DTYPES = (jnp.float16, jnp.bfloat16, jnp.float32)
+
+
+def _mlx_supports_trimul(
+    x: jax.Array, c_h: int, *, c_out: int | None = None, has_bias: bool = False, fast_variance: bool = False
+) -> bool:
+    c_z = int(x.shape[-1])
+    return (
+        not has_bias
+        and not fast_variance
+        and x.ndim == 3
+        and x.shape[0] == x.shape[1]
+        and c_z == c_h
+        and (c_out is None or c_out == c_z)
+        and c_z % 64 == 0
+        and c_z <= 512
+        and jnp.dtype(x.dtype) in _MLX_FLOAT_DTYPES
+    )
+
+
+def _mlx_supports_triattn(
+    dtype: Any, head_dim: int, *, ndim: int = 3, square: bool = True, masked: bool = False, inf: float = 1e9
+) -> bool:
+    return (
+        ndim == 3
+        and square
+        and (not masked or inf == 1e9)
+        and 0 < head_dim <= 128
+        and jnp.dtype(dtype) in _MLX_FLOAT_DTYPES
+    )
+
+
 def supports_trimul(
     x: jax.Array,
     *,
@@ -68,17 +100,8 @@ def supports_trimul(
         if callable(fn):
             return bool(fn(x, c_hidden=c_h, has_bias=has_bias, fast_variance=fast_variance))
         return c_z == c_h and c_z % 32 == 0
-    if _runtime.active_backend() == "mlx":
-        return (
-            not has_bias
-            and not fast_variance
-            and x.ndim == 3
-            and x.shape[0] == x.shape[1]
-            and c_z == c_h
-            and c_z % 64 == 0
-            and c_z <= 512
-            and jnp.dtype(x.dtype) in (jnp.float16, jnp.bfloat16, jnp.float32)
-        )
+    if _runtime._mlx_backend() is not None:
+        return _mlx_supports_trimul(x, c_h, has_bias=has_bias, fast_variance=fast_variance)
     return False
 
 
@@ -96,14 +119,8 @@ def supports_triangle_attention(
     if backend is not None:
         fn = getattr(backend, "supports_triangle_attention", None)
         return True if fn is None else bool(fn(dtype, head_dim))
-    if _runtime.active_backend() == "mlx":
-        return (
-            ndim == 3
-            and square
-            and (not masked or inf == 1e9)
-            and 0 < head_dim <= 128
-            and jnp.dtype(dtype) in (jnp.float16, jnp.bfloat16, jnp.float32)
-        )
+    if _runtime._mlx_backend() is not None:
+        return _mlx_supports_triattn(dtype, head_dim, ndim=ndim, square=square, masked=masked, inf=inf)
     return False
 
 
@@ -115,7 +132,7 @@ def supports_swiglu(dtype: Any, channels: int, w12: jax.Array, w3: jax.Array) ->
         if fn is None or channels > 512:
             return False
         return bool(fn(channels, w12, w3, matmul_dtype=dtype))
-    if _runtime.active_backend() == "mlx":
+    if _runtime._mlx_backend() is not None:
         from highpairformer.jax import _mlx
 
         return _mlx.supports_swiglu(dtype, channels, w12, w3)
@@ -192,14 +209,13 @@ def triangle_multiplicative_update(
         x = jnp.broadcast_to(x, (*batch_dims, n, n, d_in))
         mask = jnp.broadcast_to(mask, (*batch_dims, n, n))
     d_out = next((int(w.shape[0]) for w in (p_out_weight, g_out_weight) if w is not None), d_in)
-    d_hid = (
-        int(p_in_weight.shape[0]) // 2
-        if p_in_weight is not None
-        else (
-            int(g_in_weight.shape[0]) // 2
-            if g_in_weight is not None
-            else (int(norm_out_weight.shape[0]) if norm_out_weight is not None else d_in)
-        )
+    d_hid = next(
+        (
+            int(w.shape[0]) // div
+            for w, div in ((p_in_weight, 2), (g_in_weight, 2), (norm_out_weight, 1))
+            if w is not None
+        ),
+        d_in,
     )
     precision = Precision(int(precision))
     if fallback is not True and not _runtime.is_mlx_tracing():
@@ -245,12 +261,7 @@ def triangle_multiplicative_update(
         fallback is not True
         and _runtime.is_mlx_tracing()
         and precision == Precision.DEFAULT
-        and not has_bias
-        and x.ndim == 3
-        and d_in == d_hid == d_out
-        and d_in % 64 == 0
-        and d_in <= 512
-        and dt in (jnp.bfloat16, jnp.float16, jnp.float32)
+        and _mlx_supports_trimul(x, d_hid, c_out=d_out, has_bias=has_bias)
     ):
         from highpairformer.jax import _mlx
 
@@ -362,12 +373,7 @@ def triangle_attention(
                 fallback=fallback,
             )
 
-    if (
-        fallback is not True
-        and _runtime.is_mlx_tracing()
-        and d <= 128
-        and q.dtype in (jnp.float16, jnp.bfloat16, jnp.float32)
-    ):
+    if fallback is not True and _runtime.is_mlx_tracing() and _mlx_supports_triattn(q.dtype, d):
         from highpairformer.jax import _mlx
 
         return _mlx.mark_triattn(
@@ -438,7 +444,7 @@ def biased_attention(
                     fallback=fallback,
                 )
             if hasattr(backend, "triangle_attention"):
-                size = math.prod(batch) if batch else 1
+                size = math.prod(batch)
                 supports = getattr(backend, "supports_triangle_attention", None)
                 if size > 0 and sq > 0 and (fallback is False or supports is None or supports(q.dtype, d)):
                     q5 = q.reshape(size, 1, sq, h, d)

@@ -210,11 +210,12 @@ def triangle_multiplicative_update(
         raise RuntimeError("cuequivariance_jax is not installed")
     prec = Precision(int(precision))
     has_bias = any(b is not None for b in (p_in_bias, g_in_bias, p_out_bias, g_out_bias))
+    c_z = x.shape[-1] if x.ndim > 0 else 0
     if (
         fallback is not True
         and x.ndim == 3
         and x.shape[0] == x.shape[1]
-        and x.shape[-1] >= 256
+        and c_z >= 256
         and x.dtype in (jnp.bfloat16, jnp.float16)
         and prec == Precision.DEFAULT
         and not has_bias
@@ -222,15 +223,14 @@ def triangle_multiplicative_update(
         and g_in_weight is not None
         and p_out_weight is not None
         and g_out_weight is not None
-        and p_in_weight.shape == (2 * x.shape[-1], x.shape[-1])
-        and g_in_weight.shape == (2 * x.shape[-1], x.shape[-1])
-        and p_out_weight.shape == (x.shape[-1], x.shape[-1])
-        and g_out_weight.shape == (x.shape[-1], x.shape[-1])
+        and p_in_weight.shape == (2 * c_z, c_z)
+        and g_in_weight.shape == (2 * c_z, c_z)
+        and p_out_weight.shape == (c_z, c_z)
+        and g_out_weight.shape == (c_z, c_z)
         and p_in_weight.dtype == g_in_weight.dtype == p_out_weight.dtype == g_out_weight.dtype == x.dtype
         and not _is_differentiating()
         and (lnt := _layer_norm_transpose()) is not None
     ):
-        c_z = x.shape[-1]
         nw_in = jnp.ones((c_z,), x.dtype) if norm_in_weight is None else norm_in_weight
         nb_in = jnp.zeros((c_z,), x.dtype) if norm_in_bias is None else norm_in_bias
         nw_out = jnp.ones((c_z,), x.dtype) if norm_out_weight is None else norm_out_weight
@@ -262,7 +262,7 @@ def triangle_multiplicative_update(
         x,
         direction=direction,
         key=key,
-        mask=None if mask is None else mask.astype(x.dtype),
+        mask=_cast_opt(mask),
         norm_in_weight=_cast_opt(norm_in_weight),
         norm_in_bias=_cast_opt(norm_in_bias),
         p_in_weight=p_in_weight,

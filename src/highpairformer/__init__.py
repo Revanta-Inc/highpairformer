@@ -47,20 +47,7 @@ __all__ = [
 ]
 
 _SUBMODULES = frozenset({"jax", "mlx", "torch"})
-_JAX_EXPORTS = frozenset(
-    {
-        "active_backend",
-        "available",
-        "biased_attention",
-        "filter_jit",
-        "grad",
-        "jit",
-        "swiglu_transition",
-        "triangle_attention",
-        "triangle_multiplicative_update",
-        "value_and_grad",
-    }
-)
+_JAX_EXPORTS = frozenset(__all__) - _SUBMODULES - {"Precision"}
 
 
 def __getattr__(name: str) -> Any:

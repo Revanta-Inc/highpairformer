@@ -69,6 +69,10 @@ def _mlx_gpu_available() -> bool:
         return False
 
 
+def _mlx_on_gpu() -> bool:
+    return _mlx_gpu_available() and mx.default_device() == mx.gpu
+
+
 def available() -> bool:
     """Whether JAX execution should target the Apple GPU via MLX."""
     if os.environ.get("HIGHPAIRFORMER_MLX", "1") == "0":
@@ -302,7 +306,7 @@ def mark_attention(
         _register_attention_handler(name, has_mask=has_mask, scale=float(scale))
 
     if has_mask:
-        return _named_jit(name, lambda qa, ka, va, ba, ma: fallback(qa, ka, va, ba, ma))(q, k, v, bias, mask)
+        return _named_jit(name, fallback)(q, k, v, bias, mask)
     return _named_jit(name, lambda qa, ka, va, ba: fallback(qa, ka, va, ba, None))(q, k, v, bias)
 
 
@@ -348,7 +352,7 @@ def mark_triattn(
         _register_triattn_handler(out_only_name, has_mask=has_mask, scale=float(scale), layout=layout, out_only=True)
 
     if has_mask:
-        return _named_jit(name, lambda qa, ka, va, ba, ma: fallback(qa, ka, va, ba, ma))(q, k, v, bias, mask)
+        return _named_jit(name, fallback)(q, k, v, bias, mask)
     return _named_jit(name, lambda qa, ka, va, ba: fallback(qa, ka, va, ba, None))(q, k, v, bias)
 
 
@@ -378,6 +382,20 @@ def _register_triattn_handler(
 
 _NP_TO_MX: dict[np.dtype, Any] = {}
 _MX_TO_NP: dict[Any, np.dtype] = {}
+_PRNG_BIT_DTYPES: dict[int, Any] = {}
+_SIGNED_TO_UNSIGNED: dict[Any, Any] = {}
+_UNARY_OPS: dict[str, Callable[[Any], Any]] = {}
+_BINARY_OPS: dict[str, Callable[[Any, Any], Any]] = {}
+_REDUCE_OPS: dict[str, Callable[..., Any]] = {}
+_SCATTER_KINDS: dict[str, str] = {
+    "scatter": "set",
+    "scatter-add": "add",
+    "scatter-max": "max",
+    "scatter-min": "min",
+    "scatter-mul": "mul",
+}
+_WRAPPER_PRIMS = ("custom_jvp_call", "custom_vjp_call", "remat2", "eval_jaxpr", "closed_call")
+_HEAVY_CUSTOM_PREFIXES = ("hpf_mlx_trimul_", "hpf_mlx_triattn_", "hpf_mlx_swiglu_")
 if mx is not None:
     _NP_TO_MX = {
         np.dtype(np.bool_): mx.bool_,
@@ -412,6 +430,65 @@ if mx is not None:
     }
     if hasattr(mx, "float64"):
         _MX_TO_NP[mx.float64] = np.dtype(np.float64)
+    _PRNG_BIT_DTYPES = {8: mx.uint8, 16: mx.uint16, 32: mx.uint32, 64: mx.uint64}
+    _SIGNED_TO_UNSIGNED = {mx.int8: mx.uint8, mx.int16: mx.uint16, mx.int32: mx.uint32, mx.int64: mx.uint64}
+    _UNARY_OPS = {
+        "neg": mx.negative,
+        "abs": mx.abs,
+        "exp": mx.exp,
+        "expm1": mx.expm1,
+        "log": mx.log,
+        "log1p": mx.log1p,
+        "sqrt": mx.sqrt,
+        "rsqrt": mx.rsqrt,
+        "square": mx.square,
+        "sin": mx.sin,
+        "cos": mx.cos,
+        "tan": mx.tan,
+        "asin": mx.arcsin,
+        "acos": mx.arccos,
+        "atan": mx.arctan,
+        "asinh": mx.arcsinh,
+        "sinh": mx.sinh,
+        "cosh": mx.cosh,
+        "tanh": mx.tanh,
+        "zeros_like": mx.zeros_like,
+        "logistic": mx.sigmoid,
+        "erf": mx.erf,
+        "erf_inv": mx.erfinv,
+        "floor": mx.floor,
+        "ceil": mx.ceil,
+        "round": mx.round,
+        "sign": mx.sign,
+        "is_finite": mx.isfinite,
+    }
+    _BINARY_OPS = {
+        "add": mx.add,
+        "add_any": mx.add,
+        "sub": mx.subtract,
+        "mul": mx.multiply,
+        "rem": mx.remainder,
+        "pow": mx.power,
+        "max": mx.maximum,
+        "min": mx.minimum,
+        "atan2": mx.arctan2,
+        "eq": mx.equal,
+        "ne": mx.not_equal,
+        "lt": mx.less,
+        "le": mx.less_equal,
+        "gt": mx.greater,
+        "ge": mx.greater_equal,
+        "shift_left": mx.left_shift,
+        "shift_right_arithmetic": mx.right_shift,
+    }
+    _REDUCE_OPS = {
+        "reduce_sum": mx.sum,
+        "reduce_prod": mx.prod,
+        "reduce_max": mx.max,
+        "reduce_min": mx.min,
+        "reduce_or": mx.any,
+        "reduce_and": mx.all,
+    }
 
 # Cache id(jax_array) -> (weakref, mx.array) so model weights transfer once.
 _ARRAY_CACHE: dict[int, tuple[weakref.ref[Any], Any]] = {}
@@ -573,8 +650,8 @@ def _threefry_pair(key: Any, x0: Any, x1: Any) -> tuple[Any, Any]:
     if math.prod(full_shape) == 0:
         empty = mx.zeros(full_shape, dtype=mx.uint32)
         return empty, empty
-    if _mlx_gpu_available() and mx.default_device() == mx.gpu:
-        batch = math.prod(full_shape) if full_shape else 1
+    if _mlx_on_gpu():
+        batch = math.prod(full_shape)
         keys_2d = mx.broadcast_to(key, (*full_shape, 2)).reshape(batch, 2).astype(mx.uint32)
         x0_2d = mx.broadcast_to(x0, full_shape).reshape(batch, 1).astype(mx.uint32)
         x1_2d = mx.broadcast_to(x1, full_shape).reshape(batch, 1).astype(mx.uint32)
@@ -594,11 +671,11 @@ def _threefry_counter_bits(key: Any, shape: tuple[int, ...], *, bit_width: int, 
     """Generate counter-based Threefry2x32 outputs for ``_prng_split`` (bit_width=0) and ``_prng_bits``."""
     count = math.prod(shape)
     lead = key.shape[:-1]
-    batch = math.prod(lead) if lead else 1
+    batch = math.prod(lead)
     out_shape = (*lead, *shape, 2) if bit_width == 0 else (*lead, *shape)
     if count == 0 or batch == 0:
         return mx.zeros(out_shape, dtype=out_dt)
-    if _mlx_gpu_available() and mx.default_device() == mx.gpu:
+    if _mlx_on_gpu():
         keys_2d = key.reshape(batch, 2).astype(mx.uint32)
         grid, tg = _grid_2d(count, batch)
         kernel_shape = (batch, count, 2) if bit_width == 0 else (batch, count)
@@ -640,8 +717,7 @@ def _prng_bits(key: Any, bit_width: int, shape: tuple[int, ...]) -> Any:
     # Matches JAX's default ``threefry_partitionable=True`` (``_raw_bits_to_random_bits``):
     # raw_bits computes (y0, y1) for each element; 64-bit combines (y0 << 32) | y1,
     # while <=32-bit XORs the two streams (y0 ^ y1) and truncates to bit_width.
-    dtype_map = {8: mx.uint8, 16: mx.uint16, 32: mx.uint32, 64: mx.uint64}
-    out_dt = dtype_map.get(bit_width)
+    out_dt = _PRNG_BIT_DTYPES.get(bit_width)
     if out_dt is None:
         raise ValueError(f"unsupported random_bits width: {bit_width}")
     return _threefry_counter_bits(key, shape, bit_width=bit_width, out_dt=out_dt)
@@ -680,7 +756,7 @@ def _dot_general(lhs: Any, rhs: Any, *, dimension_numbers: Any, preferred_elemen
     k_size = math.prod(lhs.shape[i] for i in lhs_c)
     m_size = math.prod(m_shape)
     n_size = math.prod(n_shape)
-    b_size = math.prod(b_shape) if b_shape else 1
+    b_size = math.prod(b_shape)
 
     # Prepare NT / NN layout views once without copying.
     lhs_perm = lhs_b + lhs_free + lhs_c
@@ -708,8 +784,7 @@ def _dot_general(lhs: Any, rhs: Any, *, dimension_numbers: Any, preferred_elemen
         and b_size < (1 << 31)
         and m_size < (1 << 31)
         and n_size < (1 << 29)
-        and _mlx_gpu_available()
-        and mx.default_device() == mx.gpu
+        and _mlx_on_gpu()
     ):
         from highpairformer.mlx import _metal
 
@@ -823,6 +898,24 @@ def _pad(x: Any, pad_value: Any, *, padding_config: Sequence[tuple[int, int, int
     return mx.pad(x, lo_hi, constant_values=pad_value.astype(x.dtype))
 
 
+def _permute_to_target(
+    arr: Any, dst_a: Sequence[int], src_a: Sequence[int], dst_b: Sequence[int], src_b: Sequence[int]
+) -> Any:
+    ndim = len(dst_a) + len(dst_b)
+    perm = [0] * ndim
+    for dst, src in zip(dst_a, src_a, strict=True):
+        perm[dst] = src
+    for dst, src in zip(dst_b, src_b, strict=True):
+        perm[dst] = src
+    return mx.transpose(arr, tuple(perm)) if perm != list(range(ndim)) else arr
+
+
+def _batch_arange(dim_sz: int, idx_dim: int, idx_shape: tuple[int, ...]) -> Any:
+    bshape = [1] * len(idx_shape)
+    bshape[idx_dim] = dim_sz
+    return mx.broadcast_to(mx.arange(dim_sz, dtype=mx.int32).reshape(tuple(bshape)), idx_shape)
+
+
 def _gather(
     operand: Any,
     start_indices: Any,
@@ -843,7 +936,7 @@ def _gather(
         slice_sizes = (*slice_sizes, operand.shape[-1])
         offset_dims = (*offset_dims, len(offset_dims) + max(start_indices.ndim - 1, 0))
 
-    # Fast path: single-axis take (covers embeddings, atom_to_token, window gathers!)
+    # Fast path: single-axis take.
     if (
         not op_batch
         and not idx_batch
@@ -857,66 +950,35 @@ def _gather(
         idx = start_indices[..., 0]
         idx_shape = idx.shape
         out = mx.take(operand, idx.reshape(-1), axis=axis)
-        # out shape: operand[:axis] + (idx.size,) + operand[axis+1:]
-        # Expand idx_shape into axis position
         reshaped = out.reshape(operand.shape[:axis] + idx_shape + operand.shape[axis + 1 :])
-        # Build target axis order matching offset_dims
         n_idx = len(idx_shape)
         out_ndim = len(offset_dims) + n_idx
         batch_out_dims = [d for d in range(out_ndim) if d not in offset_dims]
-        # Current axes in `reshaped`:
-        #   0..axis-1 -> first `axis` offset dims
-        #   axis..axis+n_idx-1 -> batch_out_dims
-        #   axis+n_idx.. -> remaining offset dims
         cur_offset_axes = list(range(axis)) + list(range(axis + n_idx, out_ndim))
-        cur_batch_axes = list(range(axis, axis + n_idx))
-        perm = [0] * out_ndim
-        for dst, src in zip(offset_dims, cur_offset_axes, strict=True):
-            perm[dst] = src
-        for dst, src in zip(batch_out_dims, cur_batch_axes, strict=True):
-            perm[dst] = src
-        if perm != list(range(out_ndim)):
-            reshaped = mx.transpose(reshaped, tuple(perm))
-        return reshaped
+        return _permute_to_target(reshaped, offset_dims, cur_offset_axes, batch_out_dims, range(axis, axis + n_idx))
 
-    # General path: supports multi-axis fancy indexing and batched gathers (e.g. take_along_axis)
+    # General path: multi-axis fancy indexing and batched gathers (e.g. take_along_axis).
     idx_shape = start_indices.shape[:-1]
     n_idx = len(idx_shape)
     out_ndim = len(offset_dims) + n_idx
     batch_out_dims = [d for d in range(out_ndim) if d not in offset_dims]
-    # Verify slice_sizes on indexed dims are 1 (true for all indexing gathers)
     indexed_set = set(start_map) | set(op_batch)
     if all(slice_sizes[d] == (1 if d in indexed_set else operand.shape[d]) for d in range(operand.ndim)):
-        # Build per-operand-dim index arrays broadcast to idx_shape
         indices: list[Any] = [slice(None)] * operand.ndim
         for k, op_dim in enumerate(start_map):
             indices[op_dim] = start_indices[..., k]
         for op_dim, idx_dim in zip(op_batch, idx_batch, strict=True):
-            dim_sz = operand.shape[op_dim]
-            shape_b = [1] * n_idx
-            shape_b[idx_dim] = dim_sz
-            indices[op_dim] = mx.broadcast_to(mx.arange(dim_sz, dtype=mx.int32).reshape(tuple(shape_b)), idx_shape)
-        # Replace non-indexed dims with slice(None) — MLX puts fancy-indexed dims at the front if non-contiguous
+            indices[op_dim] = _batch_arange(operand.shape[op_dim], idx_dim, idx_shape)
+        # Move fancy-indexed axes to the front so MLX places idx_shape at the leading axes.
         fancy_dims = sorted(i for i, ix in enumerate(indices) if not isinstance(ix, slice))
-        # Transpose operand so fancy_dims come first, followed by non_collapsed dims!
         other_dims = [i for i in range(operand.ndim) if i not in fancy_dims]
         if fancy_dims + other_dims != list(range(operand.ndim)):
             operand = mx.transpose(operand, tuple(fancy_dims + other_dims))
-        fancy_idx = tuple(indices[d] for d in fancy_dims)
-        gathered = operand[fancy_idx]  # shape: (*idx_shape, *(operand.shape[d] for d in other_dims))
-        # Advanced indexing removes all indexed axes. XLA retains size-one
-        # slice axes unless they are explicitly collapsed or used for batching.
+        gathered = operand[tuple(indices[d] for d in fancy_dims)]
+        # XLA retains size-one slice axes unless explicitly collapsed or used for batching.
         window = tuple(size for d, size in enumerate(slice_sizes) if d not in collapsed and d not in op_batch)
         gathered = gathered.reshape(idx_shape + window)
-        # Now permute axes to match (batch_out_dims, offset_dims).
-        perm = [0] * out_ndim
-        for dst, src in zip(batch_out_dims, range(n_idx), strict=True):
-            perm[dst] = src
-        for dst, src in zip(offset_dims, range(n_idx, out_ndim), strict=True):
-            perm[dst] = src
-        if perm != list(range(out_ndim)):
-            gathered = mx.transpose(gathered, tuple(perm))
-        return gathered
+        return _permute_to_target(gathered, batch_out_dims, range(n_idx), offset_dims, range(n_idx, out_ndim))
 
     # Windowed gather: broadcast start coordinates over the retained window axes.
     # Use int64 flat indexing so operands with > 2**31 elements never overflow.
@@ -976,16 +1038,10 @@ def _scatter(
         upd_f = mx.transpose(updates, upd_perm) if upd_perm != tuple(range(updates.ndim)) else updates
 
         idx_shape = scatter_indices.shape[:-1]
-        n_idx_dims = len(idx_shape)
         n_flat = math.prod(idx_shape)
         idx_list = [scatter_indices[..., k].reshape(n_flat) for k in range(len(scatter_map))]
         for op_dim, idx_dim in zip(op_batch, idx_batch, strict=True):
-            dim_sz = operand.shape[op_dim]
-            bshape = [1] * n_idx_dims
-            bshape[idx_dim] = dim_sz
-            idx_list.append(
-                mx.broadcast_to(mx.arange(dim_sz, dtype=mx.int32).reshape(tuple(bshape)), idx_shape).reshape(n_flat)
-            )
+            idx_list.append(_batch_arange(operand.shape[op_dim], idx_dim, idx_shape).reshape(n_flat))
         window_shape = tuple(operand.shape[d] for d in window_op_dims)
         upd_flat = upd_f.reshape(n_flat, *window_shape)
         key_idx: Any = idx_list[0] if len(idx_list) == 1 else tuple(idx_list)
@@ -1014,7 +1070,7 @@ def _scatter(
     raise NotImplementedError(f"unsupported scatter: kind={kind}, dnums={dimension_numbers}")
 
 
-def _sort(vals: list[Any], *, dimension: int, is_stable: bool = False, num_keys: int = 1) -> list[Any]:
+def _sort(vals: list[Any], *, dimension: int, num_keys: int = 1) -> list[Any]:
     axis = dimension
     if num_keys == 1:
         if len(vals) == 1:
@@ -1100,8 +1156,8 @@ def _lu(x: Any) -> list[Any]:
     # JAX's lu primitive returns (lu, pivots, permutation) with 0-based int32 pivots/permutation.
     xf = x.astype(mx.float32)
     lu, piv = mx.linalg.lu_factor(xf, stream=mx.cpu)
-    piv_mx = mx.array(np.asarray(piv, dtype=np.int32))
-    return [lu.astype(x.dtype), piv_mx, _lu_pivots_to_permutation(piv_mx, x.shape[-2])]
+    piv_np = np.asarray(piv, dtype=np.int32)
+    return [lu.astype(x.dtype), mx.array(piv_np), _lu_pivots_to_permutation(piv_np, x.shape[-2])]
 
 
 def _triangular_solve(
@@ -1187,7 +1243,7 @@ def _searchsorted(a: Any, v: Any, *, side: str = "left", out_dtype: Any = None) 
     a2 = a_c.reshape(1, n) if lead == 0 else mx.broadcast_to(a_c, (*b_shape, n)).reshape(batch, n)
     v2 = v_c.reshape(1, k) if lead == 0 else mx.broadcast_to(v_c, out_shape).reshape(batch, k)
 
-    if _mlx_gpu_available() and mx.default_device() == mx.gpu:
+    if _mlx_on_gpu():
         grid, tg = _grid_2d(k, batch)
         out = _searchsorted_kernel()(
             inputs=[a2, v2],
@@ -1205,7 +1261,7 @@ def _searchsorted(a: Any, v: Any, *, side: str = "left", out_dtype: Any = None) 
     for _ in range(n.bit_length()):
         mid = mx.right_shift(lo + hi, 1)
         mid_clamped = mx.minimum(mid, n - 1)
-        vals = mx.take_along_axis(a2, mid_clamped, axis=-1) if a2.shape[0] == batch else mx.take(a2[0], mid_clamped)
+        vals = mx.take_along_axis(a2, mid_clamped, axis=-1)
         go_right = mx.logical_not(v2 < vals) if side == "right" else mx.logical_not(v2 <= vals)
         go_right = go_right & (lo < hi)
         lo = mx.where(go_right, mid + 1, lo)
@@ -1255,6 +1311,13 @@ _BUILTIN_JIT_OVERRIDES: dict[str, Callable[..., Any]] = {
 # Core Jaxpr evaluator
 
 
+def _unwrap_subjaxpr(eqn: Any) -> tuple[Jaxpr | None, Sequence[Any]]:
+    sub = eqn.params.get("call_jaxpr") or eqn.params.get("jaxpr")
+    if isinstance(sub, ClosedJaxpr):
+        return sub.jaxpr, sub.consts
+    return sub, ()
+
+
 def _eval_eqn(
     eqn: Any,
     vals: list[Any],
@@ -1267,83 +1330,26 @@ def _eval_eqn(
     name = eqn.primitive.name
     p = eqn.params
 
-    # Unary math
-    if name == "neg":
-        return [mx.negative(vals[0])]
-    if name == "abs":
-        return [mx.abs(vals[0])]
-    if name == "exp":
-        return [mx.exp(vals[0])]
-    if name == "expm1":
-        return [mx.expm1(vals[0])]
-    if name == "log":
-        return [mx.log(vals[0])]
-    if name == "log1p":
-        return [mx.log1p(vals[0])]
-    if name == "sqrt":
-        return [mx.sqrt(vals[0])]
-    if name == "rsqrt":
-        return [mx.rsqrt(vals[0])]
-    if name == "square":
-        return [mx.square(vals[0])]
-    if name == "sin":
-        return [mx.sin(vals[0])]
-    if name == "cos":
-        return [mx.cos(vals[0])]
-    if name == "tan":
-        return [mx.tan(vals[0])]
-    if name == "asin":
-        return [mx.arcsin(vals[0])]
-    if name == "acos":
-        return [mx.arccos(vals[0])]
-    if name == "atan":
-        return [mx.arctan(vals[0])]
-    if name == "asinh":
-        return [mx.arcsinh(vals[0])]
-    if name == "sinh":
-        return [mx.sinh(vals[0])]
-    if name == "cosh":
-        return [mx.cosh(vals[0])]
-    if name == "tanh":
-        return [mx.tanh(vals[0])]
+    if (unary := _UNARY_OPS.get(name)) is not None:
+        return [unary(vals[0])]
+    if (binary := _BINARY_OPS.get(name)) is not None:
+        return [binary(vals[0], vals[1])]
+    if (reduce_op := _REDUCE_OPS.get(name)) is not None:
+        return [reduce_op(vals[0], axis=p["axes"])]
+    if (scatter_kind := _SCATTER_KINDS.get(name)) is not None:
+        return [_scatter(vals[0], vals[1], vals[2], kind=scatter_kind, **p)]
+
     if name == "cbrt":
         return [mx.sign(vals[0]) * mx.power(mx.abs(vals[0]), mx.array(1.0 / 3.0, dtype=vals[0].dtype))]
-    if name == "zeros_like":
-        return [mx.zeros_like(vals[0])]
-    if name == "logistic":
-        return [mx.sigmoid(vals[0])]
     if name in ("bessel_i0e", "bessel_i1e"):
         return [_scaled_bessel_i(vals[0], 0 if name == "bessel_i0e" else 1)]
-    if name == "erf":
-        return [mx.erf(vals[0])]
-    if name == "erf_inv":
-        return [mx.erfinv(vals[0])]
     if name == "erfc":
         return [mx.array(1.0, dtype=vals[0].dtype) - mx.erf(vals[0])]
-    if name == "floor":
-        return [mx.floor(vals[0])]
-    if name == "ceil":
-        return [mx.ceil(vals[0])]
-    if name == "round":
-        return [mx.round(vals[0])]
-    if name == "sign":
-        return [mx.sign(vals[0])]
-    if name == "is_finite":
-        return [mx.isfinite(vals[0])]
     if name == "not":
-        if vals[0].dtype == mx.bool_:
-            return [mx.logical_not(vals[0])]
-        return [mx.bitwise_invert(vals[0])]
-    if name == "copy" or name == "stop_gradient":
+        return [mx.logical_not(vals[0]) if vals[0].dtype == mx.bool_ else mx.bitwise_invert(vals[0])]
+    if name in ("copy", "stop_gradient", "random_wrap", "random_unwrap"):
         return [vals[0]]
 
-    # Binary math & comparisons
-    if name == "add" or name == "add_any":
-        return [mx.add(vals[0], vals[1])]
-    if name == "sub":
-        return [mx.subtract(vals[0], vals[1])]
-    if name == "mul":
-        return [mx.multiply(vals[0], vals[1])]
     if name == "div":
         if mx.issubdtype(vals[0].dtype, mx.signedinteger):
             # XLA integer division truncates toward zero (unlike floor_divide).
@@ -1353,59 +1359,19 @@ def _eval_eqn(
         if mx.issubdtype(vals[0].dtype, mx.unsignedinteger):
             return [mx.floor_divide(vals[0], vals[1])]
         return [mx.divide(vals[0], vals[1])]
-    if name == "rem":
-        return [mx.remainder(vals[0], vals[1])]
-    if name == "pow":
-        return [mx.power(vals[0], vals[1])]
     if name == "integer_pow":
         y = p["y"]
-        if y == 2:
-            return [mx.square(vals[0])]
-        return [mx.power(vals[0], mx.array(y, dtype=vals[0].dtype))]
-    if name == "max":
-        return [mx.maximum(vals[0], vals[1])]
-    if name == "min":
-        return [mx.minimum(vals[0], vals[1])]
-    if name == "atan2":
-        return [mx.arctan2(vals[0], vals[1])]
-    if name == "eq":
-        return [mx.equal(vals[0], vals[1])]
-    if name == "ne":
-        return [mx.not_equal(vals[0], vals[1])]
-    if name == "lt":
-        return [mx.less(vals[0], vals[1])]
-    if name == "le":
-        return [mx.less_equal(vals[0], vals[1])]
-    if name == "gt":
-        return [mx.greater(vals[0], vals[1])]
-    if name == "ge":
-        return [mx.greater_equal(vals[0], vals[1])]
+        return [mx.square(vals[0]) if y == 2 else mx.power(vals[0], mx.array(y, dtype=vals[0].dtype))]
     if name == "and":
-        if vals[0].dtype == mx.bool_:
-            return [mx.logical_and(vals[0], vals[1])]
-        return [mx.bitwise_and(vals[0], vals[1])]
+        return [mx.logical_and(vals[0], vals[1]) if vals[0].dtype == mx.bool_ else mx.bitwise_and(vals[0], vals[1])]
     if name == "or":
-        if vals[0].dtype == mx.bool_:
-            return [mx.logical_or(vals[0], vals[1])]
-        return [mx.bitwise_or(vals[0], vals[1])]
+        return [mx.logical_or(vals[0], vals[1]) if vals[0].dtype == mx.bool_ else mx.bitwise_or(vals[0], vals[1])]
     if name == "xor":
-        if vals[0].dtype == mx.bool_:
-            return [mx.not_equal(vals[0], vals[1])]
-        return [mx.bitwise_xor(vals[0], vals[1])]
-    if name == "shift_left":
-        return [mx.left_shift(vals[0], vals[1])]
+        return [mx.not_equal(vals[0], vals[1]) if vals[0].dtype == mx.bool_ else mx.bitwise_xor(vals[0], vals[1])]
     if name == "shift_right_logical":
-        signed_to_unsigned = {
-            mx.int8: mx.uint8,
-            mx.int16: mx.uint16,
-            mx.int32: mx.uint32,
-            mx.int64: mx.uint64,
-        }
-        udt = signed_to_unsigned.get(vals[0].dtype)
+        udt = _SIGNED_TO_UNSIGNED.get(vals[0].dtype)
         if udt is not None:
             return [mx.right_shift(vals[0].view(udt), vals[1].astype(udt)).view(vals[0].dtype)]
-        return [mx.right_shift(vals[0], vals[1])]
-    if name == "shift_right_arithmetic":
         return [mx.right_shift(vals[0], vals[1])]
     if name == "nextafter":
         return [_nextafter(vals[0], vals[1])]
@@ -1419,7 +1385,6 @@ def _eval_eqn(
             acc = acc * x + c
         return [acc]
 
-    # Selection
     if name == "select_n":
         cond = vals[0]
         if len(vals) == 3:
@@ -1429,14 +1394,12 @@ def _eval_eqn(
             out = mx.where(cond == idx, branch, out)
         return [out]
 
-    # Type casts & bitcasts
     if name == "convert_element_type":
         dt = _to_mx_dtype(p["new_dtype"])
         return [vals[0] if vals[0].dtype == dt else vals[0].astype(dt)]
     if name == "bitcast_convert_type":
         return [vals[0].view(_to_mx_dtype(p["new_dtype"]))]
 
-    # Shape & layout
     if name == "reshape":
         x = vals[0]
         is_key = _is_key_var(eqn.invars[0])
@@ -1463,8 +1426,7 @@ def _eval_eqn(
     if name == "unstack":
         x = vals[0]
         axis = p["axis"]
-        n = x.shape[axis]
-        return [mx.squeeze(part, axis=axis) for part in mx.split(x, n, axis=axis)]
+        return [mx.squeeze(part, axis=axis) for part in mx.split(x, x.shape[axis], axis=axis)]
     if name == "split":
         sizes = p["sizes"]
         axis = p["axis"]
@@ -1513,19 +1475,6 @@ def _eval_eqn(
         bshape[dim] = shape[dim]
         return [mx.broadcast_to(vec.reshape(tuple(bshape)), shape)]
 
-    # Reductions & cumulative
-    if name == "reduce_sum":
-        return [mx.sum(vals[0], axis=p["axes"])]
-    if name == "reduce_prod":
-        return [mx.prod(vals[0], axis=p["axes"])]
-    if name == "reduce_max":
-        return [mx.max(vals[0], axis=p["axes"])]
-    if name == "reduce_min":
-        return [mx.min(vals[0], axis=p["axes"])]
-    if name == "reduce_or":
-        return [mx.any(vals[0], axis=p["axes"])]
-    if name == "reduce_and":
-        return [mx.all(vals[0], axis=p["axes"])]
     if name == "cumsum":
         return [mx.cumsum(vals[0], axis=p["axis"], reverse=p.get("reverse", False))]
     if name == "cumprod":
@@ -1535,7 +1484,7 @@ def _eval_eqn(
     if name == "argmin":
         return [mx.argmin(vals[0], axis=p["axes"][0]).astype(_to_mx_dtype(p["index_dtype"]))]
     if name == "sort":
-        return _sort(vals, dimension=p["dimension"], is_stable=p.get("is_stable", False), num_keys=p.get("num_keys", 1))
+        return _sort(vals, dimension=p["dimension"], num_keys=p.get("num_keys", 1))
     if name == "top_k":
         return _top_k(vals[0], k=p["k"])
     if name == "unvmap_any":
@@ -1543,7 +1492,6 @@ def _eval_eqn(
     if name == "unvmap_max":
         return [vals[0] if vals[0].ndim == 0 else mx.max(vals[0])]
 
-    # Linear algebra
     if name == "dot_general":
         return [_dot_general(vals[0], vals[1], **p)]
     if name == "svd":
@@ -1554,24 +1502,9 @@ def _eval_eqn(
         return [_lu_pivots_to_permutation(vals[0], p["permutation_size"])]
     if name == "triangular_solve":
         return [_triangular_solve(vals[0], vals[1], **p)]
-
-    # Indexing
     if name == "gather":
         return [_gather(vals[0], vals[1], is_key=_is_key_var(eqn.invars[0]), **p)]
-    if name == "scatter":
-        return [_scatter(vals[0], vals[1], vals[2], kind="set", **p)]
-    if name == "scatter-add":
-        return [_scatter(vals[0], vals[1], vals[2], kind="add", **p)]
-    if name == "scatter-max":
-        return [_scatter(vals[0], vals[1], vals[2], kind="max", **p)]
-    if name == "scatter-min":
-        return [_scatter(vals[0], vals[1], vals[2], kind="min", **p)]
-    if name == "scatter-mul":
-        return [_scatter(vals[0], vals[1], vals[2], kind="mul", **p)]
 
-    # PRNG (bit-exact Threefry2x32)
-    if name == "random_wrap" or name == "random_unwrap":
-        return [vals[0]]
     if name == "random_split":
         return [_prng_split(vals[0], p["shape"])]
     if name == "random_fold_in":
@@ -1579,7 +1512,6 @@ def _eval_eqn(
     if name == "random_bits":
         return [_prng_bits(vals[0], p["bit_width"], p["shape"])]
 
-    # Host callbacks (debug.callback, experimental.io_callback, pure_callback)
     if name in ("debug_callback", "io_callback", "pure_callback"):
         cb = p["callback"]
         if name == "pure_callback" or pending is None:
@@ -1588,14 +1520,12 @@ def _eval_eqn(
                 mx.eval(*mx_vals)
             if name != "pure_callback" and not in_compile:
                 mx.synchronize()
-        np_args = [_mx_to_np(v) for v in vals]
-        res = cb(*np_args)
+        res = cb(*(_mx_to_np(v) for v in vals))
         if not eqn.outvars or res is None:
             return []
         res_list = list(res) if isinstance(res, (list, tuple)) and len(res) == len(eqn.outvars) else [res]
         return [_to_mx(r) for r in res_list]
 
-    # Higher-order & nested jaxprs
     if name == "call_hi_primitive":
         prim = p.get("_prim")
         if prim is not None and type(prim).__name__ == "SearchSorted":
@@ -1618,10 +1548,9 @@ def _eval_eqn(
             sub.jaxpr, sub.consts, vals, scan_depth=scan_depth, in_compile=in_compile, cache=cache, pending=pending
         )
 
-    if name in ("custom_jvp_call", "custom_vjp_call", "remat2", "eval_jaxpr", "closed_call"):
-        sub = p.get("call_jaxpr") or p.get("jaxpr")
-        consts = sub.consts if isinstance(sub, ClosedJaxpr) else ()
-        inner = sub.jaxpr if isinstance(sub, ClosedJaxpr) else sub
+    if name in _WRAPPER_PRIMS:
+        inner, consts = _unwrap_subjaxpr(eqn)
+        assert inner is not None
         return _eval_jaxpr(
             inner, consts, vals, scan_depth=scan_depth, in_compile=in_compile, cache=cache, pending=pending
         )
@@ -1747,11 +1676,8 @@ def _subjaxpr_has_prim(jaxpr: Jaxpr, prim_name: str) -> bool:
         n = e.primitive.name
         if n == prim_name:
             return True
-        # JAX may wrap the primal softmax in a custom derivative call.
         if n in ("jit", "custom_jvp_call", "custom_vjp_call"):
-            callee = e.params.get("call_jaxpr") or e.params.get("jaxpr")
-            if isinstance(callee, ClosedJaxpr):
-                callee = callee.jaxpr
+            callee, _ = _unwrap_subjaxpr(e)
             if callee is not None and _subjaxpr_has_prim(callee, prim_name):
                 return True
     return False
@@ -1788,15 +1714,8 @@ def _matches_custom(eqn: Any) -> str | None:
     if len(eqn.invars) != nin or len(eqn.outvars) != nout:
         return None
     # Guard against AD-transposed jit nodes that kept the primal function name:
-    # linear transposes never contain the nonlinear forward primitive (rsqrt/logistic/exp).
+    # linear transposes never contain the nonlinear forward primitive (logistic/exp).
     sub = eqn.params["jaxpr"].jaxpr
-    if jname.startswith("hpf_mlx_ln_"):
-        x_aval = getattr(eqn.invars[0], "aval", None)
-        if x_aval is None or getattr(eqn.outvars[0], "aval", None) != x_aval:
-            return None
-        if any(not _is_channel_vec(getattr(v, "aval", None), x_aval.shape[-1]) for v in eqn.invars[1:]):
-            return None
-        return jname if _subjaxpr_has_prim(sub, "rsqrt") else None
     if jname.startswith("hpf_mlx_trimul_"):
         z_aval = getattr(eqn.invars[0], "aval", None)
         wp_aval = getattr(eqn.invars[-2], "aval", None)
@@ -1843,9 +1762,8 @@ def _jaxpr_has_host_callback(jaxpr: Jaxpr) -> bool:
         name = eqn.primitive.name
         if name in ("debug_callback", "io_callback"):
             return True
-        if name in ("jit", "custom_jvp_call", "custom_vjp_call", "remat2", "eval_jaxpr", "closed_call", "scan"):
-            sub = eqn.params.get("call_jaxpr") or eqn.params.get("jaxpr")
-            inner = sub.jaxpr if isinstance(sub, ClosedJaxpr) else sub
+        if name in ("jit", "scan", *_WRAPPER_PRIMS):
+            inner, _ = _unwrap_subjaxpr(eqn)
             if inner is not None and _jaxpr_has_host_callback(inner):
                 return True
         elif name == "while":
@@ -1874,20 +1792,18 @@ def _register_ln_handler(name: str, *, has_weight: bool, has_bias: bool, out_dty
         rows = math.prod(shape[:-1])
         if rows == 0:
             return mx.zeros(shape, dtype=out_dt)
-        w32 = None if w is None else w.reshape(-1).astype(mx.float32)
-        b32 = None if b is None else b.reshape(-1).astype(mx.float32)
         if x.dtype in (mx.float16, mx.bfloat16) and out_dt in (x.dtype, mx.float32) and c % 32 == 0 and c <= 1024:
             from highpairformer.mlx._normalize import ln_half
 
-            nw = mx.ones((c,), mx.float32) if w32 is None else w32
-            nb = mx.zeros((c,), mx.float32) if b32 is None else b32
+            nw = mx.ones((c,), mx.float32) if w is None else w.reshape(-1).astype(mx.float32)
+            nb = mx.zeros((c,), mx.float32) if b is None else b.reshape(-1).astype(mx.float32)
             return ln_half(x.reshape(rows, c), nw, nb, mx.array([eps], mx.float32), out_dtype=out_dt).reshape(shape)
         if x.dtype in (mx.float16, mx.bfloat16) and out_dt == x.dtype:
-            w_dt = None if w is None else w.astype(x.dtype)
-            b_dt = None if b is None else b.astype(x.dtype)
+            w_dt = None if w is None else w.reshape(-1).astype(x.dtype)
+            b_dt = None if b is None else b.reshape(-1).astype(x.dtype)
             return mx.fast.layer_norm(x, w_dt, b_dt, eps)
-        if x.dtype == mx.float32 and out_dt == mx.float32:
-            return mx.fast.layer_norm(x, w32, b32, eps)
+        w32 = None if w is None else w.reshape(-1).astype(mx.float32)
+        b32 = None if b is None else b.reshape(-1).astype(mx.float32)
         return mx.fast.layer_norm(x.astype(mx.float32), w32, b32, eps).astype(out_dt)
 
     _register_custom(name, handler, nin=1 + int(has_weight) + int(has_bias), nout=1)
@@ -1915,11 +1831,14 @@ def _fuse_layer_norms(
         v: idx for idx, eqn in enumerate(eqns) for v in eqn.outvars if isinstance(v, Var)
     }
 
-    def single_def(v: Any) -> tuple[int, Any] | None:
-        if not isinstance(v, Var) or v in outvar_set or len(uses.get(v, ())) != 1:
+    def get_def(v: Any, expected_uses: int = 1) -> tuple[int, Any] | None:
+        if not isinstance(v, Var) or v in outvar_set or len(uses.get(v, ())) != expected_uses:
             return None
         idx = defs.get(v)
         return None if idx is None else (idx, eqns[idx])
+
+    def is_square(eqn: Any) -> bool:
+        return eqn.primitive.name == "square" or (eqn.primitive.name == "integer_pow" and eqn.params.get("y") == 2)
 
     def single_use(v: Var) -> tuple[int, int, Any] | None:
         if v in outvar_set or len(uses.get(v, ())) != 1:
@@ -1960,12 +1879,6 @@ def _fuse_layer_norms(
     def is_mean_last_axis(var: Any, expected_in: Var, ndim: int, c: int, *, root_uses: int = 1) -> list[int] | None:
         """Check `mean(expected_in, axis=-1, keepdims=True)` in `div(bcast(sum))` or `bcast(div(sum))` form."""
 
-        def get_def(v: Any, max_uses: int = 1) -> tuple[int, Any] | None:
-            if not isinstance(v, Var) or v in outvar_set or len(uses.get(v, ())) != max_uses:
-                return None
-            idx = defs.get(v)
-            return None if idx is None else (idx, eqns[idx])
-
         def unwrap_scale(v: Any, max_uses: int = 1) -> tuple[Any, int] | None:
             hit = get_def(v, max_uses)
             if hit is None:
@@ -2001,7 +1914,7 @@ def _fuse_layer_norms(
             s2 = second(s1[0], 1)
             if s2 is None:
                 continue
-            red = single_def(s2[0])
+            red = get_def(s2[0])
             if red is None:
                 return None
             red_idx, red_eqn = red
@@ -2018,11 +1931,10 @@ def _fuse_layer_norms(
         if rsqrt_eqn.primitive.name != "rsqrt" or rsqrt_idx in skip or rsqrt_idx in overrides:
             continue
         mul_hit = single_use(rsqrt_eqn.outvars[0])
-        add_hit = single_def(rsqrt_eqn.invars[0])
+        add_hit = get_def(rsqrt_eqn.invars[0])
         if mul_hit is None or add_hit is None:
             continue
 
-        # 1. rsqrt(add(var, eps))
         add_eps_idx, add_eps_eqn = add_hit
         if add_eps_eqn.primitive.name != "add":
             continue
@@ -2038,7 +1950,6 @@ def _fuse_layer_norms(
             continue
         var_var, eps_val = eps_pair
 
-        # 2. mul(centered, rsqrt_var) -> centered = sub(x32, mean)
         mul_norm_idx, mul_norm_slot, mul_norm_eqn = mul_hit
         if mul_norm_eqn.primitive.name != "mul":
             continue
@@ -2053,7 +1964,6 @@ def _fuse_layer_norms(
         if channels <= 0:
             continue
 
-        # 3. centered = sub(x32, mean(x32))
         sub_idx = defs.get(centered_var)
         if sub_idx is None or eqns[sub_idx].primitive.name != "sub":
             continue
@@ -2061,7 +1971,6 @@ def _fuse_layer_norms(
         if not isinstance(x32_var, Var):
             continue
 
-        # 4. square(centered) -> mean(square(centered)) == var_var.
         # Support both shared `centered = x - mean` (2 uses) and duplicated
         # `sub(x, mean)` (e.g. `var = mean((x - mean)**2); (x - mean) * rsqrt(...)`).
         extra_sub_idx: int | None = None
@@ -2071,7 +1980,6 @@ def _fuse_layer_norms(
                 continue
             sq_idx = sq_candidates[0]
         elif len(centered_uses) == 1:
-            # Find the sibling `centered2 = sub(x32_var, mean_var)` used by `square`.
             sq_idx = -1
             for u_idx, u_slot in uses.get(x32_var, ()):
                 if u_idx == sub_idx or u_slot != 0:
@@ -2079,16 +1987,11 @@ def _fuse_layer_norms(
                 cand_eqn = eqns[u_idx]
                 if cand_eqn.primitive.name != "sub" or cand_eqn.invars[1] is not mean_var:
                     continue
-                c2_var = cand_eqn.outvars[0]
-                c2_hit = single_use(c2_var)
-                if c2_hit is not None:
-                    c2_eqn = c2_hit[2]
-                    if c2_eqn.primitive.name == "square" or (
-                        c2_eqn.primitive.name == "integer_pow" and c2_eqn.params.get("y") == 2
-                    ):
-                        extra_sub_idx = u_idx
-                        sq_idx = c2_hit[0]
-                        break
+                c2_hit = single_use(cand_eqn.outvars[0])
+                if c2_hit is not None and is_square(c2_hit[2]):
+                    extra_sub_idx = u_idx
+                    sq_idx = c2_hit[0]
+                    break
             if sq_idx < 0:
                 continue
         else:
@@ -2101,10 +2004,7 @@ def _fuse_layer_norms(
             continue
 
         sq_eqn = eqns[sq_idx]
-        if not (
-            sq_eqn.primitive.name == "square"
-            or (sq_eqn.primitive.name == "integer_pow" and sq_eqn.params.get("y") == 2)
-        ):
+        if not is_square(sq_eqn):
             continue
         sq_var = sq_eqn.outvars[0]
         if sq_var in outvar_set or len(uses.get(sq_var, ())) != 1:
@@ -2117,7 +2017,6 @@ def _fuse_layer_norms(
         if extra_sub_idx is not None:
             matched_idxs.append(extra_sub_idx)
 
-        # 5. Optional input cast x -> f32
         x_orig: Var = x32_var
         expected_x32_uses = 3 if extra_sub_idx is not None else 2
         if (
@@ -2134,7 +2033,6 @@ def _fuse_layer_norms(
                 x_orig = cast_in_eqn.invars[0]
                 matched_idxs.append(cast_in_idx)
 
-        # 6. Optional weight mul, bias add, and output cast
         cur_var = mul_norm_eqn.outvars[0]
         end_idx = mul_norm_idx
         w_var: Var | None = None
@@ -2353,9 +2251,8 @@ def _infer_var_cast_target(jaxpr: Jaxpr, var: Var, depth: int = 0) -> Any | None
                 ):
                     sub = eqn.params["jaxpr"].jaxpr
                     dt = _infer_var_cast_target(sub, sub.invars[slot], depth + 1)
-            elif pname in ("custom_jvp_call", "custom_vjp_call", "remat2", "eval_jaxpr", "closed_call"):
-                sub = eqn.params.get("call_jaxpr") or eqn.params.get("jaxpr")
-                inner = sub.jaxpr if isinstance(sub, ClosedJaxpr) else sub
+            elif pname in _WRAPPER_PRIMS:
+                inner, _ = _unwrap_subjaxpr(eqn)
                 if inner is None:
                     return None
                 dt = _infer_var_cast_target(inner, inner.invars[slot], depth + 1)
@@ -2455,9 +2352,8 @@ def _compilable_scan_cost(jaxpr: Jaxpr) -> int | None:
             if inner_cost is None:
                 return None
             cost += inner_cost
-        elif name in ("custom_jvp_call", "custom_vjp_call", "remat2", "eval_jaxpr", "closed_call"):
-            sub = eqn.params.get("call_jaxpr") or eqn.params.get("jaxpr")
-            inner = sub.jaxpr if isinstance(sub, ClosedJaxpr) else sub
+        elif name in _WRAPPER_PRIMS:
+            inner, _ = _unwrap_subjaxpr(eqn)
             if inner is None:
                 return None
             inner_cost = _compilable_scan_cost(inner)
@@ -2503,26 +2399,35 @@ def _eval_scan(
             )
     else:
         body_key = id(jaxpr)
-        step_fn = cache.compiled_bodies.get(body_key) if cache is not None else None  # type: ignore[assignment]
-        if step_fn is None:
-            can_compile = _compilable_scan_cost(jaxpr) is not None
+        cached = cache.compiled_bodies.get(body_key) if cache is not None else None
+        if cached is not None:
+            step_fn = cached
+        elif _compilable_scan_cost(jaxpr) is not None:
 
-            def raw_step(*step_args: Any) -> tuple[Any, ...]:
+            def compiled_step(*step_args: Any) -> tuple[Any, ...]:
+                return tuple(
+                    _eval_jaxpr(
+                        jaxpr, consts_sub, list(step_args), scan_depth=scan_depth + 1, in_compile=True, cache=cache
+                    )
+                )
+
+            step_fn = mx.compile(compiled_step)
+            if cache is not None:
+                cache.compiled_bodies[body_key] = step_fn
+        else:
+
+            def step_fn(*step_args: Any) -> tuple[Any, ...]:
                 return tuple(
                     _eval_jaxpr(
                         jaxpr,
                         consts_sub,
                         list(step_args),
                         scan_depth=scan_depth + 1,
-                        in_compile=can_compile,
+                        in_compile=False,
                         cache=cache,
                         pending=pending,
                     )
                 )
-
-            step_fn = mx.compile(raw_step) if can_compile else raw_step
-            if cache is not None:
-                cache.compiled_bodies[body_key] = step_fn
 
     indices = range(length - 1, -1, -1) if reverse else range(length)
     ys_lists: list[list[Any]] | None = None
@@ -2623,7 +2528,7 @@ def _eval_jaxpr(
                 )
             else:
                 out_vals = list(result) if isinstance(result, tuple) else [result]
-                heavy_custom = handler_name.startswith(("hpf_mlx_trimul_", "hpf_mlx_triattn_", "hpf_mlx_swiglu_"))
+                heavy_custom = handler_name.startswith(_HEAVY_CUSTOM_PREFIXES)
         else:
             in_atoms = eqn.invars
             out_vars = eqn.outvars
@@ -2639,11 +2544,8 @@ def _eval_jaxpr(
             out_vals = _eval_eqn(
                 eqn, in_vals, scan_depth=scan_depth, in_compile=in_compile, cache=cache, pending=active_pending
             )
-            if eqn.primitive.name == "jit":
-                jname = _matches_custom(eqn)
-                heavy_custom = jname is not None and jname.startswith(
-                    ("hpf_mlx_trimul_", "hpf_mlx_triattn_", "hpf_mlx_swiglu_")
-                )
+            if eqn.primitive.name == "jit" and eqn.params.get("name", "").startswith(_HEAVY_CUSTOM_PREFIXES):
+                heavy_custom = _matches_custom(eqn) is not None
         if idx in release_after:
             for dead in release_after[idx]:
                 env.pop(dead, None)
@@ -2675,13 +2577,11 @@ class MlxStageExecutable:
     def __init__(
         self,
         closed_jaxpr: ClosedJaxpr,
-        in_tree: Any,
         out_tree: Any,
         out_avals: tuple[Any, ...],
         out_info: Any,
     ) -> None:
         self._closed = closed_jaxpr
-        self._in_tree = in_tree
         self._out_tree = out_tree
         self._out_avals = out_avals
         self.out_info = out_info
@@ -2698,7 +2598,7 @@ class MlxStageExecutable:
                 want = _to_mx_dtype(aval_dtype)
                 if arr.dtype != want:
                     f64 = getattr(mx, "float64", None)
-                    if f64 is not None and (arr.dtype == f64 or want == f64):
+                    if f64 is not None and arr.dtype == f64:
                         with mx.stream(mx.cpu):
                             arr = arr.astype(want)
                     else:
@@ -2724,4 +2624,4 @@ def compile_stage(fn: Callable[..., Any], stage_args: tuple[Any, ...]) -> MlxSta
     with tracing():
         closed, out_struct = jax.make_jaxpr(flat_fn, return_shape=True)(*avals)
     out_avals, out_tree = jax.tree.flatten(out_struct)
-    return MlxStageExecutable(closed, in_tree, out_tree, tuple(out_avals), out_struct)
+    return MlxStageExecutable(closed, out_tree, tuple(out_avals), out_struct)

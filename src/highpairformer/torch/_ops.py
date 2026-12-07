@@ -146,6 +146,10 @@ def _triattn_reference(
     return out, lse, amax
 
 
+def _needs_grad(tensors: tuple[torch.Tensor | None, ...]) -> bool:
+    return torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in tensors)
+
+
 class _TriangleAttentionFn(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -163,7 +167,6 @@ class _TriangleAttentionFn(torch.autograd.Function):
         ctx.save_for_backward(q, k, v, bias, keep if has_mask else None)
         ctx.scale = scale
         ctx.sequence_major = sequence_major
-        ctx.has_mask = has_mask
         ctx.stats = stats
         return _mps.mps_attention_forward(
             q, k, v, bias, keep, scale, sequence_major=sequence_major, has_mask=has_mask, stats=stats
@@ -171,22 +174,11 @@ class _TriangleAttentionFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, *grad_outputs: torch.Tensor | None) -> tuple[torch.Tensor | None, ...]:
-        saved = ctx.saved_tensors
-        needs = ctx.needs_input_grad[:5]
-
-        def ref(
-            qa: torch.Tensor,
-            ka: torch.Tensor,
-            va: torch.Tensor,
-            ba: torch.Tensor,
-            ma: torch.Tensor | None,
-        ) -> tuple[torch.Tensor, ...]:
-            out, lse, amax = _triattn_reference(
-                qa, ka, va, ba, ma, scale=ctx.scale, sequence_major=ctx.sequence_major
-            )
+        def ref(*xs: Any) -> tuple[torch.Tensor, ...]:
+            out, lse, amax = _triattn_reference(*xs, scale=ctx.scale, sequence_major=ctx.sequence_major)
             return (out, lse, amax) if ctx.stats else (out,)
 
-        grads = _recompute_backward(ref, saved, needs, grad_outputs)
+        grads = _recompute_backward(ref, ctx.saved_tensors, ctx.needs_input_grad[:5], grad_outputs)
         return (*grads, None, None, None, None)
 
 
@@ -258,8 +250,7 @@ def triangle_attention(
         reason = "Metal attention requires nonempty float32, float16 or bfloat16 inputs with head width at most 128"
 
     if _use_mps((q, k, v, bias_b, keep), fallback, reason):
-        needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v, bias_b))
-        if needs_grad:
+        if _needs_grad((q, k, v, bias_b)):
             res = _TriangleAttentionFn.apply(q, k, v, bias_b, keep, scale_f, sequence_major, has_mask, return_aux)
             assert isinstance(res, tuple)
         else:
@@ -297,7 +288,7 @@ def biased_attention(
     sk = k.shape[-3]
     if k.shape[:-3] != batch or k.shape[-2:] != (heads, width) or not sk or not width:
         raise ValueError("inputs must share their batch, heads and positive width, with at least one key")
-    size = math.prod(batch) if batch else 1
+    size = math.prod(batch)
     q5 = q.reshape(size, 1, sq, heads, width)
     k5 = k.to(dtype=q.dtype).reshape(size, 1, sk, heads, width)
     v5 = v.to(dtype=q.dtype).reshape(size, 1, sk, heads, width)
@@ -395,28 +386,13 @@ class _FusedTrimulFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, *grad_outputs: Any) -> tuple[torch.Tensor | None, ...]:
-        saved = ctx.saved_tensors
-        needs = ctx.needs_input_grad[:10]
         direction = "outgoing" if ctx.outgoing else "incoming"
-
-        def ref(
-            xa: torch.Tensor,
-            ma: torch.Tensor | None,
-            nwi: torch.Tensor,
-            nbi: torch.Tensor,
-            wpi: torch.Tensor,
-            wgi: torch.Tensor,
-            nwo: torch.Tensor,
-            nbo: torch.Tensor,
-            wpo: torch.Tensor,
-            wgo: torch.Tensor,
-        ) -> torch.Tensor:
-            return _trimul_reference(
-                xa, ma, nwi, nbi, wpi, wgi, nwo, nbo, wpo, wgo,
-                direction=direction, eps=ctx.eps, residual=ctx.residual,
-            )
-
-        grads = _recompute_backward(ref, saved, needs, (grad_outputs[0],))
+        grads = _recompute_backward(
+            lambda *xs: _trimul_reference(*xs, direction=direction, eps=ctx.eps, residual=ctx.residual),
+            ctx.saved_tensors,
+            ctx.needs_input_grad[:10],
+            (grad_outputs[0],),
+        )
         return (*grads, None, None, None)
 
 
@@ -458,14 +434,9 @@ def triangle_multiplicative_update(
         mask = mask.expand(*batch, n, n)
 
     d_out = next((w.shape[0] for w in (p_out_weight, g_out_weight) if w is not None), d_in)
-    d_hid = (
-        p_in_weight.shape[0] // 2
-        if p_in_weight is not None
-        else (
-            g_in_weight.shape[0] // 2
-            if g_in_weight is not None
-            else (norm_out_weight.shape[0] if norm_out_weight is not None else d_in)
-        )
+    d_hid = next(
+        (w.shape[0] // div for w, div in ((p_in_weight, 2), (g_in_weight, 2), (norm_out_weight, 1)) if w is not None),
+        d_in,
     )
     dev, dtype = x.device, x.dtype
     wp_in = p_in_weight if p_in_weight is not None else _lecun_normal((2 * d_hid, d_in), dev, dtype)
@@ -496,7 +467,7 @@ def triangle_multiplicative_update(
     if (
         x.numel() == 0
         or dtype != torch.float16
-        or (math.prod(batch) if batch else 1) != 1
+        or math.prod(batch) != 1
         or d_in != d_hid
         or d_out != d_in
         or d_in % 64 != 0
@@ -518,8 +489,7 @@ def triangle_multiplicative_update(
         x3 = x.reshape(n, n, d_in)
         m2 = None if mask is None else mask.reshape(n, n)
         tensors = (x3, m2, nw_in, nb_in, wp_in, wg_in, nw_out, nb_out, wp_out, wg_out)
-        needs_grad = torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in tensors)
-        if needs_grad:
+        if _needs_grad(tensors):
             out = _FusedTrimulFn.apply(*tensors, float(eps), direction == "outgoing", residual)
         else:
             out = _mps.mps_fused_fp16_trimul_forward(
@@ -575,22 +545,14 @@ class _FusedSwigluFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, *grad_outputs: Any) -> tuple[torch.Tensor | None, ...]:
-        saved = ctx.saved_tensors
-        needs = ctx.needs_input_grad[:6]
-
-        def ref(
-            xa: torch.Tensor,
-            ua: torch.Tensor | None,
-            nwa: torch.Tensor,
-            nba: torch.Tensor,
-            m12: torch.Tensor,
-            m3: torch.Tensor,
-        ) -> torch.Tensor:
-            return _swiglu_reference(
-                xa, ua, nwa, nba, m12, m3, eps=ctx.eps, residual=ctx.residual, matmul_dtype=torch.float16
-            ).to(torch.float16)
-
-        grads = _recompute_backward(ref, saved, needs, (grad_outputs[0],))
+        grads = _recompute_backward(
+            lambda *xs: _swiglu_reference(
+                *xs, eps=ctx.eps, residual=ctx.residual, matmul_dtype=torch.float16
+            ).to(torch.float16),
+            ctx.saved_tensors,
+            ctx.needs_input_grad[:6],
+            (grad_outputs[0],),
+        )
         return (*grads, None, None)
 
 
@@ -622,7 +584,7 @@ def swiglu_transition(
     comp = x.dtype if matmul_dtype is None else matmul_dtype
     stream_dtype = x.dtype if update is None else torch.promote_types(x.dtype, update.dtype)
     shape = x.shape
-    rows = math.prod(shape[:-1]) if len(shape) > 1 else 1
+    rows = math.prod(shape[:-1])
     fused_tiles = ((rows + 63) // 64) * (channels // 64)
 
     reason = None
@@ -643,8 +605,7 @@ def swiglu_transition(
         u2d = None if update is None else update.reshape(rows, channels)
         fuse_res = residual and stream_dtype == torch.float16
         tensors = (x2d, u2d, norm_weight, norm_bias, w12, w3)
-        needs_grad = torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in tensors)
-        if needs_grad:
+        if _needs_grad(tensors):
             out_h = _FusedSwigluFn.apply(*tensors, float(eps), fuse_res)
         else:
             out_h = _mps.mps_fused_fp16_swiglu_forward(*tensors, float(eps), residual=fuse_res)

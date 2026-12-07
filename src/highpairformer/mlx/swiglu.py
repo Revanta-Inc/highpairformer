@@ -1,24 +1,15 @@
 """SwiGLU transitions with fused Metal FP16 and generic normalization/gate kernels."""
 
 from collections.abc import Callable
-from functools import cache
+from functools import cache, partial
 from math import prod
-from typing import cast
 
 import mlx.core as mx
 
-from highpairformer.kernels.metal._shaders import (
-    GEMM_RESIDUAL_FP16,
-    SWIGLU_UP_GATE_FP16,
-)
-from highpairformer.kernels.metal._shaders import (
-    SWIGLU_GATE as _GATE,
-)
+from highpairformer.kernels.metal._shaders import GEMM_RESIDUAL_FP16, SWIGLU_GATE, SWIGLU_UP_GATE_FP16
 from highpairformer.mlx import _metal
-from highpairformer.mlx._metal import use_metal, with_transforms
-from highpairformer.mlx._normalize import _ln_half_kernel, ln_half, normalize
-
-_SIMD_HEADER = "#include <metal_simdgroup_matrix>\n"
+from highpairformer.mlx._metal import SIMD_HEADER, metal_kernel, use_metal, with_transforms
+from highpairformer.mlx._normalize import _layer_norm_f32, ln_half, normalize
 
 
 def _gate_reference(ab: mx.array) -> mx.array:
@@ -28,14 +19,11 @@ def _gate_reference(ab: mx.array) -> mx.array:
 
 @cache
 def _gate() -> Callable:
-    kernel = cast(
-        Callable,
-        mx.fast.metal_kernel(
-            name="hpf_swiglu_gate",
-            input_names=["ab"],
-            output_names=["out"],
-            source=_GATE,
-        ),
+    kernel = metal_kernel(
+        name="hpf_swiglu_gate",
+        input_names=["ab"],
+        output_names=["out"],
+        source=SWIGLU_GATE,
     )
 
     def metal(ab: mx.array) -> mx.array:
@@ -57,30 +45,37 @@ def _gate() -> Callable:
 
 @cache
 def _swiglu_up_gate_fp16_kernel() -> Callable:
-    return cast(
-        Callable,
-        mx.fast.metal_kernel(
-            name="hpf_swiglu_up_gate_fp16",
-            input_names=["X", "W12"],
-            output_names=["G"],
-            header=_SIMD_HEADER,
-            source=SWIGLU_UP_GATE_FP16,
-        ),
+    return metal_kernel(
+        name="hpf_swiglu_up_gate_fp16",
+        input_names=["X", "W12"],
+        output_names=["G"],
+        header=SIMD_HEADER,
+        source=SWIGLU_UP_GATE_FP16,
     )
 
 
 @cache
 def _gemm_residual_fp16_kernel() -> Callable:
-    return cast(
-        Callable,
-        mx.fast.metal_kernel(
-            name="hpf_gemm_residual_fp16",
-            input_names=["G", "W", "X_res", "U_res"],
-            output_names=["Out"],
-            header=_SIMD_HEADER,
-            source=GEMM_RESIDUAL_FP16,
-        ),
+    return metal_kernel(
+        name="hpf_gemm_residual_fp16",
+        input_names=["G", "W", "X_res", "U_res"],
+        output_names=["Out"],
+        header=SIMD_HEADER,
+        source=GEMM_RESIDUAL_FP16,
     )
+
+
+def _run_up_gate_16bit(x: mx.array, w12: mx.array, dtype: mx.Dtype, native_tile: bool) -> mx.array:
+    rows, channels = x.shape
+    hidden = w12.shape[0] // 2
+    return _swiglu_up_gate_fp16_kernel()(
+        inputs=[x, w12],
+        template=[("T", dtype), ("NativeTile", native_tile), ("K_DIM", channels), ("H_DIM", hidden)],
+        grid=(128 * (hidden // 32), (rows + 63) // 64, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(rows, hidden)],
+        output_dtypes=[dtype],
+    )[0]
 
 
 def _fused_fp16_reference(
@@ -96,11 +91,7 @@ def _fused_fp16_reference(
     residual: bool,
 ) -> mx.array:
     stream = x + update if has_update else x
-    xf = stream.astype(mx.float32)
-    centered = xf - xf.mean(axis=-1, keepdims=True)
-    normalized = (centered * mx.rsqrt(mx.square(centered).mean(axis=-1, keepdims=True) + eps) * nw + nb).astype(
-        mx.float16
-    )
+    normalized = _layer_norm_f32(stream, nw, nb, eps).astype(mx.float16)
     a, b = mx.split(normalized @ w12.T, 2, axis=-1)
     out = ((a * mx.sigmoid(a)) * b) @ w3.T
     return stream + out if residual else out
@@ -119,22 +110,8 @@ def _fused_fp16_swiglu(has_update: bool, residual: bool) -> Callable:
     ) -> mx.array:
         rows, channels = x.shape
         hidden = w3.shape[1]
-        xn = _ln_half_kernel()(
-            inputs=[x, update, nw, nb, eps],
-            template=[("T", mx.float16), ("O", mx.float16), ("C", channels), ("HasUpdate", has_update)],
-            grid=(128, (rows + 3) // 4, 1),
-            threadgroup=(128, 1, 1),
-            output_shapes=[(rows, channels)],
-            output_dtypes=[mx.float16],
-        )[0]
-        gated = _swiglu_up_gate_fp16_kernel()(
-            inputs=[xn, w12],
-            template=[("T", mx.float16), ("NativeTile", True), ("K_DIM", channels), ("H_DIM", hidden)],
-            grid=(128 * (hidden // 32), (rows + 63) // 64, 1),
-            threadgroup=(128, 1, 1),
-            output_shapes=[(rows, hidden)],
-            output_dtypes=[mx.float16],
-        )[0]
+        xn = ln_half(x, nw, nb, eps, update=update if has_update else None, out_dtype=mx.float16)
+        gated = _run_up_gate_16bit(xn, w12, mx.float16, native_tile=True)
         dummy = mx.zeros((1,), dtype=mx.float16)
         return _gemm_residual_fp16_kernel()(
             inputs=[gated, w3, x if residual else dummy, update if (residual and has_update) else dummy],
@@ -150,33 +127,13 @@ def _fused_fp16_swiglu(has_update: bool, residual: bool) -> Callable:
             output_dtypes=[mx.float16],
         )[0]
 
-    def ref(
-        x: mx.array,
-        update: mx.array,
-        nw: mx.array,
-        nb: mx.array,
-        eps: mx.array,
-        w12: mx.array,
-        w3: mx.array,
-    ) -> mx.array:
-        return _fused_fp16_reference(x, update, nw, nb, eps, w12, w3, has_update=has_update, residual=residual)
-
-    return with_transforms(metal, ref)
+    return with_transforms(metal, partial(_fused_fp16_reference, has_update=has_update, residual=residual))
 
 
 @cache
 def _up_gate_16bit(dtype: mx.Dtype, native_tile: bool) -> Callable:
     def metal(x: mx.array, w12: mx.array) -> mx.array:
-        rows, channels = x.shape
-        hidden = w12.shape[0] // 2
-        return _swiglu_up_gate_fp16_kernel()(
-            inputs=[x, w12],
-            template=[("T", dtype), ("NativeTile", native_tile), ("K_DIM", channels), ("H_DIM", hidden)],
-            grid=(128 * (hidden // 32), (rows + 63) // 64, 1),
-            threadgroup=(128, 1, 1),
-            output_shapes=[(rows, hidden)],
-            output_dtypes=[dtype],
-        )[0]
+        return _run_up_gate_16bit(x, w12, dtype, native_tile)
 
     def reference(x: mx.array, w12: mx.array) -> mx.array:
         return _gate_reference(x @ w12.T)
@@ -262,18 +219,16 @@ def swiglu_transition(
             if fuse_res:
                 return out_h.reshape(shape)
             return (_residual(x, out_h, update) if residual else out_h).reshape(shape)
-        if stream_dtype == comp and comp in (mx.float16, mx.bfloat16) and channels % 32 == 0 and channels <= 1024:
+        if stream_dtype == comp and comp in (mx.float16, mx.bfloat16) and channels % 32 == 0:
             normalized = ln_half(x, norm_weight, norm_bias, mx.array([eps], mx.float32), update=update)
         else:
             norm = normalize(False, out_dtype=comp)
             args = (x.reshape(1, rows, channels), norm_weight, norm_bias, mx.array(eps, mx.float32))
             normalized = norm(*args) if update is None else norm(*args, update.reshape(1, rows, channels))
-        gate = _gate()
     else:
         stream = x if update is None else x + update
         normalized = mx.fast.layer_norm(stream.astype(mx.float32), norm_weight, norm_bias, eps)
         normalized = normalized.astype(stream_dtype).astype(comp)
-        gate = _gate_reference
     norm_2d = normalized.reshape(rows, channels)
     w12_c = w12.astype(comp)
     w3_c = w3.astype(comp)
@@ -289,6 +244,7 @@ def swiglu_transition(
         native_tile = comp == mx.float16 or _metal.gpu_capabilities().dynamic_caching
         gated = _up_gate_16bit(comp, native_tile)(norm_2d, w12_c)
     else:
+        gate = _gate() if metal else _gate_reference
         gated = gate(norm_2d @ w12_c.T)
     if residual and update is None and stream_dtype == comp:
         return mx.addmm(x, gated, w3_c.T).reshape(shape)
