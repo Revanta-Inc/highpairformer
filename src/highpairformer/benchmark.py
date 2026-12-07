@@ -1319,9 +1319,11 @@ def build_payload(
         "python_version": platform.python_version(),
     }
     if config.get("compare_attention_backends") or config.get("compare_query_tiles"):
-        from highpairformer.kernels.metal._shaders import ATTENTION
+        from highpairformer.kernels.metal._shaders import ATTENTION, ATTENTION_D32_16Q, ATTENTION_D32_16Q_HEADER
 
-        hashes = {"simd": hashlib.sha256(ATTENTION.encode()).hexdigest()}
+        hashes = {
+            "simd": hashlib.sha256((ATTENTION + ATTENTION_D32_16Q_HEADER + ATTENTION_D32_16Q).encode()).hexdigest()
+        }
         if config.get("compare_attention_backends"):
             from highpairformer.mlx import _tensorops
 

@@ -159,8 +159,13 @@ def _fused_16bit_trimul_ref(
     n, _, c = x.shape
     rows = n * n
     dtype = x.dtype
-    eps_val = float(cast(float, eps.item()))
-    xn = mx.fast.layer_norm(x.astype(mx.float32), nw_in, nb_in, eps_val).astype(dtype)
+
+    def _ln_ref(arr: mx.array, nw: mx.array, nb: mx.array) -> mx.array:
+        xf = arr.astype(mx.float32)
+        centered = xf - xf.mean(axis=-1, keepdims=True)
+        return (centered * mx.rsqrt(mx.square(centered).mean(axis=-1, keepdims=True) + eps) * nw + nb).astype(dtype)
+
+    xn = _ln_ref(x, nw_in, nb_in)
     p = xn @ wp_in.T
     g = mx.sigmoid(xn @ wg_in.T)
     ab = p * g
@@ -169,7 +174,7 @@ def _fused_16bit_trimul_ref(
     ab = ab.reshape(rows, 2 * c).T.reshape(2 * c, n, n)
     a, b = mx.split(ab, 2, axis=0)
     mixed = (a @ b.swapaxes(-1, -2)) if outgoing else (a.swapaxes(-1, -2) @ b)
-    mn = mx.fast.layer_norm(mixed.reshape(c, rows).T.astype(mx.float32), nw_out, nb_out, eps_val).astype(dtype)
+    mn = _ln_ref(mixed.reshape(c, rows).T, nw_out, nb_out)
     out = ((mn @ wp_out.T) * mx.sigmoid(xn.reshape(rows, c) @ wg_out.T)).reshape(n, n, c)
     return x + out if residual else out
 
