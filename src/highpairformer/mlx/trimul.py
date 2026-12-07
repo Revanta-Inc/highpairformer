@@ -9,7 +9,6 @@ import mlx.core as mx
 
 from highpairformer.kernels.metal._shaders import (
     LN_CHFIRST_HALF,
-    LN_HALF,
     TRIMUL_BMM_FP16_TO_FP32,
     TRIMUL_GATED_PROJECTION,
     TRIMUL_IN_PACK_FP16,
@@ -17,7 +16,7 @@ from highpairformer.kernels.metal._shaders import (
 )
 from highpairformer.mlx import _metal
 from highpairformer.mlx._metal import use_metal, with_transforms
-from highpairformer.mlx._normalize import normalize, normalize_reference
+from highpairformer.mlx._normalize import ln_half, normalize, normalize_reference
 
 _SIMD_HEADER = "#include <metal_simdgroup_matrix>\n"
 
@@ -83,19 +82,6 @@ def _pack_kernel() -> Callable:
         source=_PACK,
     )
     return cast(Callable, kernel)
-
-
-@cache
-def _ln_half_kernel() -> Callable:
-    return cast(
-        Callable,
-        mx.fast.metal_kernel(
-            name="hpf_trimul_ln_half",
-            input_names=["x", "update", "nw", "nb", "eps"],
-            output_names=["out"],
-            source=LN_HALF,
-        ),
-    )
 
 
 @cache
@@ -186,45 +172,6 @@ def _fused_16bit_trimul_ref(
     mn = mx.fast.layer_norm(mixed.reshape(c, rows).T.astype(mx.float32), nw_out, nb_out, eps_val).astype(dtype)
     out = ((mn @ wp_out.T) * mx.sigmoid(xn.reshape(rows, c) @ wg_out.T)).reshape(n, n, c)
     return x + out if residual else out
-
-
-@cache
-def _ln_half_op(has_update: bool, out_dtype: mx.Dtype | None = None) -> Callable:
-    def metal(x2d: mx.array, u_in: mx.array, weight: mx.array, bias: mx.array, eps: mx.array) -> mx.array:
-        rows, c = x2d.shape
-        out_dt = x2d.dtype if out_dtype is None else out_dtype
-        return _ln_half_kernel()(
-            inputs=[x2d, u_in, weight, bias, eps],
-            template=[("T", x2d.dtype), ("O", out_dt), ("C", c), ("HasUpdate", has_update)],
-            grid=(128, (rows + 3) // 4, 1),
-            threadgroup=(128, 1, 1),
-            output_shapes=[(rows, c)],
-            output_dtypes=[out_dt],
-        )[0]
-
-    def reference(x2d: mx.array, u_in: mx.array, weight: mx.array, bias: mx.array, eps: mx.array) -> mx.array:
-        out_dt = x2d.dtype if out_dtype is None else out_dtype
-        stream = x2d + u_in if has_update else x2d
-        xf = stream.astype(mx.float32)
-        centered = xf - xf.mean(axis=-1, keepdims=True)
-        scale = mx.rsqrt(mx.square(centered).mean(axis=-1, keepdims=True) + eps)
-        return (centered * scale * weight + bias).astype(out_dt)
-
-    return with_transforms(metal, reference)
-
-
-def ln_half(
-    x2d: mx.array,
-    weight: mx.array,
-    bias: mx.array,
-    eps: mx.array,
-    update: mx.array | None = None,
-    *,
-    out_dtype: mx.Dtype | None = None,
-) -> mx.array:
-    """Apply fused fp16/bf16 LayerNorm (FP32 stats) over `[rows, c]` (`c % 32 == 0, c <= 1024`)."""
-    u_in = mx.zeros((1,), dtype=x2d.dtype) if update is None else update
-    return _ln_half_op(update is not None, out_dtype)(x2d, u_in, weight, bias, eps)
 
 
 def _ln_chfirst_half(
@@ -721,9 +668,10 @@ def triangle_multiplicative_update(
         if not metal or prod(batch) * n * n * 4 * channels * 4 >= (256 << 20):
             p_proj = normalized @ p_in_weight.T
             g_proj = normalized @ g_in_weight.T
-            if has_in_bias:
-                p_proj = p_proj + (0.0 if p_in_bias is None else p_in_bias.astype(mx.float32))
-                g_proj = g_proj + (0.0 if g_in_bias is None else g_in_bias.astype(mx.float32))
+            if p_in_bias is not None:
+                p_proj = p_proj + p_in_bias.astype(mx.float32)
+            if g_in_bias is not None:
+                g_proj = g_proj + g_in_bias.astype(mx.float32)
             values = p_proj * mx.sigmoid(g_proj)
             if mask is not None:
                 values = values * packed_mask[..., None]

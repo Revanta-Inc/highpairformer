@@ -420,12 +420,13 @@ def biased_attention(
         raise ValueError(f"head width and key length must be positive, got d={d}, sk={sk}")
     batch = tuple(q.shape[:-3])
     sq, h = int(q.shape[-3]), int(q.shape[-2])
-    bias_b = jnp.broadcast_to(bias, (*batch, h, sq, sk))
+    jnp.broadcast_shapes(bias.shape, (*batch, h, sq, sk))
     mask_b = None if mask is None else jnp.broadcast_to(mask, (*batch, 1, 1, sk))
     scale_f = 1.0 / math.sqrt(d) if scale is None else float(scale)
     if fallback is not True and not _runtime.is_mlx_tracing():
         backend = _runtime.active_kernel_backend()
         if backend is not None:
+            bias_b = jnp.broadcast_to(bias, (*batch, h, sq, sk))
             if hasattr(backend, "biased_attention"):
                 return backend.biased_attention(
                     q,
@@ -462,7 +463,6 @@ def biased_attention(
 
         # Pass `bias` without pre-expanding over batch so mlx.biased_attention can share
         # broadcast bias slices across batch rows without materializing a contiguous copy.
-        jnp.broadcast_shapes(bias.shape, (*batch, h, sq, sk))
         return _mlx.mark_attention(
             q,
             k,
@@ -472,6 +472,7 @@ def biased_attention(
             scale=scale_f,
             fallback=lambda qa, ka, va, ba, ma: _biased_attention_reference(qa, ka, va, ba, ma, scale=scale_f),
         )
+    bias_b = jnp.broadcast_to(bias, (*batch, h, sq, sk))
     return _biased_attention_reference(q, k, v, bias_b, mask_b, scale=scale_f)
 
 

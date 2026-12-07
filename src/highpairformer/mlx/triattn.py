@@ -247,19 +247,19 @@ def _forward_output_only(sequence_major: bool, has_mask: bool) -> Callable:
     return with_transforms(metal, ref)
 
 
-def _triangle_attention_output_only(
+def _triangle_attention_impl(
     q: mx.array,
     k: mx.array,
     v: mx.array,
     bias: mx.array,
-    mask: mx.array | None = None,
-    scale: float | None = None,
+    mask: mx.array | None,
+    scale: float | None,
     *,
-    layout: str = "BNHSD",
-    fallback: bool | None = None,
-    backend: str = "auto",
-) -> mx.array:
-    """Output-only triangle attention avoiding float32 ``lse``/``amax`` allocations."""
+    layout: str,
+    fallback: bool | None,
+    backend: str,
+    stats: bool,
+) -> tuple[mx.array, mx.array, mx.array] | mx.array:
     if layout not in ("BNHSD", "BNSHD"):
         raise ValueError(f"layout must be BNHSD or BNSHD, got {layout!r}")
     if backend not in ("auto", "simd", "tensorops"):
@@ -276,7 +276,7 @@ def _triangle_attention_output_only(
         raise ValueError("head width and key length must be positive")
 
     has_mask = mask is not None
-    bias_f32 = mx.broadcast_to(bias.astype(mx.float32), (batch, 1, heads, sq, sk))[:, 0]
+    bias = mx.broadcast_to(bias.astype(mx.float32), (batch, 1, heads, sq, sk))[:, 0]
     keep = (
         mx.array([[[True]]])
         if mask is None
@@ -288,12 +288,36 @@ def _triangle_attention_output_only(
         reason = "Metal attention requires nonempty float32, float16 or bfloat16 inputs with head width at most 128"
     elif batch * rows >= 2**31 or sq >= 2**29:
         reason = "attention grid dimensions exceed Metal limits"
-    args = (q, k.astype(q.dtype), v.astype(q.dtype), bias_f32, keep, logit_scale)
+    args = (q, k.astype(q.dtype), v.astype(q.dtype), bias, keep, logit_scale)
     if use_metal(False if backend != "auto" and fallback is None else fallback, reason):
-        if _use_tensorops(q.dtype, backend, width):
-            return _forward(sequence_major, has_mask, True)(*args)[0]
-        return _forward_output_only(sequence_major, has_mask)(*args)
-    return _reference(*args, sequence_major=sequence_major, has_mask=has_mask)[0]
+        tensorops = _use_tensorops(q.dtype, backend, width)
+        if not stats and not tensorops:
+            return _forward_output_only(sequence_major, has_mask)(*args)
+        result = _forward(sequence_major, has_mask, tensorops)(*args)
+        return result if stats else result[0]
+    result = _reference(*args, sequence_major=sequence_major, has_mask=has_mask)
+    return result if stats else result[0]
+
+
+def _triangle_attention_output_only(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    bias: mx.array,
+    mask: mx.array | None = None,
+    scale: float | None = None,
+    *,
+    layout: str = "BNHSD",
+    fallback: bool | None = None,
+    backend: str = "auto",
+) -> mx.array:
+    """Output-only triangle attention avoiding float32 ``lse``/``amax`` allocations."""
+    return cast(
+        mx.array,
+        _triangle_attention_impl(
+            q, k, v, bias, mask, scale, layout=layout, fallback=fallback, backend=backend, stats=False
+        ),
+    )
 
 
 def triangle_attention(
@@ -318,35 +342,9 @@ def triangle_attention(
     Select a Metal implementation with backend="simd" or backend="tensorops".
     The default selects TensorOps for wider heads (width > 32) on GPUs with neural accelerators where supported.
     """
-    if layout not in ("BNHSD", "BNSHD"):
-        raise ValueError(f"layout must be BNHSD or BNSHD, got {layout!r}")
-    if backend not in ("auto", "simd", "tensorops"):
-        raise ValueError(f"backend must be auto, simd or tensorops, got {backend!r}")
-    sequence_major = layout == "BNSHD"
-    if q.ndim != 5 or k.ndim != 5 or k.shape != v.shape:
-        raise ValueError("q, k and v must be rank five, and k and v must have the same shape")
-    batch, rows = q.shape[:2]
-    seq_axis, head_axis = (2, 3) if sequence_major else (3, 2)
-    heads, sq, sk, width = q.shape[head_axis], q.shape[seq_axis], k.shape[seq_axis], q.shape[-1]
-    if k.shape[:2] != (batch, rows) or k.shape[head_axis] != heads or k.shape[-1] != width:
-        raise ValueError("q, k and v must have the same batch, pair rows, heads and head width")
-    if not width or not sk:
-        raise ValueError("head width and key length must be positive")
-
-    has_mask = mask is not None
-    bias = mx.broadcast_to(bias.astype(mx.float32), (batch, 1, heads, sq, sk))[:, 0]
-    if mask is None:
-        keep = mx.array([[[True]]])
-    else:
-        keep = mx.broadcast_to(mask != 0, (batch, rows, 1, 1, sk)).reshape(batch, rows, sk)
-    logit_scale = mx.array(width**-0.5 if scale is None else scale, mx.float32)
-    reason = None
-    if q.dtype not in (mx.float32, mx.float16, mx.bfloat16) or width > 128 or q.size == 0:
-        reason = "Metal attention requires nonempty float32, float16 or bfloat16 inputs with head width at most 128"
-    elif batch * rows >= 2**31 or sq >= 2**29:
-        reason = "attention grid dimensions exceed Metal limits"
-    args = (q, k.astype(q.dtype), v.astype(q.dtype), bias, keep, logit_scale)
-    if use_metal(False if backend != "auto" and fallback is None else fallback, reason):
-        tensorops = _use_tensorops(q.dtype, backend, width)
-        return _forward(sequence_major, has_mask, tensorops)(*args)
-    return _reference(*args, sequence_major=sequence_major, has_mask=has_mask)
+    return cast(
+        tuple[mx.array, mx.array, mx.array],
+        _triangle_attention_impl(
+            q, k, v, bias, mask, scale, layout=layout, fallback=fallback, backend=backend, stats=True
+        ),
+    )
