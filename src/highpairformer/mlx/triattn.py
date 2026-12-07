@@ -277,8 +277,8 @@ def triangle_attention(
     reason = None
     if q.dtype not in (mx.float32, mx.float16, mx.bfloat16) or width > 128 or q.size == 0:
         reason = "Metal attention requires nonempty float32, float16 or bfloat16 inputs with head width at most 128"
-    elif max(q.size, k.size, bias.size) >= 2**32:
-        reason = "attention tensor too large for Metal's 32-bit offsets"
+    elif batch * rows >= 2**31 or sq >= 2**29:
+        reason = "attention grid dimensions exceed Metal limits"
     args = (q, k.astype(q.dtype), v.astype(q.dtype), bias, keep, logit_scale)
     if use_metal(False if backend != "auto" and fallback is None else fallback, reason):
         tensorops = _use_tensorops(q.dtype, backend, width)

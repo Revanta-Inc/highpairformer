@@ -386,7 +386,7 @@ def mps_fused_fp16_trimul_forward(
     xn = torch.empty((rows, c), device=dev, dtype=torch.float16)
     _compile_ln_half("half", c, False)(
         x2d, dummy, nw_in_f, nb_in_f, xn, rows, float(eps),
-        threads=(128 * ((rows + 3) // 4), 1, 1),
+        threads=(128, (rows + 3) // 4, 1),
         group_size=(128, 1, 1),
     )
 
@@ -449,7 +449,7 @@ def mps_fused_fp16_swiglu_forward(
     xn = torch.empty((rows, channels), device=dev, dtype=torch.float16)
     _compile_ln_half(_DTYPE_TO_MSL[stream_dtype], channels, has_update)(
         x_s, u_s, nw_f, nb_f, xn, rows, float(eps),
-        threads=(128 * ((rows + 3) // 4), 1, 1),
+        threads=(128, (rows + 3) // 4, 1),
         group_size=(128, 1, 1),
     )
 

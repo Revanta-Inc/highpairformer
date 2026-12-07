@@ -29,16 +29,16 @@ _PACK = """
     const uint tid = thread_index_in_threadgroup;
     const uint position = threadgroup_position_in_grid.y * TileRows;
     const uint channel = threadgroup_position_in_grid.x * TileChannels;
-    const uint batch = threadgroup_position_in_grid.z;
-    const uint positions = projected_shape[1];
-    const uint channels = projected_shape[2] / 2;
+    const ulong batch = threadgroup_position_in_grid.z;
+    const ulong positions = projected_shape[1];
+    const ulong channels = projected_shape[2] / 2;
     #pragma clang loop unroll(full)
     for (uint i = tid; i < items; i += Threads) {
         uint row = i / (TileChannels / Vector), col = i % (TileChannels / Vector) * Vector;
         uint p = position + row, c = channel + col;
         if (p >= positions || c >= channels) continue;
-        uint index = batch * positions + p;
-        uint offset = index * (2 * channels) + c;
+        ulong index = batch * positions + p;
+        ulong offset = index * (2 * channels) + c;
         float m = HasMask ? float(mask[index]) : 1.0f;
         if constexpr (Vector == 4) {
             float4 signal = float4(*reinterpret_cast<const device vec<InT, 4>*>(projected + offset));
@@ -61,7 +61,7 @@ _PACK = """
         uint row = i % (TileRows / Vector) * Vector, col = i / (TileRows / Vector);
         uint p = position + row, c = channel + col;
         if (p >= positions || c >= channels) continue;
-        uint offset = (batch * channels + c) * positions + p;
+        ulong offset = (batch * channels + c) * positions + p;
         if constexpr (Vector == 4) {
             auto values = vec<T, 4>(
                 T(tile[row][col]), T(tile[row + 1][col]), T(tile[row + 2][col]), T(tile[row + 3][col])
@@ -195,7 +195,7 @@ def _ln_half_op(has_update: bool) -> Callable:
         return _ln_half_kernel()(
             inputs=[x2d, u_in, weight, bias, eps],
             template=[("T", x2d.dtype), ("C", c), ("HasUpdate", has_update)],
-            grid=(128 * ((rows + 3) // 4), 1, 1),
+            grid=(128, (rows + 3) // 4, 1),
             threadgroup=(128, 1, 1),
             output_shapes=[(rows, c)],
             output_dtypes=[x2d.dtype],
@@ -606,8 +606,8 @@ def triangle_multiplicative_update(
     reason = None
     if dtype not in (mx.float16, mx.bfloat16, mx.float32) or not x.size:
         reason = "Metal triangle multiplication requires nonempty float32, float16 or bfloat16 inputs"
-    elif 4 * x.size >= 2**32:
-        reason = "triangle multiplication tensor too large for Metal's 32-bit offsets"
+    elif n * n >= 2**30:
+        reason = "triangle multiplication pair count exceeds Metal grid limits"
     metal = use_metal(fallback, reason)
 
     has_biases = any(b is not None for b in (p_in_bias, g_in_bias, p_out_bias, g_out_bias))

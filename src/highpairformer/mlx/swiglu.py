@@ -39,13 +39,16 @@ def _gate() -> Callable:
     )
 
     def metal(ab: mx.array) -> mx.array:
-        size = ab.size // 2
+        rows, width = ab.shape
+        hidden = width // 2
+        tg_x = min(hidden, 256)
+        tg_y = min(rows, 256 // tg_x)
         return kernel(
             inputs=[ab],
             template=[("T", ab.dtype)],
-            grid=(size, 1, 1),
-            threadgroup=(min(size, 256), 1, 1),
-            output_shapes=[(ab.shape[0], ab.shape[1] // 2)],
+            grid=(hidden, rows, 1),
+            threadgroup=(tg_x, tg_y, 1),
+            output_shapes=[(rows, hidden)],
             output_dtypes=[ab.dtype],
         )[0]
 
@@ -129,7 +132,7 @@ def _fused_fp16_swiglu(has_update: bool, residual: bool) -> Callable:
         xn = _ln_half_kernel()(
             inputs=[x, update, nw, nb, eps],
             template=[("T", mx.float16), ("C", channels), ("HasUpdate", has_update)],
-            grid=(128 * ((rows + 3) // 4), 1, 1),
+            grid=(128, (rows + 3) // 4, 1),
             threadgroup=(128, 1, 1),
             output_shapes=[(rows, channels)],
             output_dtypes=[mx.float16],
@@ -233,7 +236,7 @@ def swiglu_transition(
     norm_weight, norm_bias = norm_weight.astype(mx.float32), norm_bias.astype(mx.float32)
     reason = None
     supported = (mx.float16, mx.bfloat16, mx.float32)
-    if not rows or channels > 512 or rows * 2 * hidden >= 2**32 or comp not in supported:
+    if not rows or channels > 512 or comp not in supported:
         reason = "Metal SwiGLU requires nonempty float32, float16 or bfloat16 projections and channel width up to 512"
     if stream_dtype not in supported:
         reason = "Metal SwiGLU requires a float32, float16 or bfloat16 input stream"

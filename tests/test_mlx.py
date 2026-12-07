@@ -551,3 +551,102 @@ def test_production_trimul_dispatch_matrix(monkeypatch: pytest.MonkeyPatch) -> N
                 assert bf16_be == "metal_fused_project"
             else:
                 assert bf16_be == "metal_steel_bf16"
+
+
+def test_large_buffer_dispatch_allows_over_32bit_elements() -> None:
+    """Custom Metal kernels must not reject buffers exceeding 2**32 elements (lazy dispatch check)."""
+    # SwiGLU: (2900, 2900, 128) -> hidden=512 has gated > 2**32 and 2*hidden > 2**33 elements.
+    x_sw = mx.zeros((2900, 2900, 128), dtype=mx.float16)
+    nw128 = mx.ones((128,), dtype=mx.float32)
+    nb128 = mx.zeros((128,), dtype=mx.float32)
+    w12 = mx.zeros((1024, 128), dtype=mx.float16)
+    w3 = mx.zeros((128, 512), dtype=mx.float16)
+    y_sw = hp.swiglu_transition(x_sw, nw128, nb128, w12, w3, fallback=False)
+    assert y_sw.shape == (2900, 2900, 128)
+
+    # TriMul: (2056, 2056, 512) has packed > 2**32 and 4*x.size > 2**33 elements.
+    x_tm = mx.zeros((2056, 2056, 512), dtype=mx.float16)
+    nw512 = mx.ones((512,), dtype=mx.float32)
+    nb512 = mx.zeros((512,), dtype=mx.float32)
+    w2 = mx.zeros((1024, 512), dtype=mx.float16)
+    w1 = mx.zeros((512, 512), dtype=mx.float16)
+    y_tm = hp.triangle_multiplicative_update(
+        x_tm,
+        norm_in_weight=nw512,
+        norm_in_bias=nb512,
+        p_in_weight=w2,
+        g_in_weight=w2,
+        norm_out_weight=nw512,
+        norm_out_bias=nb512,
+        p_out_weight=w1,
+        g_out_weight=w1,
+        fallback=False,
+    )
+    assert y_tm.shape == (2056, 2056, 512)
+
+    # Triangle & biased attention: q.size > 2**32 elements.
+    q_ta = mx.zeros((1, 131080, 2, 256, 64), dtype=mx.float16)
+    bias_ta = mx.zeros((1, 1, 2, 256, 256), dtype=mx.float32)
+    y_ta, lse_ta, amax_ta = hp.triangle_attention(q_ta, q_ta, q_ta, bias_ta, fallback=False)
+    assert y_ta.shape == q_ta.shape and lse_ta.shape == amax_ta.shape == (1, 131080, 2, 256, 1)
+
+    q_ba = mx.zeros((131080, 256, 2, 64), dtype=mx.float16)
+    bias_ba = mx.zeros((131080, 2, 256, 256), dtype=mx.float32)
+    y_ba = hp.biased_attention(q_ba, q_ba, q_ba, bias_ba, fallback=False)
+    assert y_ba.shape == q_ba.shape
+
+
+@pytest.mark.skipif(
+    not mx.metal.is_available() or int(mx.device_info(mx.gpu).get("memory_size", 0)) < 32 * 1024**3,
+    reason="requires >= 32 GiB unified memory to materialize >2^32 element buffers",
+)
+def test_metal_kernels_64bit_element_indexing() -> None:
+    """Verify exact GPU reads/writes past the 2**32 element boundary without 32-bit wraparound."""
+    import gc
+
+    from highpairformer.mlx import swiglu, trimul
+
+    rows, c = (1 << 23) + 16, 512  # 4,294,975,488 elements (> 2^32)
+    x = mx.zeros((rows, c), dtype=mx.float16)
+    tail = mx.arange(c, dtype=mx.float16) * mx.array(0.01, mx.float16)
+    x = x.at[-4:].add(tail)
+    nw = mx.ones((c,), dtype=mx.float32) * 1.5
+    nb = mx.ones((c,), dtype=mx.float32) * 0.25
+    eps = mx.array([1e-5], dtype=mx.float32)
+    mx.eval(x, nw, nb, eps)
+
+    y = trimul.ln_half(x, nw, nb, eps)
+    mx.eval(y)
+    ref_tail = mx.fast.layer_norm(x[-4:].astype(mx.float32), nw, nb, 1e-5).astype(mx.float16)
+    ref_head = mx.fast.layer_norm(x[:4].astype(mx.float32), nw, nb, 1e-5).astype(mx.float16)
+    mx.eval(ref_tail, ref_head)
+    np.testing.assert_allclose(
+        np.asarray(y[-4:].astype(mx.float32)), np.asarray(ref_tail.astype(mx.float32)), atol=1e-2, rtol=1e-2
+    )
+    np.testing.assert_allclose(
+        np.asarray(y[:4].astype(mx.float32)), np.asarray(ref_head.astype(mx.float32)), atol=1e-2, rtol=1e-2
+    )
+    del x, y, ref_tail, ref_head
+    gc.collect()
+    mx.clear_cache()
+
+    gate_rows, width = (1 << 22) + 16, 1024  # 4,294,983,680 input elements (> 2^32)
+    ab = mx.zeros((gate_rows, width), dtype=mx.float16)
+    row_v = mx.linspace(-1.0, 1.0, width, dtype=mx.float16)
+    ab = ab.at[-4:].add(row_v)
+    mx.eval(ab)
+
+    gated = swiglu._gate()(ab)
+    mx.eval(gated)
+    ref_g_tail = swiglu._gate_reference(ab[-4:])
+    ref_g_head = swiglu._gate_reference(ab[:4])
+    mx.eval(ref_g_tail, ref_g_head)
+    np.testing.assert_allclose(
+        np.asarray(gated[-4:].astype(mx.float32)), np.asarray(ref_g_tail.astype(mx.float32)), atol=1e-2, rtol=1e-2
+    )
+    np.testing.assert_allclose(
+        np.asarray(gated[:4].astype(mx.float32)), np.asarray(ref_g_head.astype(mx.float32)), atol=1e-2, rtol=1e-2
+    )
+    del ab, gated, ref_g_tail, ref_g_head
+    gc.collect()
+    mx.clear_cache()

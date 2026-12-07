@@ -2,10 +2,10 @@
 
 NORMALIZE = """
     constexpr uint parts = ChannelFirst ? 4 : 32;
-    const uint batch = thread_position_in_grid.z;
-    const uint pos = ChannelFirst ? thread_position_in_grid.x : thread_position_in_grid.x / 32;
+    const ulong batch = thread_position_in_grid.z;
+    const ulong pos = ChannelFirst ? thread_position_in_grid.x : thread_position_in_grid.y;
     const uint lane = ChannelFirst ? thread_position_in_threadgroup.y : thread_index_in_simdgroup;
-    const uint positions = x_shape[ChannelFirst ? 2 : 1];
+    const ulong positions = x_shape[ChannelFirst ? 2 : 1];
     const uint local = thread_position_in_threadgroup.x;
     threadgroup float partial[4][32];
     float samples[(C + parts - 1) / parts];
@@ -13,7 +13,7 @@ NORMALIZE = """
     #pragma clang loop unroll(full)
     for (uint i = 0; i < (C + parts - 1) / parts; ++i) {
         uint c = lane + i * parts;
-        uint offset = ChannelFirst ? (batch * C + c) * positions + pos : (batch * positions + pos) * C + c;
+        ulong offset = ChannelFirst ? (batch * C + c) * positions + pos : (batch * positions + pos) * C + c;
         float value = 0.0f;
         if (c < C && pos < positions) {
             value = float(x[offset]);
@@ -46,23 +46,26 @@ NORMALIZE = """
     }
     float scale = rsqrt(squares / C + eps);
     if (pos < positions) {
+        const ulong out_base = (batch * positions + pos) * C;
         #pragma clang loop unroll(full)
         for (uint i = 0; i < (C + parts - 1) / parts; ++i) {
             uint c = lane + i * parts;
             if (c < C)
-                out[(batch * positions + pos) * C + c] = O(T(samples[i] * scale * weight[c] + bias[c]));
+                out[out_base + c] = O(T(samples[i] * scale * weight[c] + bias[c]));
         }
     }
 """
 
 SWIGLU_GATE = """
-    uint i = thread_position_in_grid.x;
-    uint hidden = ab_shape[1] / 2;
-    uint base = i / hidden * (2 * hidden) + i % hidden;
+    const ulong col = thread_position_in_grid.x;
+    const ulong row = thread_position_in_grid.y;
+    const ulong hidden = ab_shape[1] / 2;
+    if (row >= ulong(ab_shape[0]) || col >= hidden) return;
+    const ulong base = row * (2 * hidden) + col;
     float a = float(ab[base]);
     T sigma = T(1.0f / (1.0f + exp(-a)));
     T silu = T(a * float(sigma));
-    out[i] = T(float(silu) * float(ab[base + hidden]));
+    out[row * hidden + col] = T(float(silu) * float(ab[base + hidden]));
 """
 
 # Fast 16-bit LayerNorm (exact FP32 statistics) with optional fused residual update.
@@ -70,10 +73,10 @@ SWIGLU_GATE = """
 LN_HALF = """
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
-    const uint r = threadgroup_position_in_grid.x * 4 + sg;
+    const uint r = threadgroup_position_in_grid.y * 4 + sg;
     const uint M = x_shape[0];
     if (r >= M) return;
-    const uint base = r * C;
+    const ulong base = ulong(r) * C;
     constexpr uint K = C / 32;
     float vals[K];
     float sum = 0.0f;
@@ -106,7 +109,7 @@ LN_CHFIRST_HALF = """
     const uint lx = thread_position_in_threadgroup.x;
     const uint ly = thread_position_in_threadgroup.y;
     const uint tid = ly * 32 + lx;
-    const uint M = x_shape[1];
+    const ulong M = x_shape[1];
     const uint pos = pos0 + lx;
     constexpr uint K = C / 4;
     threadgroup float partial[4][32];
@@ -153,7 +156,7 @@ LN_CHFIRST_HALF = """
         for (uint t = 0; t < 2; ++t) {
             uint idx = (tid + t * 128) * 4;
             uint r = idx / 32, c = idx % 32;
-            uint gp = pos0 + r;
+            ulong gp = pos0 + r;
             if (gp < M)
                 *reinterpret_cast<device vec<T, 4>*>(out + gp * C + cb + c) =
                     *reinterpret_cast<threadgroup vec<T, 4>*>(tile[r] + c);
@@ -170,13 +173,14 @@ TRIMUL_BMM_FP16_TO_FP32 = """
     const uint ch = threadgroup_position_in_grid.z;
     const uint tg_r = threadgroup_position_in_grid.y * 64;
     const uint tg_c = threadgroup_position_in_grid.x * 64;
-    const uint N = packed_shape[1];
+    const ulong N = packed_shape[1];
     const uint C_HALF = packed_shape[0] / 2;
     const uint sg_r = (sg / 2) * 32;
     const uint sg_c = (sg % 2) * 32;
-    const device T* A = packed + ch * N * N;
-    const device T* B = packed + (C_HALF + ch) * N * N;
-    device float* O = out + ch * N * N;
+    const ulong plane = N * N;
+    const device T* A = packed + ch * plane;
+    const device T* B = packed + (C_HALF + ch) * plane;
+    device float* O = out + ch * plane;
 
     constexpr uint BK = 32;
     constexpr uint PITCH = Outgoing ? (BK + 8) : (64 + 8);
@@ -317,7 +321,7 @@ SWIGLU_UP_GATE_FP16 = """
         for (uint t = 0; t < 4; ++t) {
             uint idx = (tid + t * 128) * 4;
             uint r = idx / 32, c = idx % 32;
-            uint gr = tg_m + r;
+            ulong gr = tg_m + r;
             *reinterpret_cast<threadgroup half4*>(As + r * 40 + c) =
                 gr < M ? *reinterpret_cast<const device half4*>(X + gr * K_DIM + k + c) : half4(0);
         }
@@ -364,7 +368,7 @@ SWIGLU_UP_GATE_FP16 = """
                 float b1 = acc_b[i][j].thread_elements()[1];
                 g_m.thread_elements()[0] = half((a0 / (1.0f + exp(-a0))) * b0);
                 g_m.thread_elements()[1] = half((a1 / (1.0f + exp(-a1))) * b1);
-                simdgroup_store(g_m, G + (tg_m + sg_r + i * 8) * H_DIM + tg_h + sg_c + j * 8, H_DIM);
+                simdgroup_store(g_m, G + ulong(tg_m + sg_r + i * 8) * H_DIM + tg_h + sg_c + j * 8, H_DIM);
             }
     } else {
         #pragma clang loop unroll(full)
@@ -383,7 +387,7 @@ SWIGLU_UP_GATE_FP16 = """
         for (uint t = 0; t < 4; ++t) {
             uint idx = (tid + t * 128) * 4;
             uint r = idx / 32, c = idx % 32;
-            uint gr = tg_m + r;
+            ulong gr = tg_m + r;
             if (gr < M)
                 *reinterpret_cast<device half4*>(G + gr * H_DIM + tg_h + c) =
                     *reinterpret_cast<threadgroup half4*>(As + idx);
@@ -416,7 +420,7 @@ GEMM_RESIDUAL_FP16 = """
         for (uint t = 0; t < 4; ++t) {
             uint idx = (tid + t * 128) * 4;
             uint r = idx / 32, c = idx % 32;
-            uint gr = tg_m + r;
+            ulong gr = tg_m + r;
             *reinterpret_cast<threadgroup half4*>(Gs + r * 40 + c) =
                 gr < M ? *reinterpret_cast<const device half4*>(G + gr * K_DIM + k + c) : half4(0);
             *reinterpret_cast<threadgroup half4*>(Ws + r * 40 + c) =
@@ -456,9 +460,9 @@ GEMM_RESIDUAL_FP16 = """
     for (uint t = 0; t < 8; ++t) {
         uint idx = (lane + t * 32) * 4;
         uint r = idx / 32, c = idx % 32;
-        uint gr = tg_m + sg_r + r;
+        ulong gr = tg_m + sg_r + r;
         if (gr < M) {
-            uint off = gr * N_DIM + tg_n + sg_c + c;
+            ulong off = gr * N_DIM + tg_n + sg_c + c;
             half4 val = *reinterpret_cast<threadgroup half4*>(my_buf + idx);
             if constexpr (HasResidual) {
                 val += half4(X_res[off], X_res[off + 1], X_res[off + 2], X_res[off + 3]);
@@ -478,8 +482,8 @@ TRIMUL_GATED_PROJECTION = """
     const uint row = ((lane >> 1) & 3) | ((lane >> 2) & 4);
     const uint col = ((lane & 8) >> 1) + ((lane & 1) << 1);
     const uint sg = simdgroup_index_in_threadgroup;
-    const uint batch = threadgroup_position_in_grid.z;
-    const uint positions = x_shape[1];
+    const ulong batch = threadgroup_position_in_grid.z;
+    const ulong positions = x_shape[1];
 #ifdef HPF_PACK_INPUT
     constexpr bool pack = true;
     constexpr uint col_tiles = 4;
@@ -537,7 +541,7 @@ TRIMUL_GATED_PROJECTION = """
         #pragma clang loop unroll(full)
         for (uint i = 0; i < 2; ++i) {
             uint pos = first_pos + i * 8 + row;
-            uint offset = (batch * positions + pos) * C + k + col;
+            ulong offset = (batch * positions + pos) * C + k + col;
             gate_input[i].thread_elements()[0] = pos < positions ? float(x[offset]) : 0.0f;
             gate_input[i].thread_elements()[1] = pos < positions ? float(x[offset + 1]) : 0.0f;
 #ifdef HPF_PACK_INPUT
@@ -591,7 +595,7 @@ TRIMUL_GATED_PROJECTION = """
                 if (tile_pos + 8 <= positions) {
                     simdgroup_store(result, out + (batch * positions + tile_pos) * C + channel, C);
                 } else if (pos < positions) {
-                    uint offset = (batch * positions + pos) * C + channel + col;
+                    ulong offset = (batch * positions + pos) * C + channel + col;
                     out[offset] = result.thread_elements()[0];
                     out[offset + 1] = result.thread_elements()[1];
                 }
@@ -606,7 +610,7 @@ TRIMUL_IN_PACK_FP16 = """
     const uint sg = simdgroup_index_in_threadgroup;
     const uint tg_m = threadgroup_position_in_grid.x * 64;
     const uint tg_c = threadgroup_position_in_grid.y * 32;
-    const uint M = X_shape[0];
+    const ulong M = X_shape[0];
     const uint sg_r = (sg / 2) * 32;
     const uint sg_c = (sg % 2) * 16;
 
@@ -628,7 +632,7 @@ TRIMUL_IN_PACK_FP16 = """
         for (uint t = 0; t < 4; ++t) {
             uint idx = (tid + t * 128) * 4;
             uint r = idx / 32, c = idx % 32;
-            uint gr = tg_m + r;
+            ulong gr = tg_m + r;
             *reinterpret_cast<threadgroup vec<T, 4>*>(As + r * 40 + c) =
                 gr < M ? *reinterpret_cast<const device vec<T, 4>*>(X + gr * K_DIM + k + c) : vec<T, 4>(0);
         }
@@ -732,7 +736,7 @@ TRIMUL_OUT_GATE_FP16 = """
             for (uint t = 0; t < 4; ++t) {
                 uint idx = (tid + t * 128) * 4;
                 uint r = idx / 32, c = idx % 32;
-                uint gr = tg_m + r;
+                ulong gr = tg_m + r;
                 *reinterpret_cast<threadgroup vec<T, 4>*>(As + r * 40 + c) =
                     gr < M ? *reinterpret_cast<const device vec<T, 4>*>(Mn + gr * K_DIM + k + c) : vec<T, 4>(0);
                 *reinterpret_cast<threadgroup vec<T, 4>*>(Ws + r * 40 + c) =
@@ -777,7 +781,7 @@ TRIMUL_OUT_GATE_FP16 = """
         for (uint t = 0; t < 4; ++t) {
             uint idx = (tid + t * 128) * 4;
             uint r = idx / 32, c = idx % 32;
-            uint gr = tg_m + r;
+            ulong gr = tg_m + r;
             *reinterpret_cast<threadgroup vec<T, 4>*>(As + r * 40 + c) =
                 gr < M ? *reinterpret_cast<const device vec<T, 4>*>(Xn + gr * K_DIM + k + c) : vec<T, 4>(0);
             *reinterpret_cast<threadgroup vec<T, 4>*>(Ws + r * 40 + c) =
@@ -816,9 +820,9 @@ TRIMUL_OUT_GATE_FP16 = """
     for (uint t = 0; t < 8; ++t) {
         uint idx = (lane + t * 32) * 4;
         uint r = idx / 32, c = idx % 32;
-        uint gr = tg_m + sg_r + r;
+        ulong gr = tg_m + sg_r + r;
         if (gr < M) {
-            uint off = gr * K_DIM + tg_n + sg_c + c;
+            ulong off = gr * K_DIM + tg_n + sg_c + c;
             vec<T, 4> pval = *reinterpret_cast<threadgroup vec<T, 4>*>(Pbuf + (sg_r + r) * 64 + sg_c + c);
             vec<T, 4> gval = *reinterpret_cast<threadgroup vec<T, 4>*>(my_buf + idx);
             vec<T, 4> val = pval * gval;
@@ -835,17 +839,17 @@ ATTENTION = """
     const uint tid = thread_index_in_threadgroup;
     const uint tiles = BQ * 4;
     const uint rows = q_shape[1];
-    const uint heads = q_shape[SequenceMajor ? 3 : 2];
-    const uint sq = q_shape[SequenceMajor ? 2 : 3];
-    const uint sk = k_shape[SequenceMajor ? 2 : 3];
-    const uint width = q_shape[4];
-    const uint row = threadgroup_position_in_grid.y;
-    const uint head = threadgroup_position_in_grid.z;
+    const ulong heads = q_shape[SequenceMajor ? 3 : 2];
+    const ulong sq = q_shape[SequenceMajor ? 2 : 3];
+    const ulong sk = k_shape[SequenceMajor ? 2 : 3];
+    const ulong width = q_shape[4];
+    const ulong row = threadgroup_position_in_grid.y;
+    const ulong head = threadgroup_position_in_grid.z;
     const uint query = threadgroup_position_in_grid.x * BQ;
-    const uint stride = SequenceMajor ? heads * width : width;
-    const uint q_base = row * heads * sq * width + head * (SequenceMajor ? width : sq * width);
-    const uint kv_base = row * heads * sk * width + head * (SequenceMajor ? width : sk * width);
-    const uint bias_base = (row / rows * heads + head) * sq * sk;
+    const ulong stride = SequenceMajor ? heads * width : width;
+    const ulong q_base = row * heads * sq * width + head * (SequenceMajor ? width : sq * width);
+    const ulong kv_base = row * heads * sk * width + head * (SequenceMajor ? width : sk * width);
+    const ulong bias_base = (row / rows * heads + head) * sq * sk;
     const uint first = simd * 8;
 
     // Apple SIMD matrix fragments put two consecutive columns of one row in each lane.
@@ -862,7 +866,7 @@ ATTENTION = """
     if constexpr (RegisterQ) {
         #pragma clang loop unroll(full)
         for (uint d = 0; d < DP; d += 8) {
-            uint offset = q_base + s * stride + d + col;
+            ulong offset = q_base + s * stride + d + col;
             query_registers[d / 8].thread_elements()[0] = s < sq ? TileT(q[offset]) : TileT(0);
             query_registers[d / 8].thread_elements()[1] = s < sq ? TileT(q[offset + 1]) : TileT(0);
         }
@@ -883,7 +887,7 @@ ATTENTION = """
         if constexpr (RegisterQ) {
             for (uint i = tid; i < BK * (DP / 4); i += tiles) {
                 uint r = i / (DP / 4), d = (i % (DP / 4)) * 4;
-                uint offset = kv_base + (block + r) * stride + d;
+                ulong offset = kv_base + (block + r) * stride + d;
                 using Quad = vec<TileT, 4>;
                 Quad key(0), value(0);
                 if (block + r < sk) {
@@ -993,7 +997,7 @@ ATTENTION = """
         }
 #ifndef HPF_OUTPUT_ONLY
         if (col == 0) {
-            uint index = (row * heads + head) * sq + s;
+            ulong index = (row * heads + head) * sq + s;
             lse[index] = total == 0.0f ? NAN : maximum + log(total);
             amax[index] = maximum;
         }
@@ -1009,16 +1013,16 @@ ATTENTION_D32_16Q = """
     const uint simd = simdgroup_index_in_threadgroup;
     const uint tid = thread_index_in_threadgroup;
     const uint rows = q_shape[1];
-    const uint heads = q_shape[SequenceMajor ? 3 : 2];
-    const uint sq = q_shape[SequenceMajor ? 2 : 3];
-    const uint sk = k_shape[SequenceMajor ? 2 : 3];
-    const uint row = threadgroup_position_in_grid.y;
-    const uint head = threadgroup_position_in_grid.z;
+    const ulong heads = q_shape[SequenceMajor ? 3 : 2];
+    const ulong sq = q_shape[SequenceMajor ? 2 : 3];
+    const ulong sk = k_shape[SequenceMajor ? 2 : 3];
+    const ulong row = threadgroup_position_in_grid.y;
+    const ulong head = threadgroup_position_in_grid.z;
     const uint query = threadgroup_position_in_grid.x * 64;
-    const uint stride = SequenceMajor ? heads * 32 : 32;
-    const uint q_base = row * heads * sq * 32 + head * (SequenceMajor ? 32 : sq * 32);
-    const uint kv_base = row * heads * sk * 32 + head * (SequenceMajor ? 32 : sk * 32);
-    const uint bias_base = (row / rows * heads + head) * sq * sk;
+    const ulong stride = SequenceMajor ? heads * 32 : 32;
+    const ulong q_base = row * heads * sq * 32 + head * (SequenceMajor ? 32 : sq * 32);
+    const ulong kv_base = row * heads * sk * 32 + head * (SequenceMajor ? 32 : sk * 32);
+    const ulong bias_base = (row / rows * heads + head) * sq * sk;
     const uint first = simd * 16;
 
     const uint s0 = query + first + (((lane >> 1) & 3) | ((lane >> 2) & 4));
@@ -1034,8 +1038,8 @@ ATTENTION_D32_16Q = """
     simdgroup_matrix<TileT, 8, 8> q_reg[2][4];
     #pragma clang loop unroll(full)
     for (uint d = 0; d < 4; ++d) {
-        uint off0 = q_base + s0 * stride + d * 8 + col;
-        uint off1 = q_base + s1 * stride + d * 8 + col;
+        ulong off0 = q_base + s0 * stride + d * 8 + col;
+        ulong off1 = q_base + s1 * stride + d * 8 + col;
         if constexpr (FullTiles) {
             q_reg[0][d].thread_elements()[0] = TileT(float(q[off0]) * sc_log2);
             q_reg[0][d].thread_elements()[1] = TileT(float(q[off0 + 1]) * sc_log2);
@@ -1061,7 +1065,7 @@ ATTENTION_D32_16Q = """
     for (uint block = 0; block < sk; block += 16) {
         {
             uint r = tid >> 3, d = (tid & 7) << 2;
-            uint off = kv_base + (block + r) * stride + d;
+            ulong off = kv_base + (block + r) * stride + d;
             using Quad = vec<TileT, 4>;
             Quad kv(0), vv(0);
             if (FullTiles || block + r < sk) {
@@ -1118,8 +1122,8 @@ ATTENTION_D32_16Q = """
             } else {
                 bool m0 = HasMask && key < sk && !keep[row * sk + key];
                 bool m1 = HasMask && key + 1 < sk && !keep[row * sk + key + 1];
-                uint bo0 = bias_base + s0 * sk + key;
-                uint bo1 = bias_base + s1 * sk + key;
+                ulong bo0 = bias_base + s0 * sk + key;
+                ulong bo1 = bias_base + s1 * sk + key;
                 float l00 = (s0 < sq && key < sk)
                     ? (m0 ? -1e9f * LOG2E : fma(bias[bo0], LOG2E, dots[0][i].thread_elements()[0]))
                     : -INFINITY;
@@ -1215,7 +1219,7 @@ ATTENTION_D32_16Q = """
             }
 #ifndef HPF_OUTPUT_ONLY
             if (col == 0) {
-                uint idx = (row * heads + head) * sq + sq_i;
+                ulong idx = (row * heads + head) * sq + sq_i;
                 float m = isnan(tot_pair[qm]) ? NAN : max_pair[qm] * LN2;
                 lse[idx] = tot_pair[qm] == 0.0f ? NAN : m + log(tot_pair[qm]);
                 amax[idx] = m;

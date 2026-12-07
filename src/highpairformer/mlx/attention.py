@@ -71,8 +71,8 @@ def biased_attention(
     reason = None
     if q.dtype not in (mx.float32, mx.float16, mx.bfloat16) or width > 128 or not q.size:
         reason = "Metal attention requires nonempty float32, float16 or bfloat16 inputs and head width up to 128"
-    elif max(q.size, k.size, bias.size) >= 2**32:
-        reason = "attention tensor too large for Metal's 32-bit offsets"
+    elif size >= 2**31 or sq >= 2**29:
+        reason = "attention grid dimensions exceed Metal limits"
     args = (*qkv, bias, keep, logit_scale)
     out = _forward(has_mask)(*args) if use_metal(fallback, reason) else _reference(*args, has_mask=has_mask)
     return out.reshape(q.shape)
