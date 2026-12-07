@@ -256,8 +256,6 @@ def triangle_attention(
     reason = None
     if q.dtype not in _SUPPORTED_DTYPES or width > 128 or q.numel() == 0:
         reason = "Metal attention requires nonempty float32, float16 or bfloat16 inputs with head width at most 128"
-    elif max(q.numel(), k.numel(), bias_b.numel()) >= 2**32:
-        reason = "attention tensor too large for Metal's 32-bit offsets"
 
     if _use_mps((q, k, v, bias_b, keep), fallback, reason):
         needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v, bias_b))
@@ -504,7 +502,7 @@ def triangle_multiplicative_update(
         or d_in % 64 != 0
         or d_in > 512
         or has_bias
-        or 4 * x.numel() >= 2**32
+        or n * n >= 2**32
     ):
         reason = "Fused Metal FP16 TriMul requires nonempty unbatched float16 inputs with C in {64, ..., 512}"
 
@@ -636,7 +634,7 @@ def swiglu_transition(
         or channels > 512
         or hidden % 32 != 0
         or (fallback is None and fused_tiles < 64)
-        or rows * 2 * hidden >= 2**32
+        or rows >= 2**32
     ):
         reason = "Fused Metal FP16 SwiGLU requires float16 projections, C in {64, ..., 512}, and H divisible by 32"
 

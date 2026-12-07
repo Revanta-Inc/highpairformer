@@ -64,8 +64,8 @@ def normalize(channel_first: bool, *, out_dtype: mx.Dtype = mx.float32) -> Calla
             grid = ((positions + 31) // 32 * 32, 4, batch)
             group = (32, 4, 1)
         else:
-            grid = (positions * 32, 1, batch)
-            group = (min(positions * 32, 128), 1, 1)
+            grid = (32, positions, batch)
+            group = (32, min(positions, 4), 1)
         return _kernel()(
             inputs=[x, weight, bias, eps, mx.array([0], dtype=x.dtype) if update is None else update],
             template=[

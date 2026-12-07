@@ -57,8 +57,9 @@ _SOURCE = """
     const long q_base = batch * q_strides[0] + row * q_strides[1] + head * q_strides[head_axis];
     const device T* query_ptr = q + q_base + first_query * q_strides[seq_axis];
     const bool stage_qk = q_strides[4] != 1 || k_strides[4] != 1 ||
-        q_strides[seq_axis] < width || k_strides[seq_axis] < width;
-    const bool stage_v = v_strides[4] != 1 || v_strides[seq_axis] < width;
+        q_strides[seq_axis] < width || k_strides[seq_axis] < width ||
+        q_strides[seq_axis] > INT_MAX || k_strides[seq_axis] > INT_MAX;
+    const bool stage_v = v_strides[4] != 1 || v_strides[seq_axis] < width || v_strides[seq_axis] > INT_MAX;
     auto query = input_tile<FullTiles, DP, BQ>(query_ptr, width, query_count, int(q_strides[seq_axis]));
 
     constexpr auto qk_desc = matmul2d_descriptor(BQ, BK, DP, false, true, false);
@@ -262,8 +263,9 @@ _SOURCE = """
     row_max.store(maxima);
     row_sum.store(factors);
     simdgroup_barrier(mem_flags::mem_threadgroup);
-    const uint out_stride = SequenceMajor ? heads * width : width;
-    const uint out_base = pair * heads * sq * width + head * (SequenceMajor ? width : sq * width);
+    const ulong out_stride = SequenceMajor ? ulong(heads) * width : width;
+    const ulong out_base = ulong(pair) * heads * sq * width
+        + ulong(head) * (SequenceMajor ? width : ulong(sq) * width);
     #pragma clang loop unroll(full)
     for (uint i = 0; i < output.get_capacity(); ++i) {
         if (!output.is_valid_element(i)) continue;
@@ -272,7 +274,7 @@ _SOURCE = """
             out[out_base + (first_query + xy[1]) * out_stride + xy[0]] = T(output[i] / row_storage[group][1][xy[1]]);
     }
     if (lane < uint(query_count)) {
-        const uint index = (pair * heads + head) * sq + first_query + lane;
+        const ulong index = (ulong(pair) * heads + head) * sq + first_query + lane;
         const float total = row_storage[group][1][lane];
         amax[index] = row_storage[group][0][lane];
         lse[index] = total == 0.0f ? NAN : amax[index] + log(total);
