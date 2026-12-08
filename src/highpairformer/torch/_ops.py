@@ -164,22 +164,61 @@ class _TriangleAttentionFn(torch.autograd.Function):
         has_mask: bool,
         stats: bool,
     ) -> tuple[torch.Tensor, ...]:
-        ctx.save_for_backward(q, k, v, bias, keep if has_mask else None)
+        out, lse, amax = _mps.mps_attention_forward(
+            q, k, v, bias, keep, scale, sequence_major=sequence_major, has_mask=has_mask, stats=True
+        )
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(q, k, v, bias, keep if has_mask else None, out, lse)
         ctx.scale = scale
         ctx.sequence_major = sequence_major
+        ctx.has_mask = has_mask
         ctx.stats = stats
-        return _mps.mps_attention_forward(
-            q, k, v, bias, keep, scale, sequence_major=sequence_major, has_mask=has_mask, stats=stats
-        )
+        return (out, lse, amax) if stats else (out,)
 
     @staticmethod
     def backward(ctx: Any, *grad_outputs: torch.Tensor | None) -> tuple[torch.Tensor | None, ...]:
-        def ref(*xs: Any) -> tuple[torch.Tensor, ...]:
-            out, lse, amax = _triattn_reference(*xs, scale=ctx.scale, sequence_major=ctx.sequence_major)
-            return (out, lse, amax) if ctx.stats else (out,)
+        q, k, v, bias, keep, out, lse = ctx.saved_tensors
+        dout = grad_outputs[0]
+        dlse = grad_outputs[1] if ctx.stats and len(grad_outputs) > 1 else None
+        damax = grad_outputs[2] if ctx.stats and len(grad_outputs) > 2 else None
+        if damax is not None:
+            def ref(*xs: Any) -> tuple[torch.Tensor, ...]:
+                r_out, r_lse, r_amax = _triattn_reference(*xs, scale=ctx.scale, sequence_major=ctx.sequence_major)
+                return (r_out, r_lse, r_amax) if ctx.stats else (r_out,)
 
-        grads = _recompute_backward(ref, ctx.saved_tensors, ctx.needs_input_grad[:5], grad_outputs)
-        return (*grads, None, None, None, None)
+            grads = _recompute_backward(ref, (q, k, v, bias, keep), ctx.needs_input_grad[:5], grad_outputs)
+            return (*grads, None, None, None, None)
+
+        needs = ctx.needs_input_grad[:4]
+        if not any(needs) or (dout is None and dlse is None):
+            return (None,) * 9
+
+        dq, dk, dv, db = _mps.mps_attention_backward(
+            q,
+            k,
+            v,
+            bias,
+            keep,
+            ctx.scale,
+            out,
+            lse,
+            dout,
+            dlse,
+            sequence_major=ctx.sequence_major,
+            has_mask=ctx.has_mask,
+            additive_mask=False,
+        )
+        return (
+            dq if needs[0] else None,
+            dk if needs[1] else None,
+            dv if needs[2] else None,
+            db if needs[3] else None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
 
 
 def triangle_attention(

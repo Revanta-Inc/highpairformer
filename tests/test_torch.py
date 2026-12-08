@@ -291,3 +291,55 @@ def test_mps_attention_register_q_follows_gpu_generation(monkeypatch: pytest.Mon
             q, q, q, bias, keep, 1.0, sequence_major=True, has_mask=False, stats=False
         )
         assert seen[-1] is expected
+
+
+@requires_torch_mps
+@pytest.mark.parametrize(
+    "layout,dtype,d,tol",
+    [
+        ("BNSHD", torch.float32, 32, 2e-4),
+        ("BNHSD", torch.float16, 32, 3e-2),
+        ("BNSHD", torch.bfloat16, 32, 8e-2),
+        ("BNSHD", torch.float32, 64, 3e-4),
+        ("BNHSD", torch.float16, 128, 4e-2),
+    ],
+)
+def test_mps_attention_fused_backward_dispatch_and_parity(
+    monkeypatch: pytest.MonkeyPatch, layout: str, dtype: torch.dtype, d: int, tol: float
+) -> None:
+    from highpairformer.torch import _mps
+
+    calls = [0]
+    orig = _mps.mps_attention_backward
+
+    def spy(*args, **kwargs):
+        calls[0] += 1
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(_mps, "mps_attention_backward", spy)
+    torch.manual_seed(97 + d)
+    dev = torch.device("mps")
+    b, n, h, sq, sk = 1, 5, 2, 23, 19
+    q_shape = (b, n, h, sq, d) if layout == "BNHSD" else (b, n, sq, h, d)
+    k_shape = (b, n, h, sk, d) if layout == "BNHSD" else (b, n, sk, h, d)
+    q = (torch.randn(q_shape, device=dev) * 0.5).to(dtype)
+    k = (torch.randn(k_shape, device=dev) * 0.5).to(dtype)
+    v = (torch.randn(k_shape, device=dev) * 0.5).to(dtype)
+    bias = torch.randn((b, 1, h, sq, sk), device=dev, dtype=torch.float32) * 0.5
+    mask = (torch.rand((b, n, 1, 1, sk), device=dev) > 0.25).float()
+    mask[:, 0] = 0.0  # Fully-masked row.
+    w_out = torch.randn(q_shape, device=dev, dtype=torch.float32) * 0.5
+    w_lse = torch.randn((b, n, h, sq, 1), device=dev, dtype=torch.float32) * 0.25
+
+    def run(fb: bool):
+        xs = tuple(t.detach().clone().requires_grad_(True) for t in (q, k, v, bias))
+        o, lse, _ = hpt.triangle_attention(*xs, mask=mask, return_aux=True, layout=layout, fallback=fb)
+        ((o.float() * w_out).sum() + (lse * w_lse).sum()).backward()
+        return [t.grad for t in xs]
+
+    gm = run(False)
+    assert calls[0] == 1
+    gr = run(True)
+    for a, b_ in zip(gm, gr, strict=True):
+        assert a is not None and b_ is not None
+        np.testing.assert_allclose(a.float().cpu().numpy(), b_.float().cpu().numpy(), atol=tol, rtol=tol)

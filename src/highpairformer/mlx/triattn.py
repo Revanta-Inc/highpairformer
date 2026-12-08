@@ -6,8 +6,20 @@ from typing import cast
 
 import mlx.core as mx
 
-from highpairformer.kernels.metal._attention import AttentionTile, simd_attention_tile
-from highpairformer.kernels.metal._shaders import ATTENTION, ATTENTION_D32_16Q, ATTENTION_D32_16Q_HEADER
+from highpairformer.kernels.metal._attention import (
+    AttentionTile,
+    attention_bwd_groups,
+    simd_attention_bwd_dkdv_tile,
+    simd_attention_bwd_dq_tile,
+    simd_attention_tile,
+)
+from highpairformer.kernels.metal._shaders import (
+    ATTENTION,
+    ATTENTION_BWD_DKDV,
+    ATTENTION_BWD_DQ,
+    ATTENTION_D32_16Q,
+    ATTENTION_D32_16Q_HEADER,
+)
 from highpairformer.mlx import _metal, _tensorops
 from highpairformer.mlx._metal import SIMD_HEADER, Unavailable, metal_kernel, use_metal, with_transforms
 
@@ -34,6 +46,149 @@ def _attention_d32_16q_kernel(*, stats: bool = True) -> Callable:
         header=("" if stats else "#define HPF_OUTPUT_ONLY 1\n") + SIMD_HEADER + ATTENTION_D32_16Q_HEADER,
         source=ATTENTION_D32_16Q,
     )
+
+
+@cache
+def _attention_lse_kernel() -> Callable:
+    return metal_kernel(
+        name="hpf_attention_lse",
+        input_names=["q", "k", "bias", "keep", "scale"],
+        output_names=["lse"],
+        header="#define HPF_LSE_ONLY 1\n" + SIMD_HEADER,
+        source=ATTENTION,
+    )
+
+
+@cache
+def _attention_bwd_dq_kernel() -> Callable:
+    return metal_kernel(
+        name="hpf_attention_bwd_dq",
+        input_names=["q", "k", "v", "bias", "lse", "delta", "dout", "keep", "any_mask", "scale"],
+        output_names=["dq"],
+        header=SIMD_HEADER,
+        source=ATTENTION_BWD_DQ,
+    )
+
+
+@cache
+def _attention_bwd_dkdv_kernel() -> Callable:
+    return metal_kernel(
+        name="hpf_attention_bwd_dkdv",
+        input_names=["q", "k", "v", "bias", "lse", "delta", "dout", "keep", "any_mask", "scale", "groups"],
+        output_names=["dk", "dv", "db"],
+        header=SIMD_HEADER,
+        source=ATTENTION_BWD_DKDV,
+    )
+
+
+def _simd_lse(
+    q: mx.array,
+    k: mx.array,
+    bias: mx.array,
+    keep: mx.array,
+    scale: mx.array,
+    *,
+    sequence_major: bool,
+    has_mask: bool,
+) -> mx.array:
+    batch, rows = q.shape[:2]
+    sq, heads = (q.shape[2], q.shape[3]) if sequence_major else (q.shape[3], q.shape[2])
+    tile = _attention_tile(q.shape[-1], q.dtype, sq, tensorops=False, stats=True)
+    bq = tile.queries_per_threadgroup
+    threads = tile.simdgroups_per_threadgroup * 32
+    shape = (batch, rows, heads, sq, 1)
+    return _attention_lse_kernel()(
+        inputs=[q, k, bias, keep, scale],
+        template=[
+            ("T", q.dtype),
+            ("DP", tile.padded_head_width),
+            ("BQ", bq),
+            ("BK", tile.keys_per_tile),
+            ("SequenceMajor", sequence_major),
+            ("HasMask", has_mask),
+            ("RegisterQ", tile.register_q),
+        ],
+        grid=(threads * ((sq + bq - 1) // bq), batch * rows, heads),
+        threadgroup=(threads, 1, 1),
+        output_shapes=[shape],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
+def _simd_backward(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    bias: mx.array,
+    keep: mx.array,
+    scale: mx.array,
+    out: mx.array,
+    lse: mx.array,
+    dout: mx.array,
+    dlse: mx.array | None = None,
+    *,
+    sequence_major: bool,
+    has_mask: bool,
+    additive_mask: bool,
+) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+    batch, rows = q.shape[:2]
+    sq, heads = (q.shape[2], q.shape[3]) if sequence_major else (q.shape[3], q.shape[2])
+    sk = k.shape[2] if sequence_major else k.shape[3]
+    width = q.shape[-1]
+
+    dout_t = dout.astype(q.dtype)
+    delta = mx.sum(out.astype(mx.float32) * dout_t.astype(mx.float32), axis=-1)
+    if sequence_major:
+        delta = delta.swapaxes(2, 3)
+    if dlse is not None:
+        delta = delta - dlse.astype(mx.float32)[..., 0]
+    lse32 = lse.astype(mx.float32)
+    any_mask = mx.any(keep, axis=-1) if has_mask else mx.array([[True]])
+
+    dq_tile = simd_attention_bwd_dq_tile(width)
+    dq_bq = dq_tile.queries_per_tile
+    dq_threads = dq_tile.simdgroups_per_threadgroup * 32
+    dq = _attention_bwd_dq_kernel()(
+        inputs=[q, k, v, bias, lse32, delta, dout_t, keep, any_mask, scale],
+        template=[
+            ("T", q.dtype),
+            ("DP", dq_tile.padded_head_width),
+            ("BQ", dq_bq),
+            ("BK", dq_tile.keys_per_tile),
+            ("SequenceMajor", sequence_major),
+            ("HasMask", has_mask),
+            ("AdditiveMask", additive_mask),
+            ("RegisterQ", dq_tile.register_tile),
+        ],
+        grid=(dq_threads * ((sq + dq_bq - 1) // dq_bq), batch * rows, heads),
+        threadgroup=(dq_threads, 1, 1),
+        output_shapes=[q.shape],
+        output_dtypes=[q.dtype],
+    )[0]
+
+    dkdv_tile = simd_attention_bwd_dkdv_tile(width, _MSL_DTYPE[q.dtype])
+    dkdv_bk = dkdv_tile.keys_per_tile
+    dkdv_threads = dkdv_tile.simdgroups_per_threadgroup * 32
+    groups = attention_bwd_groups(batch, rows, heads, sq, sk)
+    dk, dv, db_partial = _attention_bwd_dkdv_kernel()(
+        inputs=[q, k, v, bias, lse32, delta, dout_t, keep, any_mask, scale, mx.array(groups, mx.uint32)],
+        template=[
+            ("T", q.dtype),
+            ("DP", dkdv_tile.padded_head_width),
+            ("BQ", dkdv_tile.queries_per_tile),
+            ("BK", dkdv_bk),
+            ("SequenceMajor", sequence_major),
+            ("HasMask", has_mask),
+            ("AdditiveMask", additive_mask),
+            ("RegisterKV", dkdv_tile.register_tile),
+        ],
+        grid=(dkdv_threads * ((sk + dkdv_bk - 1) // dkdv_bk), batch * groups, heads),
+        threadgroup=(dkdv_threads, 1, 1),
+        output_shapes=[k.shape, v.shape, (batch, groups, heads, sq, sk)],
+        output_dtypes=[k.dtype, v.dtype, mx.float32],
+    )
+    db = db_partial.sum(axis=1)
+    return dq, dk, dv, db
 
 
 def _attention_tile(width: int, dtype: mx.Dtype, sq: int, *, tensorops: bool, stats: bool = True) -> AttentionTile:
@@ -213,7 +368,34 @@ def _forward(sequence_major: bool, has_mask: bool, tensorops: bool) -> Callable:
         out, lse, amax = dispatch(q, k, v, bias, keep, scale, sequence_major=sequence_major, has_mask=has_mask)
         return out, lse, amax
 
-    return with_transforms(metal, partial(_reference, sequence_major=sequence_major, has_mask=has_mask), outputs=3)
+    def vjp(
+        primals: tuple[mx.array, ...],
+        cotangents: tuple[mx.array, ...],
+        output: tuple[mx.array, mx.array, mx.array],
+    ) -> tuple[mx.array, ...]:
+        q, k, v, bias, keep, scale = primals
+        dout, dlse, _ = cotangents
+        out, lse, _ = output
+        dq, dk, dv, db = _simd_backward(
+            q,
+            k,
+            v,
+            bias,
+            keep,
+            scale,
+            out,
+            lse,
+            dout,
+            dlse,
+            sequence_major=sequence_major,
+            has_mask=has_mask,
+            additive_mask=True,
+        )
+        return dq, dk, dv, db, mx.zeros_like(keep), mx.zeros_like(scale)
+
+    return with_transforms(
+        metal, partial(_reference, sequence_major=sequence_major, has_mask=has_mask), outputs=3, vjp_fn=vjp
+    )
 
 
 def _use_tensorops(dtype: mx.Dtype, backend: str, width: int) -> bool:
@@ -237,7 +419,27 @@ def _forward_output_only(sequence_major: bool, has_mask: bool) -> Callable:
     ) -> mx.array:
         return _reference(q, k, v, bias, keep, scale, sequence_major=sequence_major, has_mask=has_mask)[0]
 
-    return with_transforms(metal, ref)
+    def vjp(primals: tuple[mx.array, ...], cotangent: mx.array, output: mx.array) -> tuple[mx.array, ...]:
+        q, k, v, bias, keep, scale = primals
+        lse = _simd_lse(q, k, bias, keep, scale, sequence_major=sequence_major, has_mask=has_mask)
+        dq, dk, dv, db = _simd_backward(
+            q,
+            k,
+            v,
+            bias,
+            keep,
+            scale,
+            output,
+            lse,
+            cotangent,
+            None,
+            sequence_major=sequence_major,
+            has_mask=has_mask,
+            additive_mask=True,
+        )
+        return dq, dk, dv, db, mx.zeros_like(keep), mx.zeros_like(scale)
+
+    return with_transforms(metal, ref, vjp_fn=vjp)
 
 
 def _triangle_attention_impl(

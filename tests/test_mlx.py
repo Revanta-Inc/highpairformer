@@ -734,3 +734,84 @@ def test_attention_d32_extreme_scales(dtype: mx.Dtype) -> None:
         )
         np.testing.assert_allclose(np.asarray(lm), np.asarray(lr), atol=tol, rtol=tol)
         np.testing.assert_allclose(np.asarray(am), np.asarray(ar), atol=tol, rtol=tol)
+
+
+@pytest.mark.parametrize(
+    "dtype,layout,d,sq,sk,tol",
+    [
+        (mx.float32, "BNHSD", 16, 19, 23, 2e-4),
+        (mx.float32, "BNSHD", 31, 41, 35, 3e-4),
+        (mx.float16, "BNSHD", 32, 35, 39, 3e-2),
+        (mx.bfloat16, "BNHSD", 32, 35, 39, 8e-2),
+        (mx.float32, "BNSHD", 64, 35, 33, 3e-4),
+        (mx.float16, "BNHSD", 128, 19, 21, 4e-2),
+        (mx.float32, "BNSHD", 128, 19, 21, 5e-4),
+    ],
+)
+def test_triangle_attention_fused_metal_backward_parity(
+    monkeypatch: pytest.MonkeyPatch,
+    dtype: mx.Dtype,
+    layout: str,
+    d: int,
+    sq: int,
+    sk: int,
+    tol: float,
+) -> None:
+    from highpairformer.mlx import triattn
+
+    bwd_calls = _count_calls(monkeypatch, triattn, "_simd_backward")
+    rng = np.random.default_rng(163 + d)
+    b, n, h = 1, 5, 2
+    q_shape = (b, n, h, sq, d) if layout == "BNHSD" else (b, n, sq, h, d)
+    k_shape = (b, n, h, sk, d) if layout == "BNHSD" else (b, n, sk, h, d)
+    q = mx.array(rng.standard_normal(q_shape).astype(np.float32) * 0.5).astype(dtype)
+    k = mx.array(rng.standard_normal(k_shape).astype(np.float32) * 0.5).astype(dtype)
+    v = mx.array(rng.standard_normal(k_shape).astype(np.float32) * 0.5).astype(dtype)
+    bias = mx.array(rng.standard_normal((b, 1, h, sq, sk)).astype(np.float32) * 0.5)
+    mask_np = rng.random((b, n, 1, 1, sk)) > 0.25
+    mask_np[:, 0] = False  # Exercise fully-masked row handling in backward.
+    mask = mx.array(mask_np.astype(np.float32))
+    w_out = mx.array(rng.standard_normal(q_shape).astype(np.float32) * 0.5)
+    w_lse = mx.array(rng.standard_normal((b, n, h, sq, 1)).astype(np.float32) * 0.25)
+
+    def loss(qa: mx.array, ka: mx.array, va: mx.array, ba: mx.array, *, fb: bool) -> mx.array:
+        o, lse, _ = hp.triangle_attention(qa, ka, va, ba, mask, layout=layout, fallback=fb)
+        return mx.sum(o.astype(mx.float32) * w_out) + mx.sum(lse * w_lse)
+
+    gm = mx.grad(lambda qa, ka, va, ba: loss(qa, ka, va, ba, fb=False), argnums=(0, 1, 2, 3))(q, k, v, bias)
+    assert bwd_calls[0] == 1
+    gr = mx.grad(lambda qa, ka, va, ba: loss(qa, ka, va, ba, fb=True), argnums=(0, 1, 2, 3))(q, k, v, bias)
+    mx.eval(*gm, *gr)
+    for a, b_ in zip(gm, gr, strict=True):
+        np.testing.assert_allclose(
+            np.asarray(a.astype(mx.float32)), np.asarray(b_.astype(mx.float32)), atol=tol, rtol=tol
+        )
+
+
+def test_biased_attention_fused_metal_backward_full_mask(monkeypatch: pytest.MonkeyPatch) -> None:
+    from highpairformer.mlx import attention as attn_mod
+
+    lse_calls = _count_calls(monkeypatch, attn_mod, "_simd_lse")
+    bwd_calls = _count_calls(monkeypatch, attn_mod, "_simd_backward")
+    rng = np.random.default_rng(179)
+    q = mx.array(rng.standard_normal((2, 23, 4, 32)).astype(np.float32) * 0.5)
+    k = mx.array(rng.standard_normal((2, 19, 4, 32)).astype(np.float32) * 0.5)
+    v = mx.array(rng.standard_normal((2, 19, 4, 32)).astype(np.float32) * 0.5)
+    bias = mx.array(rng.standard_normal((1, 4, 23, 19)).astype(np.float32) * 0.5)
+    mask_np = rng.random((2, 1, 1, 19)) > 0.3
+    mask_np[0] = False
+    mask = mx.array(mask_np.astype(np.float32))
+    w_out = mx.array(rng.standard_normal((2, 23, 4, 32)).astype(np.float32) * 0.5)
+
+    gm = mx.grad(
+        lambda qa, ka, va, ba: mx.sum(hp.biased_attention(qa, ka, va, ba, mask, fallback=False) * w_out),
+        argnums=(0, 1, 2, 3),
+    )(q, k, v, bias)
+    assert lse_calls[0] == 1 and bwd_calls[0] == 1
+    gr = mx.grad(
+        lambda qa, ka, va, ba: mx.sum(hp.biased_attention(qa, ka, va, ba, mask, fallback=True) * w_out),
+        argnums=(0, 1, 2, 3),
+    )(q, k, v, bias)
+    mx.eval(*gm, *gr)
+    for a, b_ in zip(gm, gr, strict=True):
+        np.testing.assert_allclose(np.asarray(a), np.asarray(b_), atol=2e-4, rtol=2e-4)
