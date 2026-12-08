@@ -869,6 +869,8 @@ if mx is not None:
         "expm1": mx.expm1,
         "log": mx.log,
         "log1p": mx.log1p,
+        "log2": mx.log2,
+        "log10": mx.log10,
         "sqrt": mx.sqrt,
         "rsqrt": mx.rsqrt,
         "square": mx.square,
@@ -879,6 +881,8 @@ if mx is not None:
         "acos": mx.arccos,
         "atan": mx.arctan,
         "asinh": mx.arcsinh,
+        "acosh": mx.arccosh,
+        "atanh": mx.arctanh,
         "sinh": mx.sinh,
         "cosh": mx.cosh,
         "tanh": mx.tanh,
@@ -1775,6 +1779,11 @@ def _eval_eqn(
         return [_scaled_bessel_i(vals[0], 0 if name == "bessel_i0e" else 1)]
     if name == "erfc":
         return [mx.array(1.0, dtype=vals[0].dtype) - mx.erf(vals[0])]
+    if name == "one_minus_square":
+        one = mx.array(1, dtype=vals[0].dtype)
+        return [mx.multiply(mx.subtract(one, vals[0]), mx.add(one, vals[0]))]
+    if name == "exp2":
+        return [mx.exp(mx.multiply(vals[0], mx.array(math.log(2.0), dtype=vals[0].dtype)))]
     if name == "not":
         return [mx.logical_not(vals[0]) if vals[0].dtype == mx.bool_ else mx.bitwise_invert(vals[0])]
     if name in ("copy", "stop_gradient", "random_wrap", "random_unwrap"):

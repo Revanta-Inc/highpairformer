@@ -1777,3 +1777,25 @@ def test_checkpoint_inside_scan_dispatches_metal_fwd_and_bwd_for_swiglu_and_tria
     np.testing.assert_allclose(float(val_m), float(val_r), atol=1e-1, rtol=5e-2)
     for gm, gr in zip(grads_m, grads_r, strict=True):
         np.testing.assert_allclose(np.asarray(gm, np.float32), np.asarray(gr, np.float32), atol=1e-1, rtol=5e-2)
+
+
+@requires_mlx_metal
+@pytest.mark.parametrize("dtype,tol", [(jnp.float32, 1e-5), (jnp.float16, 5e-3), (jnp.bfloat16, 2e-2)])
+def test_tanh_one_minus_square_and_extra_unary_grads(dtype: jnp.dtype, tol: float) -> None:
+    x = jnp.asarray([-3.0, -0.7, 0.0, 0.4, 2.5], dtype=dtype)
+    xp = jnp.asarray([1.2, 1.8, 3.0], dtype=dtype)
+    xu = jnp.asarray([-0.6, 0.0, 0.5], dtype=dtype)
+
+    def loss(a: jax.Array, b: jax.Array, c: jax.Array) -> jax.Array:
+        return (
+            jnp.sum(jnp.tanh(a) * 2.0)
+            + jnp.sum(jnp.exp2(a * 0.25))
+            + jnp.sum(jnp.log2(b) + jnp.log10(b) + jnp.arccosh(b))
+            + jnp.sum(jnp.arctanh(c))
+        ).astype(jnp.float32)
+
+    val_m, grads_m = cueq.value_and_grad(loss, argnums=(0, 1, 2))(x, xp, xu)
+    val_r, grads_r = jax.value_and_grad(loss, argnums=(0, 1, 2))(x, xp, xu)
+    np.testing.assert_allclose(float(val_m), float(val_r), atol=tol, rtol=tol)
+    for gm, gr in zip(grads_m, grads_r, strict=True):
+        np.testing.assert_allclose(np.asarray(gm, np.float32), np.asarray(gr, np.float32), atol=tol, rtol=tol)
