@@ -34,9 +34,12 @@ __all__ = [
     "compile_stage",
     "is_tracing",
     "mark_attention",
+    "mark_factored_swiglu_gather",
     "mark_swiglu",
     "mark_triattn",
     "mark_trimul",
+    "mark_weighted_rigid_align",
+    "mark_windowed_attention",
     "mx_to_jax",
     "supports_swiglu",
     "to_jax_aval",
@@ -1144,6 +1147,174 @@ def _register_attention_bwd_handler(name: str, *, has_mask: bool, scale: float) 
     _register_custom(name, handler, nin=8 if has_mask else 7, nout=4)
 
 
+def mark_windowed_attention(
+    q: Any,
+    k: Any,
+    v: Any,
+    bias: Any,
+    mask: Any | None,
+    *,
+    window_queries: int,
+    window_keys: int,
+    scale: float,
+    q_bias: Any | None = None,
+    gate: Any | None = None,
+    fallback: Callable[..., Any],
+) -> Any:
+    """Emit a named ``jit`` node for in-place sliding-window biased attention on MLX."""
+    has_mask = mask is not None
+    has_q_bias = q_bias is not None
+    has_gate = gate is not None
+    scale_f = float(scale)
+    tag = (
+        f"{window_queries}_{window_keys}_{int(has_mask)}_{int(has_q_bias)}_{int(has_gate)}_"
+        f"{_encode_eps(scale_f)}"
+    )
+    name = f"hpf_mlx_win_attn_{tag}"
+    if name not in _CUSTOM_HANDLERS:
+        _register_windowed_attention_handler(
+            name,
+            window_queries=window_queries,
+            window_keys=window_keys,
+            scale=scale_f,
+            has_mask=has_mask,
+            has_q_bias=has_q_bias,
+            has_gate=has_gate,
+        )
+
+    args: list[Any] = [q, k, v, bias]
+    if has_mask:
+        args.append(mask)
+    if has_q_bias:
+        args.append(q_bias)
+    if has_gate:
+        args.append(gate)
+
+    def _call_ref(*xs: Any) -> Any:
+        idx = 4
+        m = xs[idx] if has_mask else None
+        idx += int(has_mask)
+        qb = xs[idx] if has_q_bias else None
+        idx += int(has_q_bias)
+        g = xs[idx] if has_gate else None
+        return fallback(xs[0], xs[1], xs[2], xs[3], m, q_bias=qb, gate=g)
+
+    return _named_jit(name, _call_ref)(*args)
+
+
+def _register_windowed_attention_handler(
+    name: str,
+    *,
+    window_queries: int,
+    window_keys: int,
+    scale: float,
+    has_mask: bool,
+    has_q_bias: bool,
+    has_gate: bool,
+) -> None:
+    nin = 4 + int(has_mask) + int(has_q_bias) + int(has_gate)
+
+    def handler(*args: Any) -> Any:
+        from highpairformer import mlx as hpf
+
+        q, k, v, bias = args[:4]
+        idx = 4
+        mask = args[idx] if has_mask else None
+        idx += int(has_mask)
+        q_bias = args[idx] if has_q_bias else None
+        idx += int(has_q_bias)
+        gate = args[idx] if has_gate else None
+        if q.ndim < 3 or k.shape != q.shape or v.shape != q.shape or q.shape[-1] != 32 or q.size == 0:
+            return None
+        if q_bias is not None and q_bias.ndim > 2:
+            return None
+        return hpf.windowed_biased_attention(
+            q,
+            k,
+            v,
+            bias,
+            mask,
+            window_queries=window_queries,
+            window_keys=window_keys,
+            scale=scale,
+            q_bias=q_bias,
+            gate=gate,
+        )
+
+    _register_custom(name, handler, nin=nin, nout=1)
+
+
+def mark_factored_swiglu_gather(
+    a: Any,
+    b: Any,
+    c: Any,
+    hq: Any,
+    ca: Any,
+    cb: Any,
+    ids: Any,
+    *,
+    inv_scale: float = 1.0,
+    out_dtype: Any,
+    fallback: Callable[..., Any],
+) -> Any:
+    """Emit a named ``jit`` node for fused token-to-atom gather + combine + SwiGLU on MLX."""
+    odt = jnp.dtype(out_dtype)
+    scale_f = float(inv_scale)
+    name = f"hpf_mlx_factored_swiglu_gather_{odt.name}_{_encode_eps(scale_f)}"
+    if name not in _CUSTOM_HANDLERS:
+        _register_factored_swiglu_gather_handler(name, inv_scale=scale_f, out_dtype_name=odt.name)
+
+    return _named_jit(name, fallback)(a, b, c, hq, ca, cb, ids)
+
+
+def _register_factored_swiglu_gather_handler(name: str, *, inv_scale: float, out_dtype_name: str) -> None:
+    def handler(*args: Any) -> Any:
+        from highpairformer import mlx as hpf
+
+        a, b, c, hq, ca, cb, ids = args
+        if ids.ndim != 1 or hq.ndim < 2 or hq.size == 0:
+            return None
+        odt = getattr(mx, out_dtype_name, None)
+        if odt is None:
+            return None
+        return hpf.factored_swiglu_gather(
+            a, b, c, hq, ca, cb, ids, inv_scale=inv_scale, out_dtype=odt
+        )
+
+    _register_custom(name, handler, nin=7, nout=1)
+
+
+def mark_weighted_rigid_align(
+    src: Any,
+    dst: Any,
+    weights: Any,
+    *,
+    min_weight: float = 0.0,
+    fallback: Callable[..., Any],
+) -> Any:
+    """Emit a named ``jit`` node for single-kernel Metal weighted Kabsch rigid alignment on MLX."""
+    mw = float(min_weight)
+    name = f"hpf_mlx_weighted_rigid_align_{_encode_eps(mw)}"
+    if name not in _CUSTOM_HANDLERS:
+        _register_weighted_rigid_align_handler(name, min_weight=mw)
+
+    return _named_jit(name, fallback)(src, dst, weights)
+
+
+def _register_weighted_rigid_align_handler(name: str, *, min_weight: float) -> None:
+    def handler(*args: Any) -> Any:
+        from highpairformer import mlx as hpf
+
+        src, dst, weights = args
+        if src.ndim < 2 or dst.shape != src.shape or src.shape[-1] != 3 or src.size == 0:
+            return None
+        if weights.shape[-1] != src.shape[-2] or weights.ndim > src.ndim - 1:
+            return None
+        return hpf.weighted_rigid_align(src, dst, weights, min_weight=min_weight)
+
+    _register_custom(name, handler, nin=3, nout=1)
+
+
 def mark_triattn(
     q: Any,
     k: Any,
@@ -2063,6 +2234,17 @@ def _scaled_bessel_i(x: Any, order: int) -> Any:
     return (result if order == 0 else mx.sign(x) * result).astype(x.dtype)
 
 
+def _eigh(x: Any, *, lower: bool = True, subset_by_index: tuple[int, int] | None = None, **_: Any) -> list[Any]:
+    # MLX implements LAPACK eigh on CPU and returns (w, v); JAX's eigh primitive returns (v, w).
+    xf = x.astype(mx.float32)
+    w, v = mx.linalg.eigh(xf, UPLO="L" if lower else "U", stream=mx.cpu)
+    if subset_by_index is not None:
+        lo, hi = subset_by_index
+        w = w[..., lo:hi]
+        v = v[..., :, lo:hi]
+    return [v.astype(x.dtype), w.astype(x.dtype)]
+
+
 def _svd(x: Any, *, compute_uv: bool = True, full_matrices: bool = True) -> list[Any]:
     # MLX implements LAPACK SVD on the CPU stream; JAX's svd primitive returns (s, u, vt) or (s,).
     xf = x.astype(mx.float32)
@@ -2452,6 +2634,8 @@ def _eval_eqn(
         return [_dot_general(vals[0], vals[1], **p)]
     if name == "svd":
         return _svd(vals[0], compute_uv=p.get("compute_uv", True), full_matrices=p.get("full_matrices", True))
+    if name == "eigh":
+        return _eigh(vals[0], lower=p.get("lower", True), subset_by_index=p.get("subset_by_index"))
     if name == "lu":
         return _lu(vals[0])
     if name == "lu_pivots_to_permutation":
@@ -3651,6 +3835,7 @@ def _compilable_scan_cost(jaxpr: Jaxpr) -> int | None:
             "io_callback",
             "pure_callback",
             "svd",
+            "eigh",
             "lu",
             "triangular_solve",
         ):
@@ -3662,7 +3847,7 @@ def _compilable_scan_cost(jaxpr: Jaxpr) -> int | None:
             if inner_cost is None:
                 return None
             cost += eqn.params["length"] * max(1, inner_cost)
-            if cost > 20:
+            if cost > 32:
                 return None
         elif name == "jit":
             matched = _matches_custom(eqn)
@@ -3759,12 +3944,12 @@ def _eval_scan(
     carry_bytes = sum(a.nbytes for a in carry if isinstance(a, mx.array))
     if in_compile:
         eval_stride = 0
-    elif (
-        (scan_depth == 0 and length >= 4)
-        or carry_bytes >= (16 << 20)
-        or _get_jaxpr_plan(jaxpr, cache).has_host_callback
-    ):
+    elif carry_bytes >= (16 << 20) or _get_jaxpr_plan(jaxpr, cache).has_host_callback:
         eval_stride = 1
+    elif scan_depth == 0 and length >= 4:
+        # Small top-level carries (e.g. tiny proteins over long diffusion scans) are launch-bound
+        # rather than memory-bound, so batching 4 steps per async commit avoids command-buffer overhead.
+        eval_stride = 4 if (length >= 32 and carry_bytes < (128 << 10)) else 1
     elif length >= 16:
         eval_stride = 4
     else:

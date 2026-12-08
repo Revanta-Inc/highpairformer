@@ -7,6 +7,7 @@ from math import prod
 import mlx.core as mx
 
 from highpairformer.kernels.metal._shaders import (
+    FACTORED_SWIGLU_GATHER,
     GEMM_RESIDUAL_FP16,
     SWIGLU_BWD_UP_GATE_FP16,
     SWIGLU_GATE,
@@ -442,3 +443,128 @@ def swiglu_transition(
         return mx.addmm(x, gated, w3_c.T).reshape(shape)
     out = gated @ w3_c.T
     return (_residual(x, out, update) if residual else out).reshape(shape)
+
+
+@cache
+def _factored_swiglu_gather_kernel() -> Callable:
+    return metal_kernel(
+        name="hpf_factored_swiglu_gather",
+        input_names=["a", "b", "c", "hq", "ca", "cb", "ids", "inv_scale"],
+        output_names=["out"],
+        source=FACTORED_SWIGLU_GATHER,
+    )
+
+
+def _factored_swiglu_gather_reference(
+    a: mx.array,
+    b: mx.array,
+    c: mx.array,
+    hq: mx.array,
+    ca: mx.array,
+    cb: mx.array,
+    ids: mx.array,
+    inv_scale: mx.array,
+    *,
+    out_dtype: mx.Dtype,
+) -> mx.array:
+    h = (
+        ca[..., None].astype(mx.float32) * mx.take(a, ids, axis=1).astype(mx.float32)
+        + cb[..., None].astype(mx.float32) * mx.take(b, ids, axis=1).astype(mx.float32)
+        + mx.take(c, ids, axis=1).astype(mx.float32)
+        + hq.astype(mx.float32)
+    )
+    h1, h2 = mx.split(h, 2, axis=-1)
+    return ((h1 * mx.sigmoid(h1)) * h2 * inv_scale).astype(out_dtype)
+
+
+@cache
+def _factored_swiglu_gather_op(out_dtype: mx.Dtype) -> Callable:
+    kernel = _factored_swiglu_gather_kernel()
+
+    def metal(
+        a: mx.array,
+        b: mx.array,
+        c: mx.array,
+        hq: mx.array,
+        ca: mx.array,
+        cb: mx.array,
+        ids: mx.array,
+        inv_scale: mx.array,
+    ) -> mx.array:
+        m, n_atoms, two_h = hq.shape
+        hdim = two_h // 2
+        vec4 = hdim % 4 == 0
+        nx = hdim // 4 if vec4 else hdim
+        mn = m * n_atoms
+        tg_x = min(nx, 256)
+        tg_y = min(mn, 256 // tg_x)
+        return kernel(
+            inputs=[a, b, c, hq, ca, cb, ids, inv_scale],
+            template=[("OT", out_dtype), ("Vec4", vec4)],
+            grid=(nx, mn, 1),
+            threadgroup=(tg_x, tg_y, 1),
+            output_shapes=[(m, n_atoms, hdim)],
+            output_dtypes=[out_dtype],
+        )[0]
+
+    return with_transforms(metal, partial(_factored_swiglu_gather_reference, out_dtype=out_dtype))
+
+
+def factored_swiglu_gather(
+    a: mx.array,
+    b: mx.array,
+    c: mx.array,
+    hq: mx.array,
+    ca: mx.array,
+    cb: mx.array,
+    ids: mx.array,
+    *,
+    inv_scale: float = 1.0,
+    out_dtype: mx.Dtype | None = None,
+    fallback: bool | None = None,
+) -> mx.array:
+    """Fused token-to-atom gather + linear combine + SwiGLU activation.
+
+    Computes ``silu(h1) * h2 * inv_scale`` where
+    ``[h1 | h2] = ca * a[..., ids, :] + cb * b[..., ids, :] + c[..., ids, :] + hq``.
+    """
+    if hq.ndim < 2 or hq.shape[-1] % 2 or hq.shape[-1] == 0:
+        raise ValueError("hq must have shape [..., N, 2H] with positive H")
+    batch = hq.shape[:-2]
+    n_atoms, two_h = hq.shape[-2:]
+    m = prod(batch) if batch else 1
+    t1 = a.shape[-2]
+    if a.shape != (*batch, t1, two_h):
+        raise ValueError(f"a shape {a.shape} must match {(*batch, t1, two_h)}")
+    if b.shape[-2:] != (t1, two_h) or c.shape[-2:] != (t1, two_h) or b.shape != c.shape:
+        raise ValueError("b and c must match with trailing shape [T1, 2H]")
+    if ca.shape != (*batch, n_atoms) or cb.shape != (*batch, n_atoms):
+        raise ValueError(f"ca and cb must have shape {(*batch, n_atoms)}")
+    if ids.shape != (n_atoms,):
+        raise ValueError(f"ids must have shape ({n_atoms},), got {ids.shape}")
+
+    mc = prod(b.shape[:-2]) if b.ndim > 2 else 1
+    if mc not in (1, m):
+        raise ValueError(f"b/c batch size {mc} must be 1 or match m={m}")
+
+    odt = hq.dtype if out_dtype is None else out_dtype
+    a3 = mx.contiguous(a.reshape(m, t1, two_h))
+    b3 = mx.contiguous(b.reshape(mc, t1, two_h))
+    c3 = mx.contiguous(c.reshape(mc, t1, two_h))
+    hq3 = mx.contiguous(hq.reshape(m, n_atoms, two_h))
+    ca2 = mx.contiguous(ca.astype(mx.float32).reshape(m, n_atoms))
+    cb2 = mx.contiguous(cb.astype(mx.float32).reshape(m, n_atoms))
+    ids1 = mx.contiguous(ids.astype(mx.int32))
+    sc1 = mx.array([float(inv_scale)], dtype=mx.float32)
+
+    reason = None
+    supported = (mx.float16, mx.bfloat16, mx.float32)
+    if not hq.size or any(x.dtype not in supported for x in (a3, b3, c3, hq3)) or odt not in supported:
+        reason = "Metal factored_swiglu_gather requires nonempty float32/float16/bfloat16 tensors"
+
+    args = (a3, b3, c3, hq3, ca2, cb2, ids1, sc1)
+    if use_metal(fallback, reason):
+        out = _factored_swiglu_gather_op(odt)(*args)
+    else:
+        out = _factored_swiglu_gather_reference(*args, out_dtype=odt)
+    return out.reshape(*batch, n_atoms, two_h // 2)

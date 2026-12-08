@@ -3842,3 +3842,501 @@ ATTENTION_BWD_DKDV_D64 = """
         }
     }
 """
+
+# In-place sliding-window D=32 attention shader: 2 simdgroups = 64 threads = 32 queries per threadgroup.
+# Reads K and V directly from ungathered [..., N, H, 32] tensors (zero 4x gather copy),
+# optionally fuses +q_bias on Q load and *sigmoid(gate) on output write.
+WINDOWED_ATTENTION_D32_16Q = """
+    const uint tid = thread_index_in_threadgroup;
+    const uint simd = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+
+    const uint rows = q_shape[1];
+    const ulong n_atoms = q_shape[2];
+    const ulong heads = q_shape[3];
+    const uint nw = uint(bias_shape[1]);
+    const uint wq = uint(bias_shape[3]);
+    const uint wk = uint(bias_shape[4]);
+    const int pad_left = int((wk - wq) / 2);
+    const uint q_tiles_per_win = (wq + 31u) / 32u;
+
+    const uint w = threadgroup_position_in_grid.x / q_tiles_per_win;
+    const uint q_tile = threadgroup_position_in_grid.x % q_tiles_per_win;
+    const ulong row = threadgroup_position_in_grid.y;
+    const ulong head = threadgroup_position_in_grid.z;
+
+    const ulong stride = heads * 32ul;
+    const ulong qkv_base = row * n_atoms * stride + head * 32ul;
+    const ulong bias_base = ((row / rows * ulong(nw) + ulong(w)) * heads + head) * ulong(wq) * ulong(wk);
+
+    const uint ql0 = q_tile * 32u + simd * 16u + (((lane >> 1) & 3u) | ((lane >> 2) & 4u));
+    const uint ql1 = ql0 + 8u;
+    const uint qg0 = w * wq + ql0;
+    const uint qg1 = w * wq + ql1;
+    const uint col = ((lane & 8u) >> 1) + ((lane & 1u) << 1);
+
+    constexpr float LOG2E = 1.4426950408889634f;
+    const float sc_log2 = scale[0] * LOG2E;
+
+    using TileT = conditional_t<WidenBF16, float, T>;
+    constexpr bool PreScaleQ = is_same_v<TileT, float>;
+    constexpr uint PITCH = 32u + 8u;
+    alignas(16) threadgroup TileT keys[16u * PITCH];
+    alignas(16) threadgroup TileT values[16u * PITCH];
+
+    simdgroup_matrix<TileT, 8, 8> q_reg[2][4];
+    const bool vq0 = ql0 < wq;
+    const bool vq1 = ql1 < wq;
+    #pragma clang loop unroll(full)
+    for (uint d = 0; d < 4; ++d) {
+        ulong off0 = qkv_base + ulong(qg0) * stride + d * 8u + col;
+        ulong off1 = qkv_base + ulong(qg1) * stride + d * 8u + col;
+        float qb0 = HasQBias ? float(q_bias[head * 32ul + d * 8u + col]) : 0.0f;
+        float qb1 = HasQBias ? float(q_bias[head * 32ul + d * 8u + col + 1u]) : 0.0f;
+        if constexpr (PreScaleQ) {
+            q_reg[0][d].thread_elements()[0] = vq0 ? (float(q[off0]) + qb0) * sc_log2 : 0.0f;
+            q_reg[0][d].thread_elements()[1] = vq0 ? (float(q[off0 + 1u]) + qb1) * sc_log2 : 0.0f;
+            q_reg[1][d].thread_elements()[0] = vq1 ? (float(q[off1]) + qb0) * sc_log2 : 0.0f;
+            q_reg[1][d].thread_elements()[1] = vq1 ? (float(q[off1 + 1u]) + qb1) * sc_log2 : 0.0f;
+        } else {
+            q_reg[0][d].thread_elements()[0] = vq0 ? TileT(float(q[off0]) + qb0) : TileT(0);
+            q_reg[0][d].thread_elements()[1] = vq0 ? TileT(float(q[off0 + 1u]) + qb1) : TileT(0);
+            q_reg[1][d].thread_elements()[0] = vq1 ? TileT(float(q[off1]) + qb0) : TileT(0);
+            q_reg[1][d].thread_elements()[1] = vq1 ? TileT(float(q[off1 + 1u]) + qb1) : TileT(0);
+        }
+    }
+
+    float max0 = -INFINITY, max1 = -INFINITY;
+    float tot0 = 0.0f, tot1 = 0.0f;
+    simdgroup_float8x8 num[2][4];
+    #pragma clang loop unroll(full)
+    for (uint qm = 0; qm < 2; ++qm)
+        #pragma clang loop unroll(full)
+        for (uint d = 0; d < 4; ++d)
+            num[qm][d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const int k_win_base = int(w * wq) - pad_left;
+    const ulong keep_base = row * n_atoms;
+
+    for (uint block = 0; block < wk; block += 16u) {
+        int k_blk_start = k_win_base + int(block);
+        if (k_blk_start + 16 <= 0 || k_blk_start >= int(n_atoms)) {
+            continue;
+        }
+        #pragma clang loop unroll(full)
+        for (uint idx = tid; idx < 128u; idx += 64u) {
+            uint r = idx >> 3;
+            uint d = (idx & 7u) << 2;
+            int kg = k_blk_start + int(r);
+            using Quad = vec<TileT, 4>;
+            Quad kv(0), vv(0);
+            if (kg >= 0 && kg < int(n_atoms) && (block + r) < wk && (!HasMask || keep[keep_base + ulong(kg)])) {
+                ulong off = qkv_base + ulong(kg) * stride + d;
+                if constexpr (is_same_v<T, float> && is_same_v<TileT, float>) {
+                    kv = Quad(*reinterpret_cast<const device packed_float4*>(k + off));
+                    vv = Quad(*reinterpret_cast<const device packed_float4*>(v + off));
+                } else if constexpr (is_same_v<T, half> && is_same_v<TileT, half>) {
+                    kv = Quad(*reinterpret_cast<const device packed_half4*>(k + off));
+                    vv = Quad(*reinterpret_cast<const device packed_half4*>(v + off));
+                } else {
+                    kv = Quad(k[off], k[off + 1u], k[off + 2u], k[off + 3u]);
+                    vv = Quad(v[off], v[off + 1u], v[off + 2u], v[off + 3u]);
+                }
+            }
+            *reinterpret_cast<threadgroup Quad*>(keys + r * PITCH + d) = kv;
+            *reinterpret_cast<threadgroup Quad*>(values + r * PITCH + d) = vv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 dots[2][2];
+        #pragma clang loop unroll(full)
+        for (uint qm = 0; qm < 2; ++qm)
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 2; ++i)
+                dots[qm][i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+        #pragma clang loop unroll(full)
+        for (uint d = 0; d < 4; ++d) {
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 2; ++i) {
+                simdgroup_matrix<TileT, 8, 8> km;
+                simdgroup_load(km, keys + i * 8u * PITCH + d * 8u, PITCH, ulong2(0), true);
+                simdgroup_multiply_accumulate(dots[0][i], q_reg[0][d], km, dots[0][i]);
+                simdgroup_multiply_accumulate(dots[1][i], q_reg[1][d], km, dots[1][i]);
+            }
+        }
+
+        float lmax0 = -INFINITY, lmax1 = -INFINITY;
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 2; ++i) {
+            uint kl = block + i * 8u + col;
+            int kg0 = k_win_base + int(kl);
+            int kg1 = kg0 + 1;
+            bool ok0 = (kl < wk) && (kg0 >= 0) && (kg0 < int(n_atoms))
+                       && (!HasMask || keep[keep_base + ulong(kg0)]);
+            bool ok1 = (kl + 1u < wk) && (kg1 >= 0) && (kg1 < int(n_atoms))
+                       && (!HasMask || keep[keep_base + ulong(kg1)]);
+            ulong bo0 = bias_base + ulong(ql0) * ulong(wk) + ulong(kl);
+            ulong bo1 = bias_base + ulong(ql1) * ulong(wk) + ulong(kl);
+            float l00, l01, l10, l11;
+            if constexpr (PreScaleQ) {
+                l00 = (vq0 && ok0) ? fma(float(bias[bo0]), LOG2E, dots[0][i].thread_elements()[0]) : -INFINITY;
+                l01 = (vq0 && ok1) ? fma(float(bias[bo0 + 1u]), LOG2E, dots[0][i].thread_elements()[1]) : -INFINITY;
+                l10 = (vq1 && ok0) ? fma(float(bias[bo1]), LOG2E, dots[1][i].thread_elements()[0]) : -INFINITY;
+                l11 = (vq1 && ok1) ? fma(float(bias[bo1 + 1u]), LOG2E, dots[1][i].thread_elements()[1]) : -INFINITY;
+            } else {
+                l00 = (vq0 && ok0)
+                    ? fma(dots[0][i].thread_elements()[0], sc_log2, float(bias[bo0]) * LOG2E) : -INFINITY;
+                l01 = (vq0 && ok1)
+                    ? fma(dots[0][i].thread_elements()[1], sc_log2, float(bias[bo0 + 1u]) * LOG2E) : -INFINITY;
+                l10 = (vq1 && ok0)
+                    ? fma(dots[1][i].thread_elements()[0], sc_log2, float(bias[bo1]) * LOG2E) : -INFINITY;
+                l11 = (vq1 && ok1)
+                    ? fma(dots[1][i].thread_elements()[1], sc_log2, float(bias[bo1 + 1u]) * LOG2E) : -INFINITY;
+            }
+            dots[0][i].thread_elements()[0] = l00;
+            dots[0][i].thread_elements()[1] = l01;
+            dots[1][i].thread_elements()[0] = l10;
+            dots[1][i].thread_elements()[1] = l11;
+            lmax0 = max(lmax0, max(l00, l01));
+            lmax1 = max(lmax1, max(l10, l11));
+        }
+        lmax0 = max(lmax0, simd_shuffle_xor(lmax0, ushort(1)));
+        lmax0 = max(lmax0, simd_shuffle_xor(lmax0, ushort(8)));
+        lmax1 = max(lmax1, simd_shuffle_xor(lmax1, ushort(1)));
+        lmax1 = max(lmax1, simd_shuffle_xor(lmax1, ushort(8)));
+        float nmax0 = max(max0, lmax0), nmax1 = max(max1, lmax1);
+        float resc0 = (max0 == -INFINITY || nmax0 == -INFINITY) ? 0.0f : metal::fast::exp2(max0 - nmax0);
+        float resc1 = (max1 == -INFINITY || nmax1 == -INFINITY) ? 0.0f : metal::fast::exp2(max1 - nmax1);
+        float lsum0 = 0.0f, lsum1 = 0.0f;
+        using ProbT = conditional_t<is_same_v<TileT, half>, half, float>;
+        simdgroup_matrix<ProbT, 8, 8> p_m[2][2];
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 2; ++i) {
+            float d00 = dots[0][i].thread_elements()[0], d01 = dots[0][i].thread_elements()[1];
+            float d10 = dots[1][i].thread_elements()[0], d11 = dots[1][i].thread_elements()[1];
+            float w00 = d00 == -INFINITY ? 0.0f : metal::fast::exp2(d00 - nmax0);
+            float w01 = d01 == -INFINITY ? 0.0f : metal::fast::exp2(d01 - nmax0);
+            float w10 = d10 == -INFINITY ? 0.0f : metal::fast::exp2(d10 - nmax1);
+            float w11 = d11 == -INFINITY ? 0.0f : metal::fast::exp2(d11 - nmax1);
+            p_m[0][i].thread_elements()[0] = ProbT(w00);
+            p_m[0][i].thread_elements()[1] = ProbT(w01);
+            p_m[1][i].thread_elements()[0] = ProbT(w10);
+            p_m[1][i].thread_elements()[1] = ProbT(w11);
+            lsum0 += w00 + w01;
+            lsum1 += w10 + w11;
+        }
+        lsum0 += simd_shuffle_xor(lsum0, ushort(1));
+        lsum0 += simd_shuffle_xor(lsum0, ushort(8));
+        lsum1 += simd_shuffle_xor(lsum1, ushort(1));
+        lsum1 += simd_shuffle_xor(lsum1, ushort(8));
+        tot0 = resc0 * tot0 + lsum0;
+        tot1 = resc1 * tot1 + lsum1;
+        max0 = nmax0;
+        max1 = nmax1;
+
+        #pragma clang loop unroll(full)
+        for (uint d = 0; d < 4; ++d) {
+            num[0][d].thread_elements()[0] *= resc0;
+            num[0][d].thread_elements()[1] *= resc0;
+            num[1][d].thread_elements()[0] *= resc1;
+            num[1][d].thread_elements()[1] *= resc1;
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 2; ++i) {
+                simdgroup_matrix<TileT, 8, 8> vm;
+                simdgroup_load(vm, values + i * 8u * PITCH + d * 8u, PITCH);
+                if constexpr (is_same_v<TileT, ProbT>) {
+                    simdgroup_multiply_accumulate(num[0][d], p_m[0][i], vm, num[0][d]);
+                    simdgroup_multiply_accumulate(num[1][d], p_m[1][i], vm, num[1][d]);
+                } else {
+                    simdgroup_float8x8 vf;
+                    vf.thread_elements()[0] = float(vm.thread_elements()[0]);
+                    vf.thread_elements()[1] = float(vm.thread_elements()[1]);
+                    simdgroup_multiply_accumulate(num[0][d], p_m[0][i], vf, num[0][d]);
+                    simdgroup_multiply_accumulate(num[1][d], p_m[1][i], vf, num[1][d]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint ql_pair[2] = {ql0, ql1};
+    const uint qg_pair[2] = {qg0, qg1};
+    const float tot_pair[2] = {tot0, tot1};
+    #pragma clang loop unroll(full)
+    for (uint qm = 0; qm < 2; ++qm) {
+        if (ql_pair[qm] < wq) {
+            float inv = tot_pair[qm] > 0.0f ? (1.0f / tot_pair[qm]) : 0.0f;
+            ulong base = qkv_base + ulong(qg_pair[qm]) * stride;
+            #pragma clang loop unroll(full)
+            for (uint d = 0; d < 4; ++d) {
+                ulong off = base + d * 8u + col;
+                float o0 = num[qm][d].thread_elements()[0] * inv;
+                float o1 = num[qm][d].thread_elements()[1] * inv;
+                if constexpr (HasGate) {
+                    o0 *= 1.0f / (1.0f + metal::fast::exp(-float(gate[off])));
+                    o1 *= 1.0f / (1.0f + metal::fast::exp(-float(gate[off + 1u])));
+                }
+                out[off] = T(o0);
+                out[off + 1u] = T(o1);
+            }
+        }
+    }
+"""
+
+# Fused token-to-atom gather + linear combine + SwiGLU activation (+ optional inv_scale):
+#   h1 = ca * A[m, t, j] + cb * B[mc, t, j] + C[mc, t, j] + Hq[m, n, j]
+#   h2 = ca * A[m, t, j+H] + cb * B[mc, t, j+H] + C[mc, t, j+H] + Hq[m, n, j+H]
+#   out[m, n, j] = OT((silu(h1) * h2) * inv_scale)
+FACTORED_SWIGLU_GATHER = """
+    const uint hdim = uint(hq_shape[2]) >> 1;
+    const uint n_atoms = uint(hq_shape[1]);
+    const uint t1 = uint(a_shape[1]);
+    const uint mc_size = uint(b_shape[0]);
+    const float sc = inv_scale[0];
+
+    const uint mn = thread_position_in_grid.y;
+    const uint m = mn / n_atoms;
+    const uint n = mn % n_atoms;
+    const uint t = uint(ids[n]);
+    const uint mc = (mc_size == 1u) ? 0u : m;
+    const float ca_v = float(ca[mn]);
+    const float cb_v = float(cb[mn]);
+
+    const ulong stride2 = ulong(hdim) << 1;
+    const ulong ia = (ulong(m) * ulong(t1) + ulong(t)) * stride2;
+    const ulong ib = (ulong(mc) * ulong(t1) + ulong(t)) * stride2;
+    const ulong iq = ulong(mn) * stride2;
+    const ulong io = ulong(mn) * ulong(hdim);
+
+    if constexpr (Vec4) {
+        const uint j = thread_position_in_grid.x << 2;
+        if (j >= hdim) return;
+        #pragma clang loop unroll(full)
+        for (uint k = 0; k < 4u; ++k) {
+            uint jk = j + k;
+            float h1 = ca_v * float(a[ia + jk]) + cb_v * float(b[ib + jk])
+                     + float(c[ib + jk]) + float(hq[iq + jk]);
+            float h2 = ca_v * float(a[ia + hdim + jk]) + cb_v * float(b[ib + hdim + jk])
+                     + float(c[ib + hdim + jk]) + float(hq[iq + hdim + jk]);
+            float g = (h1 / (1.0f + metal::fast::exp(-h1))) * h2 * sc;
+            out[io + jk] = OT(g);
+        }
+    } else {
+        const uint j = thread_position_in_grid.x;
+        if (j >= hdim) return;
+        float h1 = ca_v * float(a[ia + j]) + cb_v * float(b[ib + j])
+                 + float(c[ib + j]) + float(hq[iq + j]);
+        float h2 = ca_v * float(a[ia + hdim + j]) + cb_v * float(b[ib + hdim + j])
+                 + float(c[ib + hdim + j]) + float(hq[iq + hdim + j]);
+        float g = (h1 / (1.0f + metal::fast::exp(-h1))) * h2 * sc;
+        out[io + j] = OT(g);
+    }
+"""
+
+# Single-kernel weighted Kabsch rigid alignment via Horn's 4x4 quaternion eigensystem.
+# Aligns src[B, N, 3] onto dst[B, N, 3] under nonnegative weights[W_B, N] (W_B in {1, B}).
+# One 128-thread threadgroup (4 simdgroups) per batch element.
+WEIGHTED_RIGID_ALIGN = """
+    const uint tid = thread_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint b = threadgroup_position_in_grid.y;
+    const uint n_atoms = uint(src_shape[1]);
+    const uint wb = (uint(weights_shape[0]) == 1u) ? 0u : b;
+    const ulong base = ulong(b) * ulong(n_atoms) * 3ul;
+    const ulong wbase = ulong(wb) * ulong(n_atoms);
+
+    threadgroup float red[4][10];
+    threadgroup float centroids[6];
+    threadgroup float rot[9];
+
+    // Pass 1: weighted centroids for src and dst.
+    float sw = 0.0f;
+    float ssx = 0.0f, ssy = 0.0f, ssz = 0.0f;
+    float sdx = 0.0f, sdy = 0.0f, sdz = 0.0f;
+    for (uint i = tid; i < n_atoms; i += 128u) {
+        float w = weights[wbase + i];
+        ulong off = base + ulong(i) * 3ul;
+        sw += w;
+        ssx += w * float(src[off + 0u]);
+        ssy += w * float(src[off + 1u]);
+        ssz += w * float(src[off + 2u]);
+        sdx += w * float(dst[off + 0u]);
+        sdy += w * float(dst[off + 1u]);
+        sdz += w * float(dst[off + 2u]);
+    }
+    sw = simd_sum(sw);
+    ssx = simd_sum(ssx); ssy = simd_sum(ssy); ssz = simd_sum(ssz);
+    sdx = simd_sum(sdx); sdy = simd_sum(sdy); sdz = simd_sum(sdz);
+    if (lane == 0u) {
+        red[sg][0] = sw;
+        red[sg][1] = ssx; red[sg][2] = ssy; red[sg][3] = ssz;
+        red[sg][4] = sdx; red[sg][5] = sdy; red[sg][6] = sdz;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        float tw = red[0][0] + red[1][0] + red[2][0] + red[3][0];
+        float denom = max(tw, min_weight[0]);
+        float inv = denom > 0.0f ? (1.0f / denom) : 0.0f;
+        centroids[0] = (red[0][1] + red[1][1] + red[2][1] + red[3][1]) * inv;
+        centroids[1] = (red[0][2] + red[1][2] + red[2][2] + red[3][2]) * inv;
+        centroids[2] = (red[0][3] + red[1][3] + red[2][3] + red[3][3]) * inv;
+        centroids[3] = (red[0][4] + red[1][4] + red[2][4] + red[3][4]) * inv;
+        centroids[4] = (red[0][5] + red[1][5] + red[2][5] + red[3][5]) * inv;
+        centroids[5] = (red[0][6] + red[1][6] + red[2][6] + red[3][6]) * inv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float scx = centroids[0], scy = centroids[1], scz = centroids[2];
+    const float dcx = centroids[3], dcy = centroids[4], dcz = centroids[5];
+
+    // Pass 2: weighted 3x3 cross-covariance cov[i, j] = sum_n w[n] * dst_c[n, i] * src_c[n, j].
+    float c00 = 0.0f, c01 = 0.0f, c02 = 0.0f;
+    float c10 = 0.0f, c11 = 0.0f, c12 = 0.0f;
+    float c20 = 0.0f, c21 = 0.0f, c22 = 0.0f;
+    for (uint i = tid; i < n_atoms; i += 128u) {
+        float w = weights[wbase + i];
+        ulong off = base + ulong(i) * 3ul;
+        float sx = float(src[off + 0u]) - scx;
+        float sy = float(src[off + 1u]) - scy;
+        float sz = float(src[off + 2u]) - scz;
+        float wdx = w * (float(dst[off + 0u]) - dcx);
+        float wdy = w * (float(dst[off + 1u]) - dcy);
+        float wdz = w * (float(dst[off + 2u]) - dcz);
+        c00 += wdx * sx; c01 += wdx * sy; c02 += wdx * sz;
+        c10 += wdy * sx; c11 += wdy * sy; c12 += wdy * sz;
+        c20 += wdz * sx; c21 += wdz * sy; c22 += wdz * sz;
+    }
+    c00 = simd_sum(c00); c01 = simd_sum(c01); c02 = simd_sum(c02);
+    c10 = simd_sum(c10); c11 = simd_sum(c11); c12 = simd_sum(c12);
+    c20 = simd_sum(c20); c21 = simd_sum(c21); c22 = simd_sum(c22);
+    if (lane == 0u) {
+        red[sg][0] = c00; red[sg][1] = c01; red[sg][2] = c02;
+        red[sg][3] = c10; red[sg][4] = c11; red[sg][5] = c12;
+        red[sg][6] = c20; red[sg][7] = c21; red[sg][8] = c22;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Solve Horn's 4x4 symmetric eigensystem in thread 0 via 6 cyclic Jacobi sweeps.
+    if (tid == 0u) {
+        float m00 = red[0][0] + red[1][0] + red[2][0] + red[3][0];
+        float m01 = red[0][1] + red[1][1] + red[2][1] + red[3][1];
+        float m02 = red[0][2] + red[1][2] + red[2][2] + red[3][2];
+        float m10 = red[0][3] + red[1][3] + red[2][3] + red[3][3];
+        float m11 = red[0][4] + red[1][4] + red[2][4] + red[3][4];
+        float m12 = red[0][5] + red[1][5] + red[2][5] + red[3][5];
+        float m20 = red[0][6] + red[1][6] + red[2][6] + red[3][6];
+        float m21 = red[0][7] + red[1][7] + red[2][7] + red[3][7];
+        float m22 = red[0][8] + red[1][8] + red[2][8] + red[3][8];
+
+        float scale = max(max(max(abs(m00), abs(m01)), max(abs(m02), abs(m10))),
+                          max(max(abs(m11), abs(m12)), max(max(abs(m20), abs(m21)), abs(m22))));
+        if (scale < 1e-30f) {
+            rot[0] = 1.0f; rot[1] = 0.0f; rot[2] = 0.0f;
+            rot[3] = 0.0f; rot[4] = 1.0f; rot[5] = 0.0f;
+            rot[6] = 0.0f; rot[7] = 0.0f; rot[8] = 1.0f;
+        } else {
+            m00 /= scale; m01 /= scale; m02 /= scale;
+            m10 /= scale; m11 /= scale; m12 /= scale;
+            m20 /= scale; m21 /= scale; m22 /= scale;
+
+            float A[4][4];
+            A[0][0] =  m00 + m11 + m22;
+            A[1][1] =  m00 - m11 - m22;
+            A[2][2] = -m00 + m11 - m22;
+            A[3][3] = -m00 - m11 + m22;
+            A[0][1] = A[1][0] = m21 - m12;
+            A[0][2] = A[2][0] = m02 - m20;
+            A[0][3] = A[3][0] = m10 - m01;
+            A[1][2] = A[2][1] = m01 + m10;
+            A[1][3] = A[3][1] = m02 + m20;
+            A[2][3] = A[3][2] = m12 + m21;
+
+            float V[4][4];
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < 4; ++r) {
+                #pragma clang loop unroll(full)
+                for (int c = 0; c < 4; ++c) {
+                    V[r][c] = (r == c) ? 1.0f : 0.0f;
+                }
+            }
+
+            const int ps[6] = {0, 0, 0, 1, 1, 2};
+            const int qs[6] = {1, 2, 3, 2, 3, 3};
+            for (int sweep = 0; sweep < 6; ++sweep) {
+                #pragma clang loop unroll(full)
+                for (int pair = 0; pair < 6; ++pair) {
+                    int p = ps[pair];
+                    int q = qs[pair];
+                    float apq = A[p][q];
+                    if (abs(apq) > 1e-12f) {
+                        float tau = (A[q][q] - A[p][p]) / (2.0f * apq);
+                        float denom = abs(tau) + sqrt(1.0f + tau * tau);
+                        float t = (tau >= 0.0f) ? (1.0f / denom) : (-1.0f / denom);
+                        float cc = rsqrt(1.0f + t * t);
+                        float ss = t * cc;
+                        A[p][p] -= t * apq;
+                        A[q][q] += t * apq;
+                        A[p][q] = 0.0f;
+                        A[q][p] = 0.0f;
+                        #pragma clang loop unroll(full)
+                        for (int r = 0; r < 4; ++r) {
+                            if (r != p && r != q) {
+                                float arp = A[r][p], arq = A[r][q];
+                                float nrp = cc * arp - ss * arq;
+                                float nrq = ss * arp + cc * arq;
+                                A[r][p] = nrp; A[p][r] = nrp;
+                                A[r][q] = nrq; A[q][r] = nrq;
+                            }
+                        }
+                        #pragma clang loop unroll(full)
+                        for (int r = 0; r < 4; ++r) {
+                            float vrp = V[r][p], vrq = V[r][q];
+                            V[r][p] = cc * vrp - ss * vrq;
+                            V[r][q] = ss * vrp + cc * vrq;
+                        }
+                    }
+                }
+            }
+
+            int best = 0;
+            float best_val = A[0][0];
+            for (int col = 1; col < 4; ++col) {
+                if (A[col][col] > best_val) {
+                    best_val = A[col][col];
+                    best = col;
+                }
+            }
+            float q0 = V[0][best], q1 = V[1][best], q2 = V[2][best], q3 = V[3][best];
+            float inv_n = rsqrt(max(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3, 1e-30f));
+            float qw = q0 * inv_n, qx = q1 * inv_n, qy = q2 * inv_n, qz = q3 * inv_n;
+
+            rot[0] = 1.0f - 2.0f * (qy * qy + qz * qz);
+            rot[1] = 2.0f * (qx * qy - qw * qz);
+            rot[2] = 2.0f * (qx * qz + qw * qy);
+            rot[3] = 2.0f * (qx * qy + qw * qz);
+            rot[4] = 1.0f - 2.0f * (qx * qx + qz * qz);
+            rot[5] = 2.0f * (qy * qz - qw * qx);
+            rot[6] = 2.0f * (qx * qz - qw * qy);
+            rot[7] = 2.0f * (qy * qz + qw * qx);
+            rot[8] = 1.0f - 2.0f * (qx * qx + qy * qy);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Pass 3: apply optimal rigid transform out = (src - sc) @ R^T + dc.
+    const float r00 = rot[0], r01 = rot[1], r02 = rot[2];
+    const float r10 = rot[3], r11 = rot[4], r12 = rot[5];
+    const float r20 = rot[6], r21 = rot[7], r22 = rot[8];
+    for (uint i = tid; i < n_atoms; i += 128u) {
+        ulong off = base + ulong(i) * 3ul;
+        float sx = float(src[off + 0u]) - scx;
+        float sy = float(src[off + 1u]) - scy;
+        float sz = float(src[off + 2u]) - scz;
+        out[off + 0u] = T(r00 * sx + r01 * sy + r02 * sz + dcx);
+        out[off + 1u] = T(r10 * sx + r11 * sy + r12 * sz + dcy);
+        out[off + 2u] = T(r20 * sx + r21 * sy + r22 * sz + dcz);
+    }
+"""

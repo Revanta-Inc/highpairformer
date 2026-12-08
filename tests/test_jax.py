@@ -2303,3 +2303,115 @@ def test_fused_ops_vmap_jvp_and_grad_of_vmap() -> None:
     )(zb, dzb)
     np.testing.assert_allclose(np.asarray(y_vm), np.asarray(y_vr), atol=2e-2, rtol=2e-2)
     np.testing.assert_allclose(np.asarray(dy_vm), np.asarray(dy_vr), atol=2e-2, rtol=2e-2)
+
+
+def test_jax_windowed_biased_attention_and_factored_swiglu_gather():
+    rng = np.random.default_rng(811)
+    m, n, h, d, wq, wk = 3, 96, 4, 32, 32, 128
+    nw = n // wq
+    q = jnp.asarray(rng.standard_normal((m, n, h, d)) * 0.4, jnp.float16)
+    k = jnp.asarray(rng.standard_normal((m, n, h, d)) * 0.4, jnp.float16)
+    v = jnp.asarray(rng.standard_normal((m, n, h, d)) * 0.4, jnp.float16)
+    bias = jnp.asarray(rng.standard_normal((nw, h, wq, wk)) * 0.2, jnp.float32)
+    mask = jnp.arange(n) < 70
+    qb = jnp.asarray(rng.standard_normal((h, d)) * 0.2, jnp.float32)
+    gate = jnp.asarray(rng.standard_normal((m, n, h, d)) * 0.4, jnp.float16)
+
+    @cueq.jit
+    def run_win(qa, ka, va, ba, ma, qba, ga):
+        return jax.vmap(
+            lambda qi, ki, vi, gi: cueq.windowed_biased_attention(
+                qi, ki, vi, ba, ma, window_queries=wq, window_keys=wk, q_bias=qba, gate=gi
+            )
+        )(qa, ka, va, ga)
+
+    out_w = np.asarray(run_win(q, k, v, bias, mask, qb, gate), dtype=np.float32)
+    ref_w = np.asarray(
+        jax.vmap(
+            lambda qi, ki, vi, gi: cueq.windowed_biased_attention(
+                qi, ki, vi, bias, mask, window_queries=wq, window_keys=wk, q_bias=qb, gate=gi, fallback=True
+            )
+        )(q, k, v, gate),
+        dtype=np.float32,
+    )
+    np.testing.assert_allclose(out_w, ref_w, atol=5e-3, rtol=5e-3)
+
+    # Differentiation falls back cleanly to exact JAX autodiff.
+    gw = cueq.grad(
+        lambda qi: cueq.windowed_biased_attention(
+            qi, k[0].astype(jnp.float32), v[0].astype(jnp.float32), bias, mask, window_queries=wq, window_keys=wk
+        ).sum()
+    )(q[0].astype(jnp.float32))
+    assert np.isfinite(np.asarray(gw)).all()
+
+    t1, hdim = 13, 64
+    a = jnp.asarray(rng.standard_normal((m, t1, 2 * hdim)) * 0.4, jnp.float16)
+    b = jnp.asarray(rng.standard_normal((t1, 2 * hdim)) * 0.4, jnp.float16)
+    c = jnp.asarray(rng.standard_normal((t1, 2 * hdim)) * 0.4, jnp.float16)
+    hq = jnp.asarray(rng.standard_normal((m, n, 2 * hdim)) * 0.4, jnp.float16)
+    ca = jnp.asarray(rng.standard_normal((m, n)) * 0.5, jnp.float32)
+    cb = jnp.asarray(rng.standard_normal((m, n)) * 0.5, jnp.float32)
+    ids = jnp.asarray(rng.integers(0, t1, size=(n,)), jnp.int32)
+
+    @cueq.jit
+    def run_fsg(aa, ba, ca_, hqa, caa, cba, idsa):
+        return jax.vmap(
+            lambda ai, hqi, cai, cbi: cueq.factored_swiglu_gather(
+                ai, ba, ca_, hqi, cai, cbi, idsa, inv_scale=1.0 / 32.0, out_dtype=jnp.float16
+            )
+        )(aa, hqa, caa, cba)
+
+    out_f = np.asarray(run_fsg(a, b, c, hq, ca, cb, ids), dtype=np.float32)
+    ref_f = np.asarray(
+        jax.vmap(
+            lambda ai, hqi, cai, cbi: cueq.factored_swiglu_gather(
+                ai, b, c, hqi, cai, cbi, ids, inv_scale=1.0 / 32.0, out_dtype=jnp.float16, fallback=True
+            )
+        )(a, hq, ca, cb),
+        dtype=np.float32,
+    )
+    np.testing.assert_allclose(out_f, ref_f, atol=5e-3, rtol=5e-3)
+
+    gf = cueq.grad(
+        lambda ai: cueq.factored_swiglu_gather(
+            ai, b.astype(jnp.float32), c.astype(jnp.float32), hq[0].astype(jnp.float32), ca[0], cb[0], ids
+        ).sum()
+    )(a[0].astype(jnp.float32))
+    assert np.isfinite(np.asarray(gf)).all()
+
+
+@requires_mlx_metal
+def test_jax_weighted_rigid_align_dispatch_vmap_and_grad(monkeypatch: pytest.MonkeyPatch) -> None:
+    import highpairformer.mlx as hpf_mlx
+
+    calls = _count_calls(monkeypatch, hpf_mlx, "weighted_rigid_align")
+    rng = np.random.default_rng(827)
+    b, n = 6, 96
+    src = jnp.asarray(rng.standard_normal((b, n, 3)).astype(np.float32) * 3.0)
+    dst = jnp.asarray(rng.standard_normal((b, n, 3)).astype(np.float32) * 3.0)
+    w_shared = jnp.asarray((rng.random((n,)) > 0.25).astype(np.float32))
+    w_batched = jnp.asarray((rng.random((b, n)) > 0.25).astype(np.float32))
+
+    @cueq.jit
+    def run_shared(sa, da, wa):
+        return jax.vmap(lambda si, di: cueq.weighted_rigid_align(si, di, wa, min_weight=1e-8))(sa, da)
+
+    @cueq.jit
+    def run_batched(sa, da, wa):
+        return cueq.weighted_rigid_align(sa, da, wa, min_weight=1e-8)
+
+    got_s = np.asarray(run_shared(src, dst, w_shared))
+    ref_s = np.asarray(
+        jax.vmap(lambda si, di: cueq.weighted_rigid_align(si, di, w_shared, min_weight=1e-8, fallback=True))(src, dst)
+    )
+    got_b = np.asarray(run_batched(src, dst, w_batched))
+    ref_b = np.asarray(cueq.weighted_rigid_align(src, dst, w_batched, min_weight=1e-8, fallback=True))
+    assert calls[0] == 2
+    np.testing.assert_allclose(got_s, ref_s, atol=2e-5, rtol=2e-5)
+    np.testing.assert_allclose(got_b, ref_b, atol=2e-5, rtol=2e-5)
+
+    # Differentiation falls back cleanly to exact JAX autodiff.
+    g_src = cueq.grad(
+        lambda sa: jnp.sum(cueq.weighted_rigid_align(sa, dst[0], w_shared, min_weight=1e-8) ** 2)
+    )(src[0])
+    assert np.isfinite(np.asarray(g_src)).all()
