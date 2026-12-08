@@ -1038,3 +1038,109 @@ def test_triattn_d64_specialized_backward_full_and_tail(
         np.testing.assert_allclose(
             np.asarray(a.astype(mx.float32)), np.asarray(b_.astype(mx.float32)), atol=tol, rtol=tol
         )
+
+
+@pytest.mark.parametrize(
+    ("dtype", "tol"),
+    [(mx.float32, 2e-4), (mx.float16, 5e-3), (mx.bfloat16, 2e-2)],
+)
+@pytest.mark.parametrize("use_optional", [False, True])
+def test_windowed_biased_attention_metal_parity(dtype, tol, use_optional):
+    if not hp.available():
+        pytest.skip("Metal GPU unavailable")
+    rng = np.random.default_rng(701 + int(use_optional))
+    m, n, h, d, wq, wk = 4, 128, 4, 32, 32, 128
+    nw = n // wq
+    q = mx.array(rng.standard_normal((m, n, h, d)).astype(np.float32) * 0.5).astype(dtype)
+    k = mx.array(rng.standard_normal((m, n, h, d)).astype(np.float32) * 0.5).astype(dtype)
+    v = mx.array(rng.standard_normal((m, n, h, d)).astype(np.float32) * 0.5).astype(dtype)
+    bias = mx.array(rng.standard_normal((1, nw, h, wq, wk)).astype(np.float32) * 0.3)
+    mask = mx.array(np.arange(n) < 90)[None] if use_optional else None
+    qb = mx.array(rng.standard_normal((h, d)).astype(np.float32) * 0.2) if use_optional else None
+    gate = mx.array(rng.standard_normal((m, n, h, d)).astype(np.float32) * 0.5).astype(dtype) if use_optional else None
+
+    out_m = hp.windowed_biased_attention(
+        q, k, v, bias, mask, window_queries=wq, window_keys=wk, q_bias=qb, gate=gate, fallback=False
+    )
+    out_r = hp.windowed_biased_attention(
+        q, k, v, bias, mask, window_queries=wq, window_keys=wk, q_bias=qb, gate=gate, fallback=True
+    )
+    mx.eval(out_m, out_r)
+    assert np.isfinite(np.asarray(out_m.astype(mx.float32))).all()
+    np.testing.assert_allclose(
+        np.asarray(out_m.astype(mx.float32)), np.asarray(out_r.astype(mx.float32)), atol=tol, rtol=tol
+    )
+
+
+@pytest.mark.parametrize(
+    ("dtype", "tol", "hdim"),
+    [(mx.float32, 1e-5, 128), (mx.float16, 5e-3, 128), (mx.bfloat16, 2e-2, 128), (mx.float32, 1e-5, 130)],
+)
+@pytest.mark.parametrize("mc", [1, 4])
+def test_factored_swiglu_gather_metal_parity(dtype, tol, hdim, mc):
+    if not hp.available():
+        pytest.skip("Metal GPU unavailable")
+    rng = np.random.default_rng(709 + hdim + mc)
+    m, t1, n = 4, 17, 96
+    a = mx.array(rng.standard_normal((m, t1, 2 * hdim)).astype(np.float32) * 0.4).astype(dtype)
+    b = mx.array(rng.standard_normal((mc, t1, 2 * hdim)).astype(np.float32) * 0.4).astype(dtype)
+    c = mx.array(rng.standard_normal((mc, t1, 2 * hdim)).astype(np.float32) * 0.4).astype(dtype)
+    hq = mx.array(rng.standard_normal((m, n, 2 * hdim)).astype(np.float32) * 0.4).astype(dtype)
+    ca = mx.array(rng.standard_normal((m, n)).astype(np.float32) * 0.5)
+    cb = mx.array(rng.standard_normal((m, n)).astype(np.float32) * 0.5)
+    ids = mx.array(rng.integers(0, t1, size=(n,), dtype=np.int32))
+    inv_scale = 1.0 / 64.0 if dtype == mx.float16 else 1.0
+
+    out_m = hp.factored_swiglu_gather(a, b, c, hq, ca, cb, ids, inv_scale=inv_scale, out_dtype=dtype, fallback=False)
+    out_r = hp.factored_swiglu_gather(a, b, c, hq, ca, cb, ids, inv_scale=inv_scale, out_dtype=dtype, fallback=True)
+    mx.eval(out_m, out_r)
+    np.testing.assert_allclose(
+        np.asarray(out_m.astype(mx.float32)), np.asarray(out_r.astype(mx.float32)), atol=tol, rtol=tol
+    )
+
+
+@pytest.mark.parametrize(
+    ("dtype", "tol"),
+    [(mx.float32, 5e-5), (mx.float16, 1e-2), (mx.bfloat16, 5e-2)],
+)
+@pytest.mark.parametrize("n_atoms", [10, 76, 311])
+@pytest.mark.parametrize("shared_weights", [True, False])
+def test_weighted_rigid_align_metal_parity(dtype, tol, n_atoms, shared_weights):
+    if not hp.available():
+        pytest.skip("Metal GPU unavailable")
+    rng = np.random.default_rng(719 + n_atoms + int(shared_weights))
+    batch = 5
+    src_np = rng.standard_normal((batch, n_atoms, 3)).astype(np.float32) * 4.0
+    q = rng.standard_normal((batch, 4)).astype(np.float32)
+    q /= np.linalg.norm(q, axis=-1, keepdims=True)
+    qw, qx, qy, qz = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
+    rot = np.stack(
+        [
+            1 - 2 * (qy**2 + qz**2), 2 * (qx * qy - qw * qz), 2 * (qx * qz + qw * qy),
+            2 * (qx * qy + qw * qz), 1 - 2 * (qx**2 + qz**2), 2 * (qy * qz - qw * qx),
+            2 * (qx * qz - qw * qy), 2 * (qy * qz + qw * qx), 1 - 2 * (qx**2 + qy**2),
+        ],
+        axis=-1,
+    ).reshape(batch, 3, 3)
+    trans = rng.standard_normal((batch, 1, 3)).astype(np.float32) * 3.0
+    dst_np = (
+        np.einsum("bni,bji->bnj", src_np, rot)
+        + trans
+        + rng.standard_normal((batch, n_atoms, 3)).astype(np.float32) * 0.2
+    )
+    dst_np[0, :, 0] *= -1.0
+    w_shape = (1, n_atoms) if shared_weights else (batch, n_atoms)
+    w_np = (rng.random(w_shape) > 0.2).astype(np.float32) * rng.uniform(0.5, 2.0, w_shape).astype(np.float32)
+    if not shared_weights:
+        w_np[-1] = 0.0
+
+    src = mx.array(src_np).astype(dtype)
+    dst = mx.array(dst_np).astype(dtype)
+    w = mx.array(w_np)
+    out_m = hp.weighted_rigid_align(src, dst, w, min_weight=1e-8, fallback=False)
+    out_r = hp.weighted_rigid_align(src, dst, w, min_weight=1e-8, fallback=True)
+    mx.eval(out_m, out_r)
+    assert np.isfinite(np.asarray(out_m.astype(mx.float32))).all()
+    np.testing.assert_allclose(
+        np.asarray(out_m.astype(mx.float32)), np.asarray(out_r.astype(mx.float32)), atol=tol, rtol=tol
+    )

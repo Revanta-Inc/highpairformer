@@ -4,21 +4,27 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from highpairformer.mlx._metal import Unavailable, available
+    from highpairformer.mlx._metal import Unavailable, available, gpu_capabilities
     from highpairformer.mlx._normalize import adaptive_layer_norm
     from highpairformer.mlx.attention import biased_attention
-    from highpairformer.mlx.swiglu import swiglu_transition
+    from highpairformer.mlx.kabsch import weighted_rigid_align
+    from highpairformer.mlx.swiglu import factored_swiglu_gather, swiglu_transition
     from highpairformer.mlx.triattn import triangle_attention
     from highpairformer.mlx.trimul import triangle_multiplicative_update
+    from highpairformer.mlx.window_attention import windowed_biased_attention
 
 __all__ = [
     "Unavailable",
     "adaptive_layer_norm",
     "available",
     "biased_attention",
+    "factored_swiglu_gather",
+    "gpu_capabilities",
     "swiglu_transition",
     "triangle_attention",
     "triangle_multiplicative_update",
+    "weighted_rigid_align",
+    "windowed_biased_attention",
 ]
 
 _MODULES = {
@@ -26,9 +32,13 @@ _MODULES = {
     "adaptive_layer_norm": "_normalize",
     "available": "_metal",
     "biased_attention": "attention",
+    "factored_swiglu_gather": "swiglu",
+    "gpu_capabilities": "_metal",
     "swiglu_transition": "swiglu",
     "triangle_attention": "triattn",
     "triangle_multiplicative_update": "trimul",
+    "weighted_rigid_align": "kabsch",
+    "windowed_biased_attention": "window_attention",
 }
 
 

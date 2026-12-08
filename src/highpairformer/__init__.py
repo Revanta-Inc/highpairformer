@@ -20,13 +20,17 @@ if TYPE_CHECKING:
         active_backend,
         available,
         biased_attention,
+        factored_swiglu_gather,
         filter_jit,
+        gpu_capabilities,
         grad,
         jit,
         swiglu_transition,
         triangle_attention,
         triangle_multiplicative_update,
         value_and_grad,
+        weighted_rigid_align,
+        windowed_biased_attention,
     )
 
 __all__ = [
@@ -34,7 +38,9 @@ __all__ = [
     "active_backend",
     "available",
     "biased_attention",
+    "factored_swiglu_gather",
     "filter_jit",
+    "gpu_capabilities",
     "grad",
     "jax",
     "jit",
@@ -44,6 +50,8 @@ __all__ = [
     "triangle_attention",
     "triangle_multiplicative_update",
     "value_and_grad",
+    "weighted_rigid_align",
+    "windowed_biased_attention",
 ]
 
 _SUBMODULES = frozenset({"jax", "mlx", "torch"})
