@@ -48,12 +48,12 @@ def simd_attention_bwd_dkdv_tile(width: int, dtype: str) -> AttentionBwdTile:
 
 
 def attention_bwd_groups(batch: int, rows: int, heads: int, sq: int, sk: int) -> int:
-    """Choose pair-row group count for partial ``dBias`` accumulation (SLC-friendly <= 16 MiB)."""
+    """Choose pair-row group count for partial ``dBias`` accumulation (SLC-friendly <= 32 MiB)."""
     if rows <= 1:
         return 1
     per_group_bytes = max(1, batch * heads * sq * sk * 4)
-    max_mem_groups = max(1, (16 << 20) // per_group_bytes)
-    target = max(1, min(16, (rows + 3) // 4))
+    max_mem_groups = max(1, (32 << 20) // per_group_bytes)
+    target = max(1, min(32, (rows + 3) // 4))
     return min(rows, max_mem_groups, target)
 
 

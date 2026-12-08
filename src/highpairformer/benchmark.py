@@ -45,6 +45,7 @@ DEFAULT_OPS = (
 BACKWARD_OPS = (
     "triangle_attention_bwd",
     "biased_attention_bwd",
+    "triangle_multiplicative_update_bwd",
     "swiglu_transition_bwd",
 )
 OP_CHOICES = (
@@ -846,30 +847,105 @@ def _run_jax_training_benchmarks(
     )
     del u_s, nw_s, nb_s, w12_s, w3_s, w_o, vg_sw_m, vg_sw_r
 
-    # 3. 4-layer @jax.checkpoint + jax.lax.scan Pairformer block (triattn + swiglu) value_and_grad
+    # 3. Triangle multiplicative update value_and_grad (pair [N, N, C], outgoing, masked)
+    pair_mask = mask.reshape(n, n)
+    nw_t, nb_t, wp_in_t, wg_in_t, wp_out_t, wg_out_t = _init_trimul_weights(pair_width, dtype)
+    w_tm = mx.random.normal((n, n, pair_width), dtype=mx.float32) * 0.25
+    mx.eval(pair_mask, nw_t, nb_t, wp_in_t, wg_in_t, wp_out_t, wg_out_t, w_tm)
+
+    def _trimul_vg(fb: bool | None) -> Callable[..., Any]:
+        def loss(
+            xa: jax.Array,
+            nwi: jax.Array,
+            nbi: jax.Array,
+            wpi: jax.Array,
+            wgi: jax.Array,
+            nwo: jax.Array,
+            nbo: jax.Array,
+            wpo: jax.Array,
+            wgo: jax.Array,
+            ma: jax.Array,
+            wa: jax.Array,
+        ) -> jax.Array:
+            out = cueq.triangle_multiplicative_update(
+                xa,
+                direction="outgoing",
+                mask=ma,
+                norm_in_weight=nwi,
+                norm_in_bias=nbi,
+                p_in_weight=wpi,
+                g_in_weight=wgi,
+                norm_out_weight=nwo,
+                norm_out_bias=nbo,
+                p_out_weight=wpo,
+                g_out_weight=wgo,
+                fallback=fb,
+            )
+            return jnp.sum((xa + out).astype(jnp.float32) * wa)
+
+        return cueq.value_and_grad(loss, argnums=tuple(range(9)))
+
+    vg_tm_m = _trimul_vg(None)
+    vg_tm_r = _trimul_vg(True)
+    trimul_bwd_flops = 3.0 * (2.0 * (n**3) * pair_width + 12.0 * (n**2) * (pair_width**2))
+    _emit_case(
+        f"trimul_vg_outgoing_c{pair_width}",
+        "metal_trimul_bwd",
+        {"pair_width": pair_width, "direction": "outgoing", "masked": True},
+        trimul_bwd_flops,
+        partial(vg_tm_m, x_s, nw_t, nb_t, wp_in_t, wg_in_t, nw_t, nb_t, wp_out_t, wg_out_t, pair_mask, w_tm),
+        partial(vg_tm_r, x_s, nw_t, nb_t, wp_in_t, wg_in_t, nw_t, nb_t, wp_out_t, wg_out_t, pair_mask, w_tm),
+    )
+    del nw_t, nb_t, wp_in_t, wg_in_t, wp_out_t, wg_out_t, w_tm, vg_tm_m, vg_tm_r
+
+    # 4. 4-layer @jax.checkpoint + jax.lax.scan Pairformer block (trimul + triattn + swiglu) value_and_grad
     if pair_width % 32 == 0:
         n_layers = 4
         heads_c = pair_width // 32
+        tm_scale = pair_width**-0.5
         nws = mx.ones((n_layers, pair_width), dtype=mx.float32)
         nbs = mx.zeros((n_layers, pair_width), dtype=mx.float32)
-        w12s = mx.random.normal((n_layers, 2 * hid, pair_width), dtype=dtype) * (pair_width**-0.5)
+        wp_ins = mx.random.normal((n_layers, 2 * pair_width, pair_width), dtype=dtype) * tm_scale
+        wg_ins = mx.random.normal((n_layers, 2 * pair_width, pair_width), dtype=dtype) * tm_scale
+        wp_outs = mx.random.normal((n_layers, pair_width, pair_width), dtype=dtype) * tm_scale
+        wg_outs = mx.random.normal((n_layers, pair_width, pair_width), dtype=dtype) * tm_scale
+        w12s = mx.random.normal((n_layers, 2 * hid, pair_width), dtype=dtype) * tm_scale
         w3s = mx.random.normal((n_layers, pair_width, hid), dtype=dtype) * (hid**-0.5)
         b_c = mx.random.normal((1, 1, heads_c, n, n), dtype=mx.float32) * 0.2
-        mx.eval(nws, nbs, w12s, w3s, b_c)
+        mx.eval(nws, nbs, wp_ins, wg_ins, wp_outs, wg_outs, w12s, w3s, b_c)
 
         def _ckpt_scan_vg(fb: bool | None) -> Callable[..., Any]:
             def loss(
                 z0: jax.Array,
                 nw_: jax.Array,
                 nb_: jax.Array,
+                wpi_: jax.Array,
+                wgi_: jax.Array,
+                wpo_: jax.Array,
+                wgo_: jax.Array,
                 m12_: jax.Array,
                 m3_: jax.Array,
                 ba: jax.Array,
+                pm: jax.Array,
                 ma: jax.Array,
             ) -> jax.Array:
                 @jax.checkpoint
                 def body(carry: jax.Array, params: tuple[jax.Array, ...]) -> tuple[jax.Array, None]:
-                    nwi, nbi, m12i, m3i = params
+                    nwi, nbi, wpii, wgii, wpoi, wgoi, m12i, m3i = params
+                    carry = carry + cueq.triangle_multiplicative_update(
+                        carry,
+                        direction="outgoing",
+                        mask=pm,
+                        norm_in_weight=nwi,
+                        norm_in_bias=nbi,
+                        p_in_weight=wpii,
+                        g_in_weight=wgii,
+                        norm_out_weight=nwi,
+                        norm_out_bias=nbi,
+                        p_out_weight=wpoi,
+                        g_out_weight=wgoi,
+                        fallback=fb,
+                    )
                     qkv = carry.reshape(1, n, n, heads_c, 32)
                     attn_out, _, _ = cueq.triangle_attention(qkv, qkv, qkv, ba, mask=ma, layout="BNSHD", fallback=fb)
                     next_z = cueq.swiglu_transition(
@@ -885,24 +961,24 @@ def _run_jax_training_benchmarks(
                     )
                     return next_z, None
 
-                fin, _ = jax.lax.scan(body, z0, (nw_, nb_, m12_, m3_))
+                fin, _ = jax.lax.scan(body, z0, (nw_, nb_, wpi_, wgi_, wpo_, wgo_, m12_, m3_))
                 return jnp.sum(fin.astype(jnp.float32) ** 2)
 
-            return cueq.value_and_grad(loss, argnums=(0, 1, 2, 3, 4, 5))
+            return cueq.value_and_grad(loss, argnums=(0, 1, 2, 3, 4, 5, 6, 7, 8, 9))
 
         vg_cs_m = _ckpt_scan_vg(None)
         vg_cs_r = _ckpt_scan_vg(True)
-        scan_flops = n_layers * (14.0 * (n**3) * heads_c * 32 + 22.0 * (n**2) * pair_width * hid)
+        scan_flops = n_layers * (trimul_bwd_flops + 14.0 * (n**3) * heads_c * 32 + 22.0 * (n**2) * pair_width * hid)
         _emit_case(
             f"ckpt_scan_4l_c{pair_width}",
             "metal_ckpt_scan_bwd",
             {"layers": n_layers, "pair_width": pair_width, "heads": heads_c, "head_width": 32},
             scan_flops,
-            partial(vg_cs_m, x_s, nws, nbs, w12s, w3s, b_c, mask),
-            partial(vg_cs_r, x_s, nws, nbs, w12s, w3s, b_c, mask),
+            partial(vg_cs_m, x_s, nws, nbs, wp_ins, wg_ins, wp_outs, wg_outs, w12s, w3s, b_c, pair_mask, mask),
+            partial(vg_cs_r, x_s, nws, nbs, wp_ins, wg_ins, wp_outs, wg_outs, w12s, w3s, b_c, pair_mask, mask),
             rep=max(1, min(repeats, 2)),
         )
-        del nws, nbs, w12s, w3s, b_c, vg_cs_m, vg_cs_r
+        del nws, nbs, wp_ins, wg_ins, wp_outs, wg_outs, w12s, w3s, b_c, vg_cs_m, vg_cs_r
     del x_s
 
 
@@ -923,8 +999,14 @@ def _run_mlx_backward_benchmarks(
     """Benchmark MLX value_and_grad ops with fused Metal backward kernels."""
     import mlx.core as mx
 
-    from highpairformer.mlx import biased_attention, swiglu_transition, triangle_attention
+    from highpairformer.mlx import (
+        biased_attention,
+        swiglu_transition,
+        triangle_attention,
+        triangle_multiplicative_update,
+    )
     from highpairformer.mlx.swiglu import _swiglu_backend
+    from highpairformer.mlx.trimul import _trimul_backend
 
     if "triangle_attention_bwd" in selected_ops:
         for variant, heads, head_width, layout in TRIATTN_PROFILES:
@@ -1009,6 +1091,67 @@ def _run_mlx_backward_benchmarks(
                 )
             )
             del qs, ks, vs, bs, ms, w_out
+
+    if "triangle_multiplicative_update_bwd" in selected_ops:
+        pair_mask = mask.reshape(n, n)
+        for c in pair_widths:
+            x = mx.random.normal((n, n, c), dtype=dtype)
+            nw, nb, wp_in, wg_in, wp_out, wg_out = _init_trimul_weights(c, dtype)
+            w_out = mx.random.normal((n, n, c), dtype=mx.float32) * 0.25
+            mx.eval(pair_mask, x, nw, nb, wp_in, wg_in, wp_out, wg_out, w_out)
+            for direction in ("outgoing", "incoming"):
+                def _tm_loss(
+                    xa: mx.array,
+                    nwi: mx.array,
+                    nbi: mx.array,
+                    wpi: mx.array,
+                    wgi: mx.array,
+                    nwo: mx.array,
+                    nbo: mx.array,
+                    wpo: mx.array,
+                    wgo: mx.array,
+                    *,
+                    _d: str = direction,
+                    _w: mx.array = w_out,
+                    _fb: bool = False,
+                ) -> mx.array:
+                    out = triangle_multiplicative_update(
+                        xa,
+                        direction=_d,
+                        mask=pair_mask,
+                        norm_in_weight=nwi,
+                        norm_in_bias=nbi,
+                        p_in_weight=wpi,
+                        g_in_weight=wgi,
+                        norm_out_weight=nwo,
+                        norm_out_bias=nbo,
+                        p_out_weight=wpo,
+                        g_out_weight=wgo,
+                        residual=True,
+                        fallback=_fb,
+                    )
+                    return mx.sum(out.astype(mx.float32) * _w)
+
+                vg_m = mx.value_and_grad(partial(_tm_loss, _fb=False), argnums=tuple(range(9)))
+                vg_r = mx.value_and_grad(partial(_tm_loss, _fb=True), argnums=tuple(range(9)))
+                emit(
+                    _record_case(
+                        op="triangle_multiplicative_update_bwd",
+                        variant=f"{direction}_c{c}",
+                        backend=f"{_trimul_backend(dtype, n, c)}_bwd",
+                        dtype_name=dtype_name,
+                        tokens=n,
+                        params={"pair_width": c, "direction": direction, "masked": True, "residual": True},
+                        flops=3.0 * (2.0 * (n**3) * c + 12.0 * (n**2) * (c**2)),
+                        metal_fn=partial(vg_m, x, nw, nb, wp_in, wg_in, nw, nb, wp_out, wg_out),
+                        ref_fn=partial(vg_r, x, nw, nb, wp_in, wg_in, nw, nb, wp_out, wg_out),
+                        warmup=warmup,
+                        repeats=repeats,
+                        compare_cpu=compare_cpu,
+                        compare_reference=compare_reference,
+                    )
+                )
+            del x, nw, nb, wp_in, wg_in, wp_out, wg_out, w_out
 
     if "swiglu_transition_bwd" in selected_ops:
         for variant, shape, c, hidden in [

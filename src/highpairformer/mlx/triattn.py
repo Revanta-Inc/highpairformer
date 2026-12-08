@@ -15,8 +15,11 @@ from highpairformer.kernels.metal._attention import (
 )
 from highpairformer.kernels.metal._shaders import (
     ATTENTION,
+    ATTENTION_BWD_DELTA,
     ATTENTION_BWD_DKDV,
+    ATTENTION_BWD_DKDV_D32,
     ATTENTION_BWD_DQ,
+    ATTENTION_BWD_DQ_D32,
     ATTENTION_D32_16Q,
     ATTENTION_D32_16Q_HEADER,
 )
@@ -60,6 +63,17 @@ def _attention_lse_kernel() -> Callable:
 
 
 @cache
+def _attention_bwd_delta_kernel() -> Callable:
+    return metal_kernel(
+        name="hpf_attention_bwd_delta",
+        input_names=["out", "dout"],
+        output_names=["delta"],
+        header=SIMD_HEADER,
+        source=ATTENTION_BWD_DELTA,
+    )
+
+
+@cache
 def _attention_bwd_dq_kernel() -> Callable:
     return metal_kernel(
         name="hpf_attention_bwd_dq",
@@ -71,6 +85,17 @@ def _attention_bwd_dq_kernel() -> Callable:
 
 
 @cache
+def _attention_bwd_dq_d32_kernel() -> Callable:
+    return metal_kernel(
+        name="hpf_attention_bwd_dq_d32",
+        input_names=["q", "k", "v", "bias", "lse", "delta", "dout", "keep", "any_mask", "scale"],
+        output_names=["dq"],
+        header=SIMD_HEADER,
+        source=ATTENTION_BWD_DQ_D32,
+    )
+
+
+@cache
 def _attention_bwd_dkdv_kernel() -> Callable:
     return metal_kernel(
         name="hpf_attention_bwd_dkdv",
@@ -78,6 +103,17 @@ def _attention_bwd_dkdv_kernel() -> Callable:
         output_names=["dk", "dv", "db"],
         header=SIMD_HEADER,
         source=ATTENTION_BWD_DKDV,
+    )
+
+
+@cache
+def _attention_bwd_dkdv_d32_kernel() -> Callable:
+    return metal_kernel(
+        name="hpf_attention_bwd_dkdv_d32",
+        input_names=["q", "k", "v", "bias", "lse", "delta", "dout", "keep", "any_mask", "scale", "groups"],
+        output_names=["dk", "dv", "db"],
+        header=SIMD_HEADER,
+        source=ATTENTION_BWD_DKDV_D32,
     )
 
 
@@ -137,56 +173,103 @@ def _simd_backward(
     width = q.shape[-1]
 
     dout_t = dout.astype(q.dtype)
-    delta = mx.sum(out.astype(mx.float32) * dout_t.astype(mx.float32), axis=-1)
-    if sequence_major:
-        delta = delta.swapaxes(2, 3)
+    total_rows = batch * rows * heads * sq
+    d32 = width == 32
+    if total_rows == 0:
+        delta = mx.zeros((batch, rows, heads, sq), mx.float32)
+    else:
+        rows_per_tg = 16 if (d32 and not sequence_major) else 4
+        delta = _attention_bwd_delta_kernel()(
+            inputs=[out, dout_t],
+            template=[("T", q.dtype), ("SequenceMajor", sequence_major), ("D32", d32)],
+            grid=(128 * ((total_rows + rows_per_tg - 1) // rows_per_tg), 1, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(batch, rows, heads, sq)],
+            output_dtypes=[mx.float32],
+        )[0]
     if dlse is not None:
         delta = delta - dlse.astype(mx.float32)[..., 0]
     lse32 = lse.astype(mx.float32)
     any_mask = mx.any(keep, axis=-1) if has_mask else mx.array([[True]])
 
-    dq_tile = simd_attention_bwd_dq_tile(width)
-    dq_bq = dq_tile.queries_per_tile
-    dq_threads = dq_tile.simdgroups_per_threadgroup * 32
-    dq = _attention_bwd_dq_kernel()(
-        inputs=[q, k, v, bias, lse32, delta, dout_t, keep, any_mask, scale],
-        template=[
-            ("T", q.dtype),
-            ("DP", dq_tile.padded_head_width),
-            ("BQ", dq_bq),
-            ("BK", dq_tile.keys_per_tile),
-            ("SequenceMajor", sequence_major),
-            ("HasMask", has_mask),
-            ("AdditiveMask", additive_mask),
-            ("RegisterQ", dq_tile.register_tile),
-        ],
-        grid=(dq_threads * ((sq + dq_bq - 1) // dq_bq), batch * rows, heads),
-        threadgroup=(dq_threads, 1, 1),
-        output_shapes=[q.shape],
-        output_dtypes=[q.dtype],
-    )[0]
+    if d32:
+        dq_full_tiles = sq % 64 == 0 and sk % 16 == 0
+        dq = _attention_bwd_dq_d32_kernel()(
+            inputs=[q, k, v, bias, lse32, delta, dout_t, keep, any_mask, scale],
+            template=[
+                ("T", q.dtype),
+                ("SequenceMajor", sequence_major),
+                ("HasMask", has_mask),
+                ("AdditiveMask", additive_mask),
+                ("FullTiles", dq_full_tiles),
+            ],
+            grid=(128 * ((sq + 63) // 64), batch * rows, heads),
+            threadgroup=(128, 1, 1),
+            output_shapes=[q.shape],
+            output_dtypes=[q.dtype],
+        )[0]
 
-    dkdv_tile = simd_attention_bwd_dkdv_tile(width, _MSL_DTYPE[q.dtype])
-    dkdv_bk = dkdv_tile.keys_per_tile
-    dkdv_threads = dkdv_tile.simdgroups_per_threadgroup * 32
-    groups = attention_bwd_groups(batch, rows, heads, sq, sk)
-    dk, dv, db_partial = _attention_bwd_dkdv_kernel()(
-        inputs=[q, k, v, bias, lse32, delta, dout_t, keep, any_mask, scale, mx.array(groups, mx.uint32)],
-        template=[
-            ("T", q.dtype),
-            ("DP", dkdv_tile.padded_head_width),
-            ("BQ", dkdv_tile.queries_per_tile),
-            ("BK", dkdv_bk),
-            ("SequenceMajor", sequence_major),
-            ("HasMask", has_mask),
-            ("AdditiveMask", additive_mask),
-            ("RegisterKV", dkdv_tile.register_tile),
-        ],
-        grid=(dkdv_threads * ((sk + dkdv_bk - 1) // dkdv_bk), batch * groups, heads),
-        threadgroup=(dkdv_threads, 1, 1),
-        output_shapes=[k.shape, v.shape, (batch, groups, heads, sq, sk)],
-        output_dtypes=[k.dtype, v.dtype, mx.float32],
-    )
+        groups = attention_bwd_groups(batch, rows, heads, sq, sk)
+        dkdv_bq = 32 if q.dtype == mx.float16 else 16
+        dkdv_full_tiles = sq % dkdv_bq == 0 and sk % 64 == 0
+        dk, dv, db_partial = _attention_bwd_dkdv_d32_kernel()(
+            inputs=[q, k, v, bias, lse32, delta, dout_t, keep, any_mask, scale, mx.array(groups, mx.uint32)],
+            template=[
+                ("T", q.dtype),
+                ("BQ", dkdv_bq),
+                ("SequenceMajor", sequence_major),
+                ("HasMask", has_mask),
+                ("AdditiveMask", additive_mask),
+                ("FullTiles", dkdv_full_tiles),
+            ],
+            grid=(128 * ((sk + 63) // 64), batch * groups, heads),
+            threadgroup=(128, 1, 1),
+            output_shapes=[k.shape, v.shape, (batch, groups, heads, sq, sk)],
+            output_dtypes=[k.dtype, v.dtype, mx.float32],
+        )
+    else:
+        dq_tile = simd_attention_bwd_dq_tile(width)
+        dq_bq = dq_tile.queries_per_tile
+        dq_threads = dq_tile.simdgroups_per_threadgroup * 32
+        dq = _attention_bwd_dq_kernel()(
+            inputs=[q, k, v, bias, lse32, delta, dout_t, keep, any_mask, scale],
+            template=[
+                ("T", q.dtype),
+                ("DP", dq_tile.padded_head_width),
+                ("BQ", dq_bq),
+                ("BK", dq_tile.keys_per_tile),
+                ("SequenceMajor", sequence_major),
+                ("HasMask", has_mask),
+                ("AdditiveMask", additive_mask),
+                ("RegisterQ", dq_tile.register_tile),
+            ],
+            grid=(dq_threads * ((sq + dq_bq - 1) // dq_bq), batch * rows, heads),
+            threadgroup=(dq_threads, 1, 1),
+            output_shapes=[q.shape],
+            output_dtypes=[q.dtype],
+        )[0]
+
+        dkdv_tile = simd_attention_bwd_dkdv_tile(width, _MSL_DTYPE[q.dtype])
+        dkdv_bk = dkdv_tile.keys_per_tile
+        dkdv_threads = dkdv_tile.simdgroups_per_threadgroup * 32
+        groups = attention_bwd_groups(batch, rows, heads, sq, sk)
+        dk, dv, db_partial = _attention_bwd_dkdv_kernel()(
+            inputs=[q, k, v, bias, lse32, delta, dout_t, keep, any_mask, scale, mx.array(groups, mx.uint32)],
+            template=[
+                ("T", q.dtype),
+                ("DP", dkdv_tile.padded_head_width),
+                ("BQ", dkdv_tile.queries_per_tile),
+                ("BK", dkdv_bk),
+                ("SequenceMajor", sequence_major),
+                ("HasMask", has_mask),
+                ("AdditiveMask", additive_mask),
+                ("RegisterKV", dkdv_tile.register_tile),
+            ],
+            grid=(dkdv_threads * ((sk + dkdv_bk - 1) // dkdv_bk), batch * groups, heads),
+            threadgroup=(dkdv_threads, 1, 1),
+            output_shapes=[k.shape, v.shape, (batch, groups, heads, sq, sk)],
+            output_dtypes=[k.dtype, v.dtype, mx.float32],
+        )
     db = db_partial.sum(axis=1)
     return dq, dk, dv, db
 

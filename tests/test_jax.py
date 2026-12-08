@@ -1338,14 +1338,27 @@ def test_has_ad_tracer_detects_forward_and_reverse_mode() -> None:
     assert any(n.startswith("hpf_mlx_biased_attn_fwd_") for n in vg_names)
     assert any(n.startswith("hpf_mlx_biased_attn_bwd_") for n in vg_names)
 
-    # Non-custom_vjp ops (e.g. trimul) still inline under reverse-mode AD.
+    # TriMul has custom_vjp: emits forward + backward nodes under value_and_grad, inlines under jvp.
     z = jnp.ones((8, 8, 64), jnp.float32)
     tm = _trimul_weights(np.random.default_rng(7), 64, jnp.float32)
     with _mlx.tracing():
+        tm_jvp_closed = jax.make_jaxpr(
+            lambda za: jax.jvp(lambda a: jnp.sum(cueq.triangle_multiplicative_update(a, **tm)), (za,), (za,))
+        )(z)
         tm_vg_closed = jax.make_jaxpr(
             jax.value_and_grad(lambda za: jnp.sum(cueq.triangle_multiplicative_update(za, **tm)))
         )(z)
-    assert collect_hpf_jits(tm_vg_closed.jaxpr) == []
+    assert collect_hpf_jits(tm_jvp_closed.jaxpr) == []
+    tm_vg_names = collect_hpf_jits(tm_vg_closed.jaxpr)
+    assert any(n.startswith("hpf_mlx_trimul_outgoing_") for n in tm_vg_names)
+    assert any(n.startswith("hpf_mlx_trimul_bwd_outgoing_") for n in tm_vg_names)
+
+    # Plain _named_jit ops without custom_vjp still inline under reverse-mode AD.
+    with _mlx.tracing():
+        plain_vg_closed = jax.make_jaxpr(
+            jax.value_and_grad(lambda za: jnp.sum(_mlx._named_jit("hpf_mlx_plain_test", lambda a: a * a)(za)))
+        )(z)
+    assert collect_hpf_jits(plain_vg_closed.jaxpr) == []
 
 
 def test_attention_custom_matcher_validates_shapes() -> None:
@@ -1799,3 +1812,202 @@ def test_tanh_one_minus_square_and_extra_unary_grads(dtype: jnp.dtype, tol: floa
     np.testing.assert_allclose(float(val_m), float(val_r), atol=tol, rtol=tol)
     for gm, gr in zip(grads_m, grads_r, strict=True):
         np.testing.assert_allclose(np.asarray(gm, np.float32), np.asarray(gr, np.float32), atol=tol, rtol=tol)
+
+
+@requires_mlx_metal
+@pytest.mark.parametrize("dtype,tol", [(jnp.float32, 3e-3), (jnp.float16, 4e-2), (jnp.bfloat16, 1.5e-1)])
+@pytest.mark.parametrize("direction", ["outgoing", "incoming"])
+@pytest.mark.parametrize("masked", [True, False])
+def test_trimul_custom_vjp_dispatch_and_parity(
+    monkeypatch: pytest.MonkeyPatch, dtype: jnp.dtype, tol: float, direction: str, masked: bool
+) -> None:
+    import highpairformer.mlx as hpf_mlx
+    from highpairformer.mlx import trimul as trimul_mod
+
+    fwd_calls = _count_calls(monkeypatch, hpf_mlx, "triangle_multiplicative_update")
+    bwd_calls = _count_calls(monkeypatch, trimul_mod, "_trimul_metal_backward")
+
+    rng = np.random.default_rng(701 + int(masked))
+    n, c = 16, 64
+    z = jnp.asarray(rng.standard_normal((n, n, c)).astype(np.float32) * 0.5, dtype=dtype)
+    mask = jnp.asarray((rng.random((n, n)) > 0.2).astype(np.float32)) if masked else None
+    w = _trimul_weights(rng, c, dtype)
+    w_tuple = (
+        w["norm_in_weight"],
+        w["norm_in_bias"],
+        w["p_in_weight"],
+        w["g_in_weight"],
+        w["norm_out_weight"],
+        w["norm_out_bias"],
+        w["p_out_weight"],
+        w["g_out_weight"],
+    )
+    w_out = jnp.asarray(rng.standard_normal((n, n, c)).astype(np.float32) * 0.25)
+
+    def make_loss(fb: bool | None):
+        def loss(za, nwi, nbi, wpi, wgi, nwo, nbo, wpo, wgo):
+            out = cueq.triangle_multiplicative_update(
+                za,
+                direction=direction,
+                mask=mask,
+                norm_in_weight=nwi,
+                norm_in_bias=nbi,
+                p_in_weight=wpi,
+                g_in_weight=wgi,
+                norm_out_weight=nwo,
+                norm_out_bias=nbo,
+                p_out_weight=wpo,
+                g_out_weight=wgo,
+                fallback=fb,
+            )
+            return jnp.sum((za + out).astype(jnp.float32) * w_out)
+
+        return loss
+
+    val_m, grads_m = cueq.value_and_grad(make_loss(None), argnums=tuple(range(9)))(z, *w_tuple)
+    assert fwd_calls[0] == 1 and bwd_calls[0] == 1
+    val_r, grads_r = jax.value_and_grad(make_loss(True), argnums=tuple(range(9)))(z, *w_tuple)
+    np.testing.assert_allclose(float(val_m), float(val_r), atol=tol, rtol=tol)
+    for gm, gr in zip(grads_m, grads_r, strict=True):
+        np.testing.assert_allclose(np.asarray(gm, np.float32), np.asarray(gr, np.float32), atol=tol, rtol=tol)
+
+
+@requires_mlx_metal
+@pytest.mark.parametrize("batched_weights", [False, True])
+def test_trimul_vmapped_custom_vjp_dispatch_and_parity(
+    monkeypatch: pytest.MonkeyPatch, batched_weights: bool
+) -> None:
+    from highpairformer.mlx import trimul as trimul_mod
+
+    bwd_calls = _count_calls(monkeypatch, trimul_mod, "_trimul_metal_backward")
+    rng = np.random.default_rng(733 + int(batched_weights))
+    v_batch, n, c = 2, 12, 64
+    scale = c**-0.5
+    z = jnp.asarray(rng.standard_normal((v_batch, n, n, c)).astype(np.float32) * 0.5, dtype=jnp.float16)
+    mask = jnp.asarray((rng.random((v_batch, n, n)) > 0.2).astype(np.float32))
+    wp = (v_batch,) if batched_weights else ()
+    nw_in = jnp.asarray(rng.uniform(0.8, 1.2, (*wp, c)).astype(np.float32))
+    nb_in = jnp.asarray(rng.standard_normal((*wp, c)).astype(np.float32) * 0.1)
+    wp_in = jnp.asarray((rng.standard_normal((*wp, 2 * c, c)) * scale).astype(np.float32), dtype=jnp.float16)
+    wg_in = jnp.asarray((rng.standard_normal((*wp, 2 * c, c)) * scale).astype(np.float32), dtype=jnp.float16)
+    nw_out = jnp.asarray(rng.uniform(0.8, 1.2, (*wp, c)).astype(np.float32))
+    nb_out = jnp.asarray(rng.standard_normal((*wp, c)).astype(np.float32) * 0.1)
+    wp_out = jnp.asarray((rng.standard_normal((*wp, c, c)) * scale).astype(np.float32), dtype=jnp.float16)
+    wg_out = jnp.asarray((rng.standard_normal((*wp, c, c)) * scale).astype(np.float32), dtype=jnp.float16)
+    in_axes = (0, 0) + ((0,) * 8 if batched_weights else (None,) * 8)
+
+    def make_vmapped(fb: bool | None):
+        def single(za, ma, nwi, nbi, wpi, wgi, nwo, nbo, wpo, wgo):
+            def obj(z_, nwi_, nbi_, wpi_, wgi_, nwo_, nbo_, wpo_, wgo_):
+                out = cueq.triangle_multiplicative_update(
+                    z_,
+                    direction="outgoing",
+                    mask=ma,
+                    norm_in_weight=nwi_,
+                    norm_in_bias=nbi_,
+                    p_in_weight=wpi_,
+                    g_in_weight=wgi_,
+                    norm_out_weight=nwo_,
+                    norm_out_bias=nbo_,
+                    p_out_weight=wpo_,
+                    g_out_weight=wgo_,
+                    fallback=fb,
+                )
+                return jnp.sum(out.astype(jnp.float32) ** 2)
+
+            return jax.value_and_grad(obj, argnums=tuple(range(9)))(za, nwi, nbi, wpi, wgi, nwo, nbo, wpo, wgo)
+
+        return jax.vmap(single, in_axes=in_axes)
+
+    args = (z, mask, nw_in, nb_in, wp_in, wg_in, nw_out, nb_out, wp_out, wg_out)
+    vals_m, grads_m = cueq.jit(make_vmapped(None))(*args)
+    assert bwd_calls[0] == v_batch
+    vals_r, grads_r = jax.jit(make_vmapped(True))(*args)
+    np.testing.assert_allclose(np.asarray(vals_m), np.asarray(vals_r), atol=5e-2, rtol=5e-2)
+    for gm, gr in zip(grads_m, grads_r, strict=True):
+        np.testing.assert_allclose(np.asarray(gm, np.float32), np.asarray(gr, np.float32), atol=5e-2, rtol=5e-2)
+
+
+@requires_mlx_metal
+def test_checkpoint_inside_scan_dispatches_metal_for_full_pairformer_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """@jax.checkpoint inside jax.lax.scan must dispatch Metal fwd+bwd for TriMul, TriAttn, and SwiGLU."""
+    import highpairformer.mlx as hpf_mlx
+    from highpairformer.mlx import swiglu as swiglu_mod
+    from highpairformer.mlx import triattn as triattn_mod
+    from highpairformer.mlx import trimul as trimul_mod
+
+    tm_fwd = _count_calls(monkeypatch, hpf_mlx, "triangle_multiplicative_update")
+    tm_bwd = _count_calls(monkeypatch, trimul_mod, "_trimul_metal_backward")
+    ta_out = _count_calls(monkeypatch, triattn_mod, "_triangle_attention_output_only")
+    ta_fwd = _count_calls(monkeypatch, hpf_mlx, "triangle_attention")
+    ta_bwd = _count_calls(monkeypatch, triattn_mod, "_simd_backward")
+    sw_fwd = _count_calls(monkeypatch, hpf_mlx, "swiglu_transition")
+    sw_bwd = _count_calls(monkeypatch, swiglu_mod, "_swiglu_metal_backward")
+
+    rng = np.random.default_rng(911)
+    layers, n, c, h, heads, d = 2, 16, 64, 128, 2, 32
+    scale = c**-0.5
+    z0 = jnp.asarray(rng.standard_normal((n, n, c)).astype(np.float32) * 0.2, dtype=jnp.bfloat16)
+    nws = jnp.ones((layers, c), jnp.float32)
+    nbs = jnp.zeros((layers, c), jnp.float32)
+    wp_ins = jnp.asarray((rng.standard_normal((layers, 2 * c, c)) * scale).astype(np.float32), dtype=jnp.bfloat16)
+    wg_ins = jnp.asarray((rng.standard_normal((layers, 2 * c, c)) * scale).astype(np.float32), dtype=jnp.bfloat16)
+    wp_outs = jnp.asarray((rng.standard_normal((layers, c, c)) * scale).astype(np.float32), dtype=jnp.bfloat16)
+    wg_outs = jnp.asarray((rng.standard_normal((layers, c, c)) * scale).astype(np.float32), dtype=jnp.bfloat16)
+    w12s = jnp.asarray((rng.standard_normal((layers, 2 * h, c)) * scale).astype(np.float32), dtype=jnp.bfloat16)
+    w3s = jnp.asarray((rng.standard_normal((layers, c, h)) * (h**-0.5)).astype(np.float32), dtype=jnp.bfloat16)
+    bias = jnp.asarray(rng.standard_normal((1, 1, heads, n, n)).astype(np.float32) * 0.2)
+    pair_mask = jnp.asarray((rng.random((n, n)) > 0.2).astype(np.float32))
+    attn_mask = jnp.ones((1, n, 1, 1, n), jnp.float32)
+
+    def loss(z, nw, nb, wpi, wgi, wpo, wgo, w12, w3, b, pm, am, *, fb: bool | None = None):
+        @jax.checkpoint
+        def body(carry, params):
+            nw_i, nb_i, wpi_i, wgi_i, wpo_i, wgo_i, w12_i, w3_i = params
+            carry = carry + cueq.triangle_multiplicative_update(
+                carry,
+                direction="outgoing",
+                mask=pm,
+                norm_in_weight=nw_i,
+                norm_in_bias=nb_i,
+                p_in_weight=wpi_i,
+                g_in_weight=wgi_i,
+                norm_out_weight=nw_i,
+                norm_out_bias=nb_i,
+                p_out_weight=wpo_i,
+                g_out_weight=wgo_i,
+                fallback=fb,
+            )
+            qkv = carry.reshape(1, n, n, heads, d)
+            attn_out, _, _ = cueq.triangle_attention(qkv, qkv, qkv, b, mask=am, layout="BNSHD", fallback=fb)
+            next_z = cueq.swiglu_transition(
+                carry,
+                nw_i,
+                nb_i,
+                w12_i,
+                w3_i,
+                residual=True,
+                update=attn_out.reshape(n, n, c),
+                matmul_dtype=jnp.bfloat16,
+                fallback=fb,
+            )
+            return next_z, None
+
+        fin, _ = jax.lax.scan(body, z, (nw, nb, wpi, wgi, wpo, wgo, w12, w3))
+        return jnp.mean(fin.astype(jnp.float32) ** 2)
+
+    argnums = tuple(range(10))
+    val_m, grads_m = cueq.value_and_grad(loss, argnums=argnums)(
+        z0, nws, nbs, wp_ins, wg_ins, wp_outs, wg_outs, w12s, w3s, bias, pair_mask, attn_mask
+    )
+    assert tm_fwd[0] == 2 * layers and tm_bwd[0] == layers
+    assert ta_out[0] == layers and ta_fwd[0] == layers and ta_bwd[0] == layers
+    assert sw_fwd[0] == layers and sw_bwd[0] == layers
+    val_r, grads_r = jax.value_and_grad(
+        lambda *a: loss(*a, pair_mask, attn_mask, fb=True), argnums=argnums
+    )(z0, nws, nbs, wp_ins, wg_ins, wp_outs, wg_outs, w12s, w3s, bias)
+    np.testing.assert_allclose(float(val_m), float(val_r), atol=1e-1, rtol=5e-2)
+    for gm, gr in zip(grads_m, grads_r, strict=True):
+        np.testing.assert_allclose(np.asarray(gm, np.float32), np.asarray(gr, np.float32), atol=1.5e-1, rtol=5e-2)

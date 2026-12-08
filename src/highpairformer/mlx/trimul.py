@@ -7,15 +7,20 @@ from math import prod
 import mlx.core as mx
 
 from highpairformer.kernels.metal._shaders import (
+    LN_CHFIRST_BWD,
     LN_CHFIRST_HALF,
     TRIMUL_BMM_FP16_TO_FP32,
     TRIMUL_GATED_PROJECTION,
+    TRIMUL_IN_GATE_UNPACK_BWD,
     TRIMUL_IN_PACK_FP16,
+    TRIMUL_OUT_GATE_BWD,
     TRIMUL_OUT_GATE_FP16,
+    TRIMUL_PG_PACK,
 )
 from highpairformer.mlx import _metal
 from highpairformer.mlx._metal import SIMD_HEADER, metal_kernel, use_metal, with_transforms
-from highpairformer.mlx._normalize import _layer_norm_f32, ln_half, normalize, normalize_reference
+from highpairformer.mlx._normalize import _layer_norm_f32, ln_bwd, ln_fwd_stats, ln_half, normalize, normalize_reference
+from highpairformer.mlx.swiglu import _splitk_tmm
 
 _PACK = """
     // Load channels together and store pair positions together.
@@ -87,6 +92,57 @@ def _ln_chfirst_half_kernel() -> Callable:
         input_names=["x", "nw", "nb", "eps"],
         output_names=["out"],
         source=LN_CHFIRST_HALF,
+    )
+
+
+@cache
+def _ln_chfirst_fwd_stats_kernel() -> Callable:
+    return metal_kernel(
+        name="hpf_trimul_ln_chfirst_fwd_stats",
+        input_names=["x", "nw", "nb", "eps"],
+        output_names=["out", "mean_out", "rstd_out"],
+        header="#define HPF_LN_STATS 1\n",
+        source=LN_CHFIRST_HALF,
+    )
+
+
+@cache
+def _ln_chfirst_bwd_kernel() -> Callable:
+    return metal_kernel(
+        name="hpf_trimul_ln_chfirst_bwd",
+        input_names=["x", "mean", "rstd", "nw", "dmn"],
+        output_names=["dx", "dnw_partial", "dnb_partial"],
+        source=LN_CHFIRST_BWD,
+    )
+
+
+@cache
+def _trimul_pg_pack_kernel() -> Callable:
+    return metal_kernel(
+        name="hpf_trimul_pg_pack",
+        input_names=["pg_in", "mask"],
+        output_names=["packed"],
+        source=TRIMUL_PG_PACK,
+    )
+
+
+@cache
+def _trimul_out_gate_bwd_kernel() -> Callable:
+    return metal_kernel(
+        name="hpf_trimul_out_gate_bwd",
+        input_names=["p_out", "g_out", "dout"],
+        output_names=["dp_out", "dg_out"],
+        source=TRIMUL_OUT_GATE_BWD,
+    )
+
+
+@cache
+def _trimul_in_gate_unpack_bwd_kernel() -> Callable:
+    return metal_kernel(
+        name="hpf_trimul_in_gate_unpack_bwd",
+        input_names=["da", "db", "pg_in", "mask"],
+        output_names=["dpg_in"],
+        source=TRIMUL_IN_GATE_UNPACK_BWD,
     )
 
 
@@ -171,6 +227,268 @@ def _ln_chfirst_half(
     )[0]
 
 
+def _ln_chfirst_fwd_stats(
+    mixed_c_rows: mx.array, weight: mx.array, bias: mx.array, eps: mx.array, out_dtype: mx.Dtype
+) -> tuple[mx.array, mx.array, mx.array]:
+    c, rows = mixed_c_rows.shape
+    if c % 32 == 0:
+        out, mean, rstd = _ln_chfirst_fwd_stats_kernel()(
+            inputs=[mixed_c_rows, weight, bias, eps],
+            template=[("T", out_dtype), ("C", c)],
+            grid=(((rows + 31) // 32) * 32, 4, 1),
+            threadgroup=(32, 4, 1),
+            output_shapes=[(rows, c), (rows,), (rows,)],
+            output_dtypes=[out_dtype, mx.float32, mx.float32],
+        )
+        return out, mean, rstd
+    return ln_fwd_stats(mixed_c_rows.T, weight, bias, eps, out_dtype=out_dtype)
+
+
+def _ln_chfirst_bwd(
+    mixed_c_rows: mx.array, mean: mx.array, rstd: mx.array, weight: mx.array, dmn: mx.array, out_dtype: mx.Dtype
+) -> tuple[mx.array, mx.array, mx.array]:
+    c, rows = mixed_c_rows.shape
+    p_tile = 32 if c <= 128 else (16 if c <= 256 else 8)
+    groups = min(256, max(1, (rows + p_tile - 1) // p_tile))
+    dmixed, dnw_p, dnb_p = _ln_chfirst_bwd_kernel()(
+        inputs=[mixed_c_rows, mean, rstd, weight, dmn],
+        template=[("T", dmn.dtype), ("OutT", out_dtype), ("C", c)],
+        grid=(128, groups, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(c, rows), (groups, c), (groups, c)],
+        output_dtypes=[out_dtype, mx.float32, mx.float32],
+    )
+    return dmixed, mx.sum(dnw_p, axis=0), mx.sum(dnb_p, axis=0)
+
+
+def _trimul_metal_backward(
+    x: mx.array,
+    mask: mx.array | None,
+    nw_in: mx.array,
+    nb_in: mx.array,
+    wp_in: mx.array,
+    wg_in: mx.array,
+    nw_out: mx.array,
+    nb_out: mx.array,
+    wp_out: mx.array,
+    wg_out: mx.array,
+    dout: mx.array,
+    eps: float | mx.array,
+    *,
+    outgoing: bool,
+    residual: bool,
+) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, mx.array]:
+    """Fused Metal triangle multiplicative update backward over ``[N, N, C]`` (``0 < C <= 512``)."""
+    n, _, c = x.shape
+    rows = n * n
+    if rows == 0:
+        return (
+            mx.zeros_like(x),
+            mx.zeros_like(nw_in),
+            mx.zeros_like(nb_in),
+            mx.zeros_like(wp_in),
+            mx.zeros_like(wg_in),
+            mx.zeros_like(nw_out),
+            mx.zeros_like(nb_out),
+            mx.zeros_like(wp_out),
+            mx.zeros_like(wg_out),
+        )
+    dt = x.dtype
+    eps_arr = eps.reshape(1).astype(mx.float32) if isinstance(eps, mx.array) else mx.array([float(eps)], mx.float32)
+    x2d = x.reshape(rows, c)
+    dout2d = dout.reshape(rows, c).astype(dt)
+    nw_in_f, nb_in_f = nw_in.reshape(c).astype(mx.float32), nb_in.reshape(c).astype(mx.float32)
+    nw_out_f, nb_out_f = nw_out.reshape(c).astype(mx.float32), nb_out.reshape(c).astype(mx.float32)
+    wp_in_t, wg_in_t = wp_in.astype(dt), wg_in.astype(dt)
+    wp_out_t, wg_out_t = wp_out.astype(dt), wg_out.astype(dt)
+    has_mask = mask is not None
+    dummy = mx.zeros((1,), dtype=dt)
+    mask_t = mask.reshape(rows).astype(dt) if mask is not None else dummy
+
+    # 1. Recompute forward states without saving [M, 2C] or [C, N, N] across layers.
+    xn, mean_in, rstd_in = ln_fwd_stats(x2d, nw_in_f, nb_in_f, eps_arr, out_dtype=dt)
+    w_in = mx.concatenate([wp_in_t, wg_in_t], axis=0)
+    pg_in = xn @ w_in.T
+    if c % 16 == 0:
+        packed = _trimul_pg_pack_kernel()(
+            inputs=[pg_in, mask_t],
+            template=[("T", dt), ("HasMask", has_mask)],
+            grid=(128 * ((rows + 31) // 32), (2 * c) // 32, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(2 * c, n, n)],
+            output_dtypes=[dt],
+        )[0]
+    else:
+        p_in_s, g_in_s = mx.split(pg_in, 2, axis=-1)
+        ab_s = (p_in_s.astype(mx.float32) * mx.sigmoid(g_in_s.astype(mx.float32))).astype(dt)
+        if has_mask:
+            ab_s = ab_s * mask_t[:, None]
+        packed = ab_s.T.reshape(2 * c, n, n)
+
+    a, b = mx.split(packed, 2, axis=0)
+    if dt == mx.float16:
+        mixed = _trimul_bmm_fp16_to_fp32_kernel()(
+            inputs=[packed],
+            template=[("T", dt), ("OutT", mx.float32), ("Outgoing", outgoing)],
+            grid=(128 * ((n + 63) // 64), (n + 63) // 64, c),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(c, n, n)],
+            output_dtypes=[mx.float32],
+        )[0]
+    else:
+        mixed = (a @ b.swapaxes(-1, -2)) if outgoing else (a.swapaxes(-1, -2) @ b)
+    mn, mean_out, rstd_out = _ln_chfirst_fwd_stats(mixed.reshape(c, rows), nw_out_f, nb_out_f, eps_arr, dt)
+
+    # 2. Output projection + gate backward.
+    p_out = mn @ wp_out_t.T
+    g_out = xn @ wg_out_t.T
+    nvec = (rows * c + 3) // 4
+    gx = min(nvec, 65536)
+    gy = (nvec + 65535) // 65536
+    dp_out, dg_out = _trimul_out_gate_bwd_kernel()(
+        inputs=[p_out, g_out, dout2d],
+        template=[("T", dt)],
+        grid=(gx, gy, 1),
+        threadgroup=(min(gx, 256), 1, 1),
+        output_shapes=[(rows, c), (rows, c)],
+        output_dtypes=[dt, dt],
+    )
+    dwp_out = _splitk_tmm(dp_out, mn, dt)
+    dwg_out = _splitk_tmm(dg_out, xn, dt)
+    dmn = dp_out @ wp_out_t
+    dxn_gate = dg_out @ wg_out_t
+
+    # 3. Output channel-first LayerNorm backward -> dmixed [C, rows].
+    dmixed, dnw_out, dnb_out = _ln_chfirst_bwd(mixed.reshape(c, rows), mean_out, rstd_out, nw_out_f, dmn, dt)
+
+    # 4. Triangle contraction backward.
+    dm = dmixed.reshape(c, n, n)
+    if outgoing:
+        da = dm @ b
+        db = dm.swapaxes(-1, -2) @ a
+    else:
+        da = b @ dm.swapaxes(-1, -2)
+        db = a @ dm
+
+    # 5. Input gate + unpack backward -> single concatenated dpg_in [rows, 4C].
+    if c % 16 == 0:
+        dpg_in = _trimul_in_gate_unpack_bwd_kernel()(
+            inputs=[da.reshape(c, rows), db.reshape(c, rows), pg_in, mask_t],
+            template=[("T", dt), ("HasMask", has_mask)],
+            grid=(128 * ((rows + 31) // 32), (2 * c) // 32, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(rows, 4 * c)],
+            output_dtypes=[dt],
+        )[0]
+    else:
+        dab = mx.concatenate([da.reshape(c, rows), db.reshape(c, rows)], axis=0).T
+        if has_mask:
+            dab = dab * mask_t[:, None]
+        p_in_s, g_in_s = mx.split(pg_in, 2, axis=-1)
+        s = mx.sigmoid(g_in_s.astype(mx.float32))
+        dab_f = dab.astype(mx.float32)
+        dp_in_s = (dab_f * s).astype(dt)
+        dg_in_s = (dab_f * p_in_s.astype(mx.float32) * s * (1.0 - s)).astype(dt)
+        dpg_in = mx.concatenate([dp_in_s, dg_in_s], axis=-1)
+
+    dw_in = _splitk_tmm(dpg_in, xn, dt)
+    dwp_in, dwg_in = mx.split(dw_in, 2, axis=0)
+    dxn = dpg_in @ w_in + dxn_gate
+
+    # 6. Input LayerNorm (+ optional residual) backward.
+    dx, dnw_in, dnb_in = ln_bwd(x2d, mean_in, rstd_in, nw_in_f, dxn, dout=dout2d if residual else None)
+    return (
+        dx.reshape(n, n, c).astype(x.dtype),
+        dnw_in.astype(nw_in.dtype),
+        dnb_in.astype(nb_in.dtype),
+        dwp_in.astype(wp_in.dtype),
+        dwg_in.astype(wg_in.dtype),
+        dnw_out.astype(nw_out.dtype),
+        dnb_out.astype(nb_out.dtype),
+        dwp_out.astype(wp_out.dtype),
+        dwg_out.astype(wg_out.dtype),
+    )
+
+
+def _make_trimul_vjp(outgoing: bool, has_mask: bool, residual: bool) -> Callable:
+    def vjp(primals: tuple[mx.array, ...], cotangent: mx.array, output: mx.array) -> tuple[mx.array, ...]:
+        x, mask, nw_in, nb_in, wp_in, wg_in, nw_out, nb_out, wp_out, wg_out, eps = primals
+        dx, dnw_in, dnb_in, dwp_in, dwg_in, dnw_out, dnb_out, dwp_out, dwg_out = _trimul_metal_backward(
+            x,
+            mask if has_mask else None,
+            nw_in,
+            nb_in,
+            wp_in,
+            wg_in,
+            nw_out,
+            nb_out,
+            wp_out,
+            wg_out,
+            cotangent,
+            eps,
+            outgoing=outgoing,
+            residual=residual,
+        )
+        return (
+            dx,
+            mx.zeros_like(mask),
+            dnw_in,
+            dnb_in,
+            dwp_in,
+            dwg_in,
+            dnw_out,
+            dnb_out,
+            dwp_out,
+            dwg_out,
+            mx.zeros_like(eps),
+        )
+
+    return vjp
+
+
+@cache
+def _fused_project_trimul(dtype: mx.Dtype, outgoing: bool, has_mask: bool, residual: bool) -> Callable:
+    def metal(
+        x: mx.array,
+        mask: mx.array,
+        nw_in: mx.array,
+        nb_in: mx.array,
+        wp_in: mx.array,
+        wg_in: mx.array,
+        nw_out: mx.array,
+        nb_out: mx.array,
+        wp_out: mx.array,
+        wg_out: mx.array,
+        eps: mx.array,
+    ) -> mx.array:
+        n, _, c = x.shape
+        x_in = x.reshape(1, n * n, c)
+        eps_scalar = eps.reshape(())
+        normalized = (
+            normalize(False, out_dtype=dtype)(x_in, nw_in, nb_in, eps_scalar)
+            if dtype != mx.float32
+            else _layer_norm_f32(x_in, nw_in, nb_in, eps_scalar)
+        )
+        packed_mask = mask.reshape(1, n * n).astype(mx.float32) if has_mask else mx.array([1.0], mx.float32)
+        packed = _project_pack(dtype, has_mask)(
+            normalized, wp_in.astype(mx.float32), wg_in.astype(mx.float32), packed_mask
+        )
+        planes = packed.reshape(1, 2 * c, n, n)
+        a, b = mx.split(planes, 2, axis=-3)
+        contracted = a @ b.swapaxes(-1, -2) if outgoing else a.swapaxes(-1, -2) @ b
+        mixed = contracted.reshape(1, c, n * n)
+        out = _norm_project(dtype)(
+            normalized, wp_out.astype(mx.float32), wg_out.astype(mx.float32), mixed, nw_out, nb_out, eps_scalar
+        ).reshape(n, n, c)
+        return x + out if residual else out
+
+    return with_transforms(
+        metal,
+        partial(_fused_16bit_trimul_ref, outgoing=outgoing, has_mask=has_mask, residual=residual),
+        vjp_fn=_make_trimul_vjp(outgoing, has_mask, residual),
+    )
+
+
 @cache
 def _fused_16bit_trimul(
     dtype: mx.Dtype,
@@ -239,7 +557,9 @@ def _fused_16bit_trimul(
         )[0]
 
     return with_transforms(
-        metal, partial(_fused_16bit_trimul_ref, outgoing=outgoing, has_mask=has_mask, residual=residual)
+        metal,
+        partial(_fused_16bit_trimul_ref, outgoing=outgoing, has_mask=has_mask, residual=residual),
+        vjp_fn=_make_trimul_vjp(outgoing, has_mask, residual),
     )
 
 
@@ -528,7 +848,15 @@ def triangle_multiplicative_update(
             dtype, batch_size, channels, out_width, has_biases=has_biases, has_weights=has_weights
         )
     )
-    if use_fused_16bit or use_steel_bf16:
+    use_fused_project = (
+        metal
+        and not use_fused_16bit
+        and not use_steel_bf16
+        and batch_size == 1
+        and has_weights
+        and _uses_fused_project_trimul(dtype, n, channels, out_width, has_biases=has_biases)
+    )
+    if use_fused_16bit or use_steel_bf16 or use_fused_project:
         assert p_in_weight is not None
         assert g_in_weight is not None
         assert p_out_weight is not None
@@ -545,15 +873,18 @@ def triangle_multiplicative_update(
             )
         nw_in, nb_in = _norm_params(channels, norm_in_weight, norm_in_bias)
         nw_out, nb_out = _norm_params(channels, norm_out_weight, norm_out_bias)
-        kernel_fn = _fused_16bit_trimul(
-            dtype,
-            direction == "outgoing",
-            mask is not None,
-            residual,
-            native_tile=use_fused_16bit,
-            steel_bmm=use_steel_bf16,
-            steel_out=use_steel_bf16 or (dtype == mx.float16 and not _metal.gpu_capabilities().dynamic_caching),
-        )
+        if use_fused_project:
+            kernel_fn = _fused_project_trimul(dtype, direction == "outgoing", mask is not None, residual)
+        else:
+            kernel_fn = _fused_16bit_trimul(
+                dtype,
+                direction == "outgoing",
+                mask is not None,
+                residual,
+                native_tile=use_fused_16bit,
+                steel_bmm=use_steel_bf16,
+                steel_out=use_steel_bf16 or (dtype == mx.float16 and not _metal.gpu_capabilities().dynamic_caching),
+            )
         out = kernel_fn(
             x.reshape(n, n, channels),
             mx.array([1.0], dtype=dtype) if raw_mask is None else raw_mask.astype(dtype),

@@ -889,3 +889,91 @@ def test_swiglu_up_gate_16bit_vjp_tail_parity(monkeypatch: pytest.MonkeyPatch, d
         np.testing.assert_allclose(
             np.asarray(a.astype(mx.float32)), np.asarray(b_.astype(mx.float32)), atol=tol, rtol=tol
         )
+
+
+@pytest.mark.parametrize("dtype,tol", [(mx.float32, 3e-3), (mx.float16, 4e-2), (mx.bfloat16, 1.5e-1)])
+@pytest.mark.parametrize("direction", ["outgoing", "incoming"])
+@pytest.mark.parametrize("masked,residual", [(True, True), (False, False)])
+def test_trimul_metal_backward_dispatch_and_parity(
+    monkeypatch: pytest.MonkeyPatch, dtype: mx.Dtype, tol: float, direction: str, masked: bool, residual: bool
+) -> None:
+    bwd_calls = _count_calls(monkeypatch, trimul, "_trimul_metal_backward")
+    rng = np.random.default_rng(307 + int(masked) + 3 * int(residual))
+    n, c = 32, 64
+    scale = c**-0.5
+    x = mx.array(rng.standard_normal((n, n, c)).astype(np.float32) * 0.5).astype(dtype)
+    mask = mx.array((rng.random((n, n)) > 0.2).astype(np.float32)) if masked else None
+    nw_in = mx.array(rng.uniform(0.8, 1.2, (c,)).astype(np.float32))
+    nb_in = mx.array(rng.standard_normal((c,)).astype(np.float32) * 0.1)
+    wp_in = mx.array((rng.standard_normal((2 * c, c)) * scale).astype(np.float32)).astype(dtype)
+    wg_in = mx.array((rng.standard_normal((2 * c, c)) * scale).astype(np.float32)).astype(dtype)
+    nw_out = mx.array(rng.uniform(0.8, 1.2, (c,)).astype(np.float32))
+    nb_out = mx.array(rng.standard_normal((c,)).astype(np.float32) * 0.1)
+    wp_out = mx.array((rng.standard_normal((c, c)) * scale).astype(np.float32)).astype(dtype)
+    wg_out = mx.array((rng.standard_normal((c, c)) * scale).astype(np.float32)).astype(dtype)
+    w_out = mx.array(rng.standard_normal((n, n, c)).astype(np.float32) * 0.25)
+    args = (x, nw_in, nb_in, wp_in, wg_in, nw_out, nb_out, wp_out, wg_out)
+
+    def loss(xa, nwi, nbi, wpi, wgi, nwo, nbo, wpo, wgo, *, fb: bool) -> mx.array:
+        out = hp.triangle_multiplicative_update(
+            xa,
+            direction=direction,
+            mask=mask,
+            norm_in_weight=nwi,
+            norm_in_bias=nbi,
+            p_in_weight=wpi,
+            g_in_weight=wgi,
+            norm_out_weight=nwo,
+            norm_out_bias=nbo,
+            p_out_weight=wpo,
+            g_out_weight=wgo,
+            residual=residual,
+            fallback=fb,
+        )
+        return mx.sum(out.astype(mx.float32) * w_out)
+
+    gm = mx.grad(lambda *a: loss(*a, fb=False), argnums=tuple(range(9)))(*args)
+    assert bwd_calls[0] == 1
+    gr = mx.grad(lambda *a: loss(*a, fb=True), argnums=tuple(range(9)))(*args)
+    mx.eval(*gm, *gr)
+    for a, b_ in zip(gm, gr, strict=True):
+        np.testing.assert_allclose(
+            np.asarray(a.astype(mx.float32)), np.asarray(b_.astype(mx.float32)), atol=tol, rtol=tol
+        )
+
+
+@pytest.mark.parametrize("dtype,tol", [(mx.float32, 2e-3), (mx.float16, 3e-2), (mx.bfloat16, 1e-1)])
+@pytest.mark.parametrize("layout", ["BNHSD", "BNSHD"])
+@pytest.mark.parametrize("sq,sk", [(64, 64), (19, 37)])
+def test_triattn_d32_specialized_backward_full_and_tail(
+    monkeypatch: pytest.MonkeyPatch, dtype: mx.Dtype, tol: float, layout: str, sq: int, sk: int
+) -> None:
+    from highpairformer.mlx import triattn
+
+    dq_calls = _count_calls(monkeypatch, triattn, "_attention_bwd_dq_d32_kernel")
+    dkdv_calls = _count_calls(monkeypatch, triattn, "_attention_bwd_dkdv_d32_kernel")
+    rng = np.random.default_rng(409 + sq + sk)
+    b, r, h, d = 1, 5, 4, 32
+    q_shape = (b, r, sq, h, d) if layout == "BNSHD" else (b, r, h, sq, d)
+    kv_shape = (b, r, sk, h, d) if layout == "BNSHD" else (b, r, h, sk, d)
+    q = mx.array(rng.standard_normal(q_shape).astype(np.float32) * 0.5).astype(dtype)
+    k = mx.array(rng.standard_normal(kv_shape).astype(np.float32) * 0.5).astype(dtype)
+    v = mx.array(rng.standard_normal(kv_shape).astype(np.float32) * 0.5).astype(dtype)
+    bias = mx.array(rng.standard_normal((b, 1, h, sq, sk)).astype(np.float32) * 0.3)
+    mask_np = (rng.random((b, r, 1, 1, sk)) > 0.25).astype(np.float32)
+    mask_np[0, 0] = 0.0  # Exercise fully masked row path.
+    mask = mx.array(mask_np)
+    w_out = mx.array(rng.standard_normal(q_shape).astype(np.float32) * 0.25)
+
+    def loss(qa, ka, va, ba, *, fb: bool) -> mx.array:
+        out, _, _ = hp.triangle_attention(qa, ka, va, ba, mask=mask, layout=layout, fallback=fb)
+        return mx.sum(out.astype(mx.float32) * w_out)
+
+    gm = mx.grad(lambda *a: loss(*a, fb=False), argnums=(0, 1, 2, 3))(q, k, v, bias)
+    assert dq_calls[0] == 1 and dkdv_calls[0] == 1
+    gr = mx.grad(lambda *a: loss(*a, fb=True), argnums=(0, 1, 2, 3))(q, k, v, bias)
+    mx.eval(*gm, *gr)
+    for a, b_ in zip(gm, gr, strict=True):
+        np.testing.assert_allclose(
+            np.asarray(a.astype(mx.float32)), np.asarray(b_.astype(mx.float32)), atol=tol, rtol=tol
+        )
