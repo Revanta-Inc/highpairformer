@@ -16,7 +16,11 @@ import jax
 import jax.core
 import jax.numpy as jnp
 import numpy as np
-from jax.extend.core import ClosedJaxpr, Jaxpr, Literal, Var
+from jax.custom_derivatives import SymbolicZero
+from jax.extend.core import ClosedJaxpr, Jaxpr, Literal, Primitive, Var
+from jax.interpreters import ad as jax_ad
+from jax.interpreters import batching as jax_batching
+from jax.interpreters import mlir as jax_mlir
 
 mx: Any
 try:
@@ -107,26 +111,251 @@ def _ad_tracer_types() -> tuple[type, ...]:
     return tuple(types)
 
 
-def _has_tracer_of_type(args: Sequence[Any], tracer_types: type | tuple[type, ...]) -> bool:
+def _has_ad_tracer(args: Sequence[Any]) -> bool:
+    """True when any argument is a JAX forward/reverse AD tracer (possibly inside vmap)."""
+    ad_types = _ad_tracer_types()
     for arg in args:
         cur = arg
         while isinstance(cur, jax.core.Tracer):
-            if isinstance(cur, tracer_types):
+            if isinstance(cur, ad_types):
                 return True
             cur = getattr(cur, "val", None)
     return False
 
 
-def _has_ad_tracer(args: Sequence[Any]) -> bool:
-    """True when any argument is a JAX forward/reverse AD tracer (possibly inside vmap)."""
-    return _has_tracer_of_type(args, _ad_tracer_types())
+def _eval_closed_jaxpr(cjaxpr: ClosedJaxpr, args: Sequence[Any]) -> list[Any]:
+    return list(jax.core.eval_jaxpr(cjaxpr.jaxpr, cjaxpr.consts, *args))
 
 
-def _has_jvp_tracer(args: Sequence[Any]) -> bool:
-    """True when any argument is a forward-mode JAX ``JVPTracer`` (possibly inside vmap)."""
-    from jax.interpreters import ad as public_ad
+def _to_structs(xs: Sequence[Any]) -> tuple[jax.ShapeDtypeStruct, ...]:
+    return tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in xs)
 
-    return _has_tracer_of_type(args, public_ad.JVPTracer)
+
+_hpf_linear_call_p = Primitive("hpf_linear_call")
+_hpf_linear_call_p.multiple_results = True
+
+
+def _hpf_linear_call_impl(
+    *args: Any,
+    callee: ClosedJaxpr,
+    transpose_thunk: Callable[[tuple[bool, ...]], ClosedJaxpr],
+    num_res: int,
+) -> list[Any]:
+    del transpose_thunk, num_res
+    return _eval_closed_jaxpr(callee, args)
+
+
+def _hpf_linear_call_abstract_eval(
+    *avals: Any,
+    callee: ClosedJaxpr,
+    transpose_thunk: Callable[[tuple[bool, ...]], ClosedJaxpr],
+    num_res: int,
+) -> list[Any]:
+    del avals, transpose_thunk, num_res
+    return list(callee.out_avals)
+
+
+def _hpf_linear_call_jvp(
+    primals: Sequence[Any],
+    tangents: Sequence[Any],
+    *,
+    callee: ClosedJaxpr,
+    transpose_thunk: Callable[[tuple[bool, ...]], ClosedJaxpr],
+    num_res: int,
+) -> tuple[list[Any], list[Any]]:
+    res_p, lin_p = primals[:num_res], primals[num_res:]
+    res_t, lin_t = tangents[:num_res], tangents[num_res:]
+    if not all(type(t) is jax_ad.Zero for t in res_t):
+        raise NotImplementedError("Differentiating through fused linear_call residuals is not supported")
+    primals_out = _hpf_linear_call_p.bind(
+        *res_p, *lin_p, callee=callee, transpose_thunk=transpose_thunk, num_res=num_res
+    )
+    if all(type(t) is jax_ad.Zero for t in lin_t):
+        tangents_out: list[Any] = [jax_ad.Zero(a) for a in callee.out_avals]
+    else:
+        lin_t_vals = [jax_ad.instantiate_zeros(t) for t in lin_t]
+        tangents_out = _hpf_linear_call_p.bind(
+            *res_p, *lin_t_vals, callee=callee, transpose_thunk=transpose_thunk, num_res=num_res
+        )
+    return list(primals_out), list(tangents_out)
+
+
+def _hpf_linear_call_transpose(
+    cts: Sequence[Any],
+    *args: Any,
+    callee: ClosedJaxpr,
+    transpose_thunk: Callable[[tuple[bool, ...]], ClosedJaxpr],
+    num_res: int,
+) -> list[Any]:
+    nz_mask = tuple(type(ct) is not jax_ad.Zero for ct in cts)
+    if not any(nz_mask):
+        return [None] * len(args)
+    res_args = args[:num_res]
+    active_cts = [ct for ct, nz in zip(cts, nz_mask, strict=True) if nz]
+    t_callee = transpose_thunk(nz_mask)
+
+    @functools.cache
+    def rev_thunk(rev_nz_mask: tuple[bool, ...]) -> ClosedJaxpr:
+        lin_avals = callee.in_avals[num_res:]
+        active_lin = [a for a, nz in zip(lin_avals, rev_nz_mask, strict=True) if nz]
+
+        def _rev(*xs: Any) -> tuple[Any, ...]:
+            lin_iter = iter(xs[num_res:])
+            lin_full = [
+                next(lin_iter) if nz else jnp.zeros(a.shape, a.dtype)
+                for a, nz in zip(lin_avals, rev_nz_mask, strict=True)
+            ]
+            outs = _eval_closed_jaxpr(callee, (*xs[:num_res], *lin_full))
+            return tuple(o for o, nz in zip(outs, nz_mask, strict=True) if nz)
+
+        return jax.make_jaxpr(_rev)(*_to_structs(callee.in_avals[:num_res]), *_to_structs(active_lin))
+
+    cts_out = _hpf_linear_call_p.bind(
+        *res_args, *active_cts, callee=t_callee, transpose_thunk=rev_thunk, num_res=num_res
+    )
+    return [None] * num_res + list(cts_out)
+
+
+def _hpf_linear_call_vmap(
+    batched_args: Sequence[Any],
+    batch_dims: Sequence[int | None],
+    *,
+    callee: ClosedJaxpr,
+    transpose_thunk: Callable[[tuple[bool, ...]], ClosedJaxpr],
+    num_res: int,
+) -> tuple[list[Any], tuple[int, ...]]:
+    args_m = [
+        jnp.moveaxis(x, d, 0) if d is not None and d != 0 else x
+        for x, d in zip(batched_args, batch_dims, strict=True)
+    ]
+    in_axes = tuple(0 if d is not None else None for d in batch_dims)
+    res_axes, lin_axes = in_axes[:num_res], in_axes[num_res:]
+    res_args, lin_args = args_m[:num_res], args_m[num_res:]
+    res_structs = _to_structs(res_args)
+    batched_callee = jax.make_jaxpr(
+        jax.vmap(lambda *xs: tuple(_eval_closed_jaxpr(callee, xs)), in_axes=in_axes, out_axes=0)
+    )(*res_structs, *_to_structs(lin_args))
+    out_structs = _to_structs(batched_callee.out_avals)
+
+    @functools.cache
+    def batched_transpose_thunk(nz_mask: tuple[bool, ...]) -> ClosedJaxpr:
+        t_callee = transpose_thunk(nz_mask)
+        active_out = tuple(s for s, nz in zip(out_structs, nz_mask, strict=True) if nz)
+        t_in_axes = res_axes + (0,) * len(active_out)
+
+        def _batched_t(*xs: Any) -> tuple[Any, ...]:
+            raw = jax.vmap(lambda *ys: tuple(_eval_closed_jaxpr(t_callee, ys)), in_axes=t_in_axes, out_axes=0)(*xs)
+            return tuple(r if ax is not None else jnp.sum(r, axis=0) for r, ax in zip(raw, lin_axes, strict=True))
+
+        return jax.make_jaxpr(_batched_t)(*res_structs, *active_out)
+
+    outs = _hpf_linear_call_p.bind(
+        *res_args, *lin_args, callee=batched_callee, transpose_thunk=batched_transpose_thunk, num_res=num_res
+    )
+    return list(outs), (0,) * len(outs)
+
+
+_hpf_linear_call_p.def_impl(_hpf_linear_call_impl)
+_hpf_linear_call_p.def_abstract_eval(_hpf_linear_call_abstract_eval)
+jax_ad.primitive_jvps[_hpf_linear_call_p] = _hpf_linear_call_jvp
+jax_ad.primitive_transposes[_hpf_linear_call_p] = _hpf_linear_call_transpose
+jax_batching.primitive_batchers[_hpf_linear_call_p] = _hpf_linear_call_vmap
+jax_mlir.register_lowering(_hpf_linear_call_p, jax_mlir.lower_fun(_hpf_linear_call_impl, multiple_results=True))
+
+
+def _hpf_linear_call(
+    fun: Callable[[Any, Any], Any],
+    fun_transpose: Callable[[Any, Any], Any],
+    res_args: Any,
+    lin_args: Any,
+) -> Any:
+    """Linear call with custom transpose and full vmap + SymbolicZero support."""
+    res_flat, res_tree = jax.tree_util.tree_flatten(res_args)
+    lin_flat, lin_tree = jax.tree_util.tree_flatten(lin_args)
+    res_structs = _to_structs(res_flat)
+    n_res = len(res_flat)
+
+    def _flat_fun(*xs: Any) -> Any:
+        r = jax.tree_util.tree_unflatten(res_tree, xs[:n_res])
+        lin = jax.tree_util.tree_unflatten(lin_tree, xs[n_res:])
+        return fun(r, lin)
+
+    callee, out_shape = jax.make_jaxpr(_flat_fun, return_shape=True)(*res_structs, *_to_structs(lin_flat))
+    out_tree = jax.tree_util.tree_structure(out_shape)
+    out_avals = callee.out_avals
+
+    @functools.cache
+    def transpose_thunk(nz_mask: tuple[bool, ...]) -> ClosedJaxpr:
+        active_ct = [a for a, nz in zip(out_avals, nz_mask, strict=True) if nz]
+
+        def _flat_t(*xs: Any) -> tuple[Any, ...]:
+            r = jax.tree_util.tree_unflatten(res_tree, xs[:n_res])
+            ct_iter = iter(xs[n_res:])
+            ct_flat = [next(ct_iter) if nz else SymbolicZero(a) for a, nz in zip(out_avals, nz_mask, strict=True)]
+            lin_ct = fun_transpose(r, jax.tree_util.tree_unflatten(out_tree, ct_flat))
+            lin_ct_flat, lin_ct_tree = jax.tree_util.tree_flatten(lin_ct)
+            if lin_ct_tree != lin_tree:
+                raise TypeError(f"transpose output pytree {lin_ct_tree} != linear input pytree {lin_tree}")
+            return tuple(lin_ct_flat)
+
+        return jax.make_jaxpr(_flat_t)(*res_structs, *_to_structs(active_ct))
+
+    outs = _hpf_linear_call_p.bind(
+        *res_flat, *lin_flat, callee=callee, transpose_thunk=transpose_thunk, num_res=n_res
+    )
+    return jax.tree_util.tree_unflatten(out_tree, outs)
+
+
+def _call_fused_ad(
+    primal_fn: Callable[..., Any],
+    ref_fn: Callable[..., Any],
+    fwd_with_extra: Callable[..., tuple[Any, tuple[Any, ...]]],
+    bwd_fn: Callable[[tuple[Any, ...], tuple[Any, ...], Any], tuple[Any, ...]],
+    args: tuple[Any, ...],
+    *,
+    diff_count: int,
+) -> Any:
+    """Emit a ``custom_jvp`` fused op whose tangent is a vmap-safe linear call to plain JVP / fused backward."""
+
+    @jax.custom_jvp
+    def _op(*xs: Any) -> Any:
+        return primal_fn(*xs)
+
+    def _op_jvp(primals: tuple[Any, ...], tangents: tuple[Any, ...]) -> tuple[Any, Any]:
+        out, extra_res = fwd_with_extra(*primals)
+        active_idx = tuple(
+            i
+            for i in range(diff_count)
+            if not isinstance(tangents[i], SymbolicZero)
+            and jnp.issubdtype(primals[i].dtype, jnp.inexact)
+            and getattr(tangents[i], "dtype", None) != jax.dtypes.float0
+        )
+        if not active_idx:
+            return out, jax.tree_util.tree_map(lambda o: SymbolicZero(o.aval), out)
+
+        def _jvp_lin(res: tuple[tuple[Any, ...], tuple[Any, ...]], active_t: tuple[Any, ...]) -> Any:
+            p_all, _ = res
+            active_p = tuple(p_all[i] for i in active_idx)
+
+            def _active_ref(*a_p: Any) -> Any:
+                full_p = list(p_all)
+                for idx, val in zip(active_idx, a_p, strict=True):
+                    full_p[idx] = val
+                return _call_untraced(ref_fn, *full_p)
+
+            _, tout = jax.jvp(_active_ref, active_p, active_t)
+            return tout
+
+        def _bwd_lin(res: tuple[tuple[Any, ...], tuple[Any, ...]], ct: Any) -> tuple[Any, ...]:
+            p_all, extra = res
+            grads = bwd_fn(p_all, extra, ct)
+            return tuple(grads[i] for i in active_idx)
+
+        tout = _hpf_linear_call(_jvp_lin, _bwd_lin, (primals, extra_res), tuple(tangents[i] for i in active_idx))
+        return out, tout
+
+    _op.defjvp(_op_jvp, symbolic_zeros=True)
+    return _op(*args)
 
 
 def _call_untraced(fn: Callable[..., Any], *args: Any) -> Any:
@@ -193,7 +422,7 @@ def mark_swiglu(
     matmul_dtype: Any,
     fallback: Callable[..., Any],
 ) -> Any:
-    """Emit named ``jit`` nodes for SwiGLU (forward + custom_vjp backward) on MLX."""
+    """Emit named ``jit`` nodes for SwiGLU (forward + custom_jvp / linear_call backward) on MLX."""
     has_update = update is not None
     comp = jnp.dtype(matmul_dtype)
     tag = f"{int(residual)}_{int(has_update)}_{comp.name}_{_encode_eps(eps)}"
@@ -221,32 +450,22 @@ def mark_swiglu(
         return fallback(a, nw, nb, m12, m3, update=None)
 
     args = (x, update, norm_weight, norm_bias, w12, w3) if has_update else (x, norm_weight, norm_bias, w12, w3)
-    if _has_jvp_tracer(args):
-        return _call_untraced(_call_ref, *args)
-
-    from jax.custom_derivatives import SymbolicZero
 
     def _bwd_fallback(*xs: Any) -> tuple[Any, ...]:
         primals, douta = xs[:-1], xs[-1]
         _, pb = jax.vjp(_call_ref, *primals)
         return pb(douta)
 
-    @jax.custom_vjp
-    def _op(*xs: Any) -> Any:
-        return _named_jit(name, _call_ref)(*xs)
-
-    def _op_fwd(*xs: Any) -> tuple[Any, tuple[Any, ...]]:
-        vals = tuple(x.value for x in xs)
-        out = _named_jit(name, _call_ref)(*vals)
-        return out, vals
-
-    def _op_bwd(res: tuple[Any, ...], dout: Any) -> tuple[Any, ...]:
-        if isinstance(dout, SymbolicZero):
-            return (None,) * len(res)
-        return _named_jit(bwd_name, _bwd_fallback)(*res, dout)
-
-    _op.defvjp(_op_fwd, _op_bwd, symbolic_zeros=True)
-    return _op(*args)
+    primal = _named_jit(name, _call_ref)
+    bwd = _named_jit(bwd_name, _bwd_fallback)
+    return _call_fused_ad(
+        primal,
+        _call_ref,
+        lambda *xs: (primal(*xs), ()),
+        lambda vals, _extra, dout: bwd(*vals, dout),
+        args,
+        diff_count=len(args),
+    )
 
 
 def _register_swiglu_handler(name: str, *, residual: bool, has_update: bool, comp_name: str, eps: float) -> None:
@@ -465,7 +684,7 @@ def mark_trimul(
     eps: float,
     fallback: Callable[..., Any],
 ) -> Any:
-    """Emit named ``jit`` nodes for triangle multiplication (forward + custom_vjp backward) on MLX."""
+    """Emit named ``jit`` nodes for triangle multiplication (forward + custom_jvp / linear_call backward) on MLX."""
     direction = "outgoing" if outgoing else "incoming"
     has_mask = mask is not None
     tag = f"{direction}_{int(has_mask)}_{_encode_eps(eps)}"
@@ -484,11 +703,6 @@ def mark_trimul(
 
     w_args = tuple(weights[:8])
     args = (z, *w_args, mask) if has_mask else (z, *w_args)
-    if _has_jvp_tracer(args):
-        return _call_untraced(fallback, z, mask, *w_args)
-
-    from jax.custom_derivatives import SymbolicZero
-
     eps_f = float(eps)
 
     def _call_ref(*xs: Any) -> Any:
@@ -618,27 +832,23 @@ def mark_trimul(
         ).reshape(za.shape).astype(za.dtype)
         return dz, dnw_in, dnb_in, dwp_in, dwg_in, dnw_out, dnb_out, dwp_out, dwg_out
 
-    @jax.custom_vjp
-    def _op(*xs: Any) -> Any:
-        return _named_jit(name, _call_ref)(*xs)
+    fwd = _named_jit(fwd_name, _fwd_fallback)
+    bwd = _named_jit(bwd_name, _bwd_fallback)
 
-    def _op_fwd(*xs: Any) -> tuple[Any, tuple[Any, ...]]:
-        vals = tuple(x.value for x in xs)
-        states = _named_jit(fwd_name, _fwd_fallback)(*vals)
-        return states[0], (vals, states)
-
-    def _op_bwd(res: tuple[Any, ...], dout: Any) -> tuple[Any, ...]:
-        vals, states = res
-        if isinstance(dout, SymbolicZero):
-            return (None,) * len(vals)
+    def _bwd(vals: tuple[Any, ...], states: tuple[Any, ...], dout: Any) -> tuple[Any, ...]:
         if has_mask:
             za, *ws, ma = vals
-            grads = _named_jit(bwd_name, _bwd_fallback)(za, *ws, *states, dout.astype(za.dtype), ma)
-            return (*grads, None)
-        return _named_jit(bwd_name, _bwd_fallback)(*vals, *states, dout.astype(vals[0].dtype))
+            return bwd(za, *ws, *states, dout.astype(za.dtype), ma)
+        return bwd(*vals, *states, dout.astype(vals[0].dtype))
 
-    _op.defvjp(_op_fwd, _op_bwd, symbolic_zeros=True)
-    return _op(*args)
+    return _call_fused_ad(
+        _named_jit(name, _call_ref),
+        _call_ref,
+        lambda *xs: ((st := fwd(*xs))[0], st),
+        _bwd,
+        args,
+        diff_count=len(args) - int(has_mask),
+    )
 
 
 def _register_trimul_handler(
@@ -834,7 +1044,7 @@ def mark_attention(
     scale: float = 1.0,
     fallback: Callable[..., Any],
 ) -> Any:
-    """Emit named ``jit`` nodes for biased attention (forward + custom_vjp backward) on MLX."""
+    """Emit named ``jit`` nodes for biased attention (forward + custom_jvp / linear_call backward) on MLX."""
     has_mask = mask is not None
     scale_f = float(scale)
     tag = f"{int(has_mask)}_{_encode_eps(scale_f)}"
@@ -853,10 +1063,6 @@ def mark_attention(
         return fallback(*xs) if has_mask else fallback(*xs, None)
 
     args = (q, k, v, bias, mask) if has_mask else (q, k, v, bias)
-    if _has_jvp_tracer(args):
-        return _call_untraced(fallback, q, k, v, bias, mask)
-
-    from jax.custom_derivatives import SymbolicZero
 
     def _fwd_fallback(*xs: Any) -> tuple[Any, Any]:
         qa, ka, va, ba = xs[:4]
@@ -869,27 +1075,23 @@ def mark_attention(
         _, pb = jax.vjp(lambda q_, k_, v_, b_: fallback(q_, k_, v_, b_, ma), qa, ka, va, ba)
         return pb(douta)
 
-    @jax.custom_vjp
-    def _op(*xs: Any) -> Any:
-        return _named_jit(name, _call_ref)(*xs)
+    fwd = _named_jit(fwd_name, _fwd_fallback)
+    bwd = _named_jit(bwd_name, _bwd_fallback)
 
-    def _op_fwd(*xs: Any) -> tuple[Any, tuple[Any, ...]]:
-        vals = tuple(x.value for x in xs)
-        out, lse = _named_jit(fwd_name, _fwd_fallback)(*vals)
-        return out, (*vals, out, lse)
+    def _bwd(vals: tuple[Any, ...], extra: tuple[Any, ...], dout: Any) -> tuple[Any, ...]:
+        qa, ka, va, ba = vals[:4]
+        ma = (vals[4],) if has_mask else ()
+        oa, lsea = extra
+        return bwd(qa, ka, va, ba, oa, lsea, dout.astype(qa.dtype), *ma)
 
-    def _op_bwd(res: tuple[Any, ...], dout: Any) -> tuple[Any, ...]:
-        xs = res[:-2]
-        out, lse = res[-2], res[-1]
-        if isinstance(dout, SymbolicZero):
-            return (None,) * len(xs)
-        qa, ka, va, ba = xs[:4]
-        ma = (xs[4],) if has_mask else ()
-        dq, dk, dv, db = _named_jit(bwd_name, _bwd_fallback)(qa, ka, va, ba, out, lse, dout.astype(qa.dtype), *ma)
-        return (dq, dk, dv, db, None) if has_mask else (dq, dk, dv, db)
-
-    _op.defvjp(_op_fwd, _op_bwd, symbolic_zeros=True)
-    return _op(*args)
+    return _call_fused_ad(
+        _named_jit(name, _call_ref),
+        _call_ref,
+        lambda *xs: ((ol := fwd(*xs))[0], ol),
+        _bwd,
+        args,
+        diff_count=4,
+    )
 
 
 def _valid_biased_attn_args(q: Any, k: Any, mask: Any | None, *, check_dtype: bool = False) -> bool:
@@ -953,7 +1155,7 @@ def mark_triattn(
     layout: str,
     fallback: Callable[..., Any],
 ) -> Any:
-    """Emit named ``jit`` nodes for triangle attention (forward + custom_vjp backward) on MLX."""
+    """Emit named ``jit`` nodes for triangle attention (forward + custom_jvp / linear_call backward) on MLX."""
     has_mask = mask is not None
     scale_f = float(scale)
     tag = f"{int(has_mask)}_{layout}_{_encode_eps(scale_f)}"
@@ -971,10 +1173,6 @@ def mark_triattn(
         return fallback(*xs) if has_mask else fallback(*xs, None)
 
     args = (q, k, v, bias, mask) if has_mask else (q, k, v, bias)
-    if _has_jvp_tracer(args):
-        return _call_untraced(fallback, q, k, v, bias, mask)
-
-    from jax.custom_derivatives import SymbolicZero
 
     def _bwd_fallback(*xs: Any) -> tuple[Any, Any, Any, Any]:
         qa, ka, va, ba, _oa, lsea, douta, dlsea = xs[:8]
@@ -982,37 +1180,32 @@ def mark_triattn(
         _, pb = jax.vjp(lambda q_, k_, v_, b_: fallback(q_, k_, v_, b_, ma), qa, ka, va, ba)
         return pb((douta, dlsea, jnp.zeros_like(lsea)))
 
-    @jax.custom_vjp
-    def _op(*xs: Any) -> Any:
-        return _named_jit(name, _call_ref)(*xs)
+    primal = _named_jit(name, _call_ref)
+    bwd = _named_jit(bwd_name, _bwd_fallback)
 
-    def _op_fwd(*xs: Any) -> tuple[Any, tuple[Any, ...]]:
-        vals = tuple(x.value for x in xs)
-        out, lse, amax = _named_jit(name, _call_ref)(*vals)
-        return (out, lse, amax), (*vals, out, lse)
-
-    def _op_bwd(res: tuple[Any, ...], cotangents: tuple[Any, Any, Any]) -> tuple[Any, ...]:
-        xs = res[:-2]
-        out, lse = res[-2], res[-1]
+    def _bwd(vals: tuple[Any, ...], extra: tuple[Any, ...], cotangents: tuple[Any, Any, Any]) -> tuple[Any, ...]:
+        qa, ka, va, ba = vals[:4]
+        ma = vals[4] if has_mask else None
+        oa, lsea = extra
         dout, dlse, damax = cotangents
-        if isinstance(dout, SymbolicZero) and isinstance(dlse, SymbolicZero) and isinstance(damax, SymbolicZero):
-            return (None,) * len(xs)
-        qa, ka, va, ba = xs[:4]
-        ma = xs[4] if has_mask else None
         if not isinstance(damax, SymbolicZero):
-            dout_v = jnp.zeros_like(out) if isinstance(dout, SymbolicZero) else dout
-            dlse_v = jnp.zeros_like(lse) if isinstance(dlse, SymbolicZero) else dlse
-            _, pb = jax.vjp(lambda q_, k_, v_, b_: fallback(q_, k_, v_, b_, ma), qa, ka, va, ba)
-            dq, dk, dv, db = pb((dout_v, dlse_v, damax))
-            return (dq, dk, dv, db, None) if has_mask else (dq, dk, dv, db)
-        dout_v = jnp.zeros_like(out) if isinstance(dout, SymbolicZero) else dout.astype(qa.dtype)
-        dlse_v = jnp.zeros_like(lse) if isinstance(dlse, SymbolicZero) else dlse.astype(jnp.float32)
+            dout_v = jnp.zeros_like(oa) if isinstance(dout, SymbolicZero) else dout
+            dlse_v = jnp.zeros_like(lsea) if isinstance(dlse, SymbolicZero) else dlse
+            _, pb = jax.vjp(lambda q_, k_, v_, b_: _call_untraced(fallback, q_, k_, v_, b_, ma), qa, ka, va, ba)
+            return pb((dout_v, dlse_v, damax))
+        dout_v = jnp.zeros_like(oa) if isinstance(dout, SymbolicZero) else dout.astype(qa.dtype)
+        dlse_v = jnp.zeros_like(lsea) if isinstance(dlse, SymbolicZero) else dlse.astype(jnp.float32)
         m_tail = (ma,) if has_mask else ()
-        dq, dk, dv, db = _named_jit(bwd_name, _bwd_fallback)(qa, ka, va, ba, out, lse, dout_v, dlse_v, *m_tail)
-        return (dq, dk, dv, db, None) if has_mask else (dq, dk, dv, db)
+        return bwd(qa, ka, va, ba, oa, lsea, dout_v, dlse_v, *m_tail)
 
-    _op.defvjp(_op_fwd, _op_bwd, symbolic_zeros=True)
-    return _op(*args)
+    return _call_fused_ad(
+        primal,
+        _call_ref,
+        lambda *xs: ((ola := primal(*xs)), (ola[0], ola[1])),
+        _bwd,
+        args,
+        diff_count=4,
+    )
 
 
 def _register_triattn_handler(
@@ -1130,7 +1323,9 @@ _SCATTER_KINDS: dict[str, str] = {
     "scatter-min": "min",
     "scatter-mul": "mul",
 }
-_WRAPPER_PRIMS = ("custom_jvp_call", "custom_vjp_call", "remat2", "eval_jaxpr", "closed_call")
+_CUSTOM_AD_CALL_PRIMS = ("custom_jvp_call", "custom_vjp_call")
+_CUSTOM_DISPATCH_PRIMS = ("jit", *_CUSTOM_AD_CALL_PRIMS)
+_WRAPPER_PRIMS = (*_CUSTOM_AD_CALL_PRIMS, "remat2", "eval_jaxpr", "closed_call", "linear_call", "hpf_linear_call")
 _HEAVY_CUSTOM_PREFIXES = ("hpf_mlx_trimul_", "hpf_mlx_triattn_", "hpf_mlx_swiglu_")
 if mx is not None:
     _NP_TO_MX = {
@@ -2056,7 +2251,7 @@ _BUILTIN_JIT_OVERRIDES: dict[str, Callable[..., Any]] = {
 
 
 def _unwrap_subjaxpr(eqn: Any) -> tuple[Jaxpr | None, Sequence[Any]]:
-    sub = eqn.params.get("call_jaxpr") or eqn.params.get("jaxpr")
+    sub = eqn.params.get("call_jaxpr") or eqn.params.get("jaxpr") or eqn.params.get("callee")
     if isinstance(sub, ClosedJaxpr):
         return sub.jaxpr, sub.consts
     return sub, ()
@@ -2222,10 +2417,11 @@ def _eval_eqn(
             sl[ax] = slice(None, None, -1)
             x = x[tuple(sl)]
         return [x]
-    if name == "empty":
+    if name in ("empty", "empty2"):
+        aval = eqn.outvars[0].aval
         if _is_key_var(eqn.outvars[0]):
-            return [mx.zeros((*p["shape"], 2), dtype=mx.uint32)]
-        return [mx.zeros(p["shape"], dtype=_to_mx_dtype(p["dtype"]))]
+            return [mx.zeros((*aval.shape, 2), dtype=mx.uint32)]
+        return [mx.zeros(aval.shape, dtype=_to_mx_dtype(aval.dtype))]
     if name == "iota":
         dt = _to_mx_dtype(p["dtype"])
         dim = p["dimension"]
@@ -2303,7 +2499,7 @@ def _eval_eqn(
             return [_searchsorted(vals[0], vals[1], side=prim.side, out_dtype=out_dt)]
         raise NotImplementedError(f"unsupported call_hi_primitive: {prim!r}")
 
-    if name in ("jit", "custom_vjp_call"):
+    if name in _CUSTOM_DISPATCH_PRIMS:
         matched = _matches_custom(eqn)
         if matched is not None:
             if matched.startswith(("hpf_mlx_triattn_bwd_", "hpf_mlx_biased_attn_bwd_")):
@@ -2320,9 +2516,9 @@ def _eval_eqn(
             ):
                 result = _CUSTOM_HANDLERS[f"{matched}_out_only"][2](*vals)
             elif (
-                matched.startswith("hpf_mlx_trimul_fwd_")
-                and len(eqn.outvars) == 1
-                and (out_only_name := matched.replace("hpf_mlx_trimul_fwd_", "hpf_mlx_trimul_", 1)) in _CUSTOM_HANDLERS
+                len(eqn.outvars) == 1
+                and matched.startswith(("hpf_mlx_trimul_fwd_", "hpf_mlx_biased_attn_fwd_"))
+                and (out_only_name := matched.replace("_fwd_", "_", 1)) in _CUSTOM_HANDLERS
             ):
                 result = _CUSTOM_HANDLERS[out_only_name][2](*vals)
             else:
@@ -2468,7 +2664,7 @@ def _subjaxpr_has_prim(jaxpr: Jaxpr, prim_name: str) -> bool:
         n = e.primitive.name
         if n == prim_name:
             return True
-        if n in ("jit", "custom_jvp_call", "custom_vjp_call"):
+        if n in _CUSTOM_DISPATCH_PRIMS:
             callee, _ = _unwrap_subjaxpr(e)
             if callee is not None and _subjaxpr_has_prim(callee, prim_name):
                 return True
@@ -2771,8 +2967,8 @@ def _matches_trimul_bwd_custom(jname: str, eqn: Any) -> str | None:
     return jname
 
 
-def _unwrap_passthrough_custom_vjp(eqn: Any) -> Any:
-    if eqn.primitive.name != "custom_vjp_call" or eqn.params.get("num_consts", 0) != 0:
+def _unwrap_passthrough_custom_ad(eqn: Any) -> Any:
+    if eqn.primitive.name not in _CUSTOM_AD_CALL_PRIMS or eqn.params.get("num_consts", 0) != 0:
         return eqn
     cj = eqn.params.get("call_jaxpr")
     if cj is None:
@@ -2788,7 +2984,7 @@ def _unwrap_passthrough_custom_vjp(eqn: Any) -> Any:
 
 
 def _matches_custom(eqn: Any) -> str | None:
-    eqn = _unwrap_passthrough_custom_vjp(eqn)
+    eqn = _unwrap_passthrough_custom_ad(eqn)
     if eqn.primitive.name != "jit":
         return None
     jname = eqn.params.get("name", "")
@@ -2796,17 +2992,22 @@ def _matches_custom(eqn: Any) -> str | None:
     if entry is None:
         return None
     nin, nout, _ = entry
+    if len(eqn.invars) != nin:
+        return None
     is_triattn_fwd = (
         jname.startswith("hpf_mlx_triattn_")
         and not jname.startswith("hpf_mlx_triattn_bwd_")
         and not jname.endswith("_out_only")
     )
     is_trimul_fwd = jname.startswith("hpf_mlx_trimul_fwd_")
-    if len(eqn.invars) != nin or (
-        len(eqn.outvars) not in (1, 2, 3)
+    valid_nouts = (
+        (1, 2, 3)
         if is_triattn_fwd
-        else (len(eqn.outvars) not in (1, 10) if is_trimul_fwd else len(eqn.outvars) != nout)
-    ):
+        else (1, nout)
+        if is_trimul_fwd or jname.startswith("hpf_mlx_biased_attn_fwd_")
+        else (nout,)
+    )
+    if len(eqn.outvars) not in valid_nouts:
         return None
     # Guard against AD-transposed jit nodes that kept the primal function name:
     # linear transposes never contain the nonlinear forward primitive (logistic/exp).
@@ -3237,7 +3438,7 @@ def _build_jaxpr_plan(jaxpr: Jaxpr) -> _JaxprPlan:
             if other is z_var:
                 overrides[idx] = (res_name, list(eqn.invars), list(consumer.outvars))
                 skip.add(c_idx)
-        elif cname in ("jit", "custom_vjp_call"):
+        elif cname in _CUSTOM_DISPATCH_PRIMS:
             cjname = _matches_custom(consumer) or ""
             if (
                 cjname.startswith("hpf_mlx_swiglu_")
@@ -3373,7 +3574,7 @@ def _infer_var_cast_target(jaxpr: Jaxpr, var: Var, depth: int = 0) -> Any | None
                     dt = _infer_var_cast_target(sub, sub.invars[slot], depth + 1)
             elif pname in _WRAPPER_PRIMS:
                 inner, _ = _unwrap_subjaxpr(eqn)
-                if inner is None:
+                if inner is None or slot >= len(inner.invars):
                     return None
                 dt = _infer_var_cast_target(inner, inner.invars[slot], depth + 1)
             elif pname == "scan":
