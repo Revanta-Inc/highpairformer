@@ -41,6 +41,8 @@ def is_mlx_array(x: Any) -> bool:
 
 
 def _map_mlx_leaves(tree: Any, attr: str) -> Any:
+    if sys.modules.get("mlx.core") is None:
+        return tree
     leaves, treedef = jax.tree.flatten(tree)
     if not any(is_mlx_array(leaf) for leaf in leaves):
         return tree
@@ -253,12 +255,17 @@ def _dispatch_jit(target: Callable[..., Any]) -> Callable[..., Any]:
     """Pure-JAX JIT that compiles for MLX when active or delegates to ``jax.jit``."""
     compiled_cache: dict[tuple[Any, ...], tuple[Any, Callable[..., Any]]] = {}
     fallback_cache: dict[tuple[Any, ...], tuple[Any, Callable[..., Any]]] = {}
+    plain_jitted = jax.jit(target)
 
     @functools.wraps(target)
     def wrapped(*args: Any, **kwargs: Any) -> Any:
-        dyn, static = _partition_arrays((args, kwargs))
         mlx = _mlx_backend()
         use_mlx = mlx is not None and not mlx.is_tracing() and not _has_any_tracer((args, kwargs))
+        if not use_mlx:
+            leaves = jax.tree.leaves((args, kwargs))
+            if all(isinstance(leaf, (jax.Array, np.ndarray)) for leaf in leaves):
+                return plain_jitted(*args, **kwargs)
+        dyn, static = _partition_arrays((args, kwargs))
         if not use_mlx:
             dyn = _materialize_jax(dyn)
         cache = compiled_cache if use_mlx else fallback_cache

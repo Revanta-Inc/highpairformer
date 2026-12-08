@@ -271,6 +271,7 @@ def test_kernel_backend_discovery_and_runtime_dispatch(monkeypatch: pytest.Monke
 
         monkeypatch.setattr(_runtime, "_mlx_backend", lambda: None)
         monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
+        monkeypatch.setenv("HIGHPAIRFORMER_CUDA", "0")
         monkeypatch.setenv("HIGHPAIRFORMER_CUEQ", "0")
 
         assert cueq.available()
@@ -312,20 +313,37 @@ def test_ops_dispatch_to_active_kernel_backend(monkeypatch: pytest.MonkeyPatch) 
     calls: list[tuple[str, dict[str, object]]] = []
 
     def fake_triattn(q, k, v, bias, mask=None, scale=None, precision=None, *, layout="BNHSD", fallback=None):
-        calls.append(("triangle_attention", {"layout": layout, "fallback": fallback, "shape": q.shape}))
-        out = jnp.zeros_like(q)
-        b, n = q.shape[:2]
-        h = q.shape[2] if layout == "BNHSD" else q.shape[3]
-        sq = q.shape[3] if layout == "BNHSD" else q.shape[2]
-        stats = jnp.zeros((b, n, h, sq, 1), jnp.float32)
-        return out, stats, stats
+        calls.append(
+            (
+                "triangle_attention",
+                {
+                    "layout": layout,
+                    "fallback": fallback,
+                    "shape": q.shape,
+                    "bias_shape": bias.shape,
+                    "precision": precision,
+                },
+            )
+        )
+        from highpairformer.jax import _ops
+
+        return _ops._triattn_reference(
+            q,
+            k,
+            v,
+            bias,
+            mask,
+            scale=1.0 / (q.shape[-1] ** 0.5) if scale is None else scale,
+            layout=layout,
+            precision=cueq.Precision.DEFAULT,
+        )
 
     def fake_trimul(x, direction="outgoing", **kwargs):
         calls.append(("triangle_multiplicative_update", {"direction": direction, "fallback": kwargs.get("fallback")}))
         return jnp.zeros_like(x)
 
     def fake_swiglu_supported(channels, w12, w3, *, matmul_dtype=jnp.bfloat16):
-        return jnp.dtype(matmul_dtype) == jnp.bfloat16 and channels == 64
+        return jnp.dtype(matmul_dtype) == jnp.bfloat16 and channels in (64, 768)
 
     def fake_swiglu_bf16(x, norm_weight, norm_bias, w12, w3, *, eps=1e-5, residual=True, update=None):
         calls.append(("swiglu_bf16", {"residual": residual, "has_update": update is not None}))
@@ -347,7 +365,24 @@ def test_ops_dispatch_to_active_kernel_backend(monkeypatch: pytest.MonkeyPatch) 
     q = jnp.zeros((1, 2, 2, 4, 32), jnp.float16)
     bias = jnp.zeros((1, 1, 2, 4, 4), jnp.float32)
     cueq.triangle_attention(q, q, q, bias)
-    assert calls[-1] == ("triangle_attention", {"layout": "BNHSD", "fallback": None, "shape": (1, 2, 2, 4, 32)})
+    assert calls[-1] == (
+        "triangle_attention",
+        {
+            "layout": "BNHSD",
+            "fallback": None,
+            "shape": (1, 2, 2, 4, 32),
+            "bias_shape": (1, 1, 2, 4, 4),
+            "precision": None,
+        },
+    )
+
+    # Backend-specific precision values (e.g. CUDA's "fp16x3") are forwarded untouched.
+    cueq.triangle_attention(q, q, q, bias, precision="fp16x3")  # ty: ignore[invalid-argument-type]
+    assert calls[-1][1]["precision"] == "fp16x3"
+
+    # supports_triangle_attention respects masked inf != 1e9 on kernel backends.
+    assert hpf_jax.supports_triangle_attention(jnp.float16, 32, masked=True, inf=1e9)
+    assert not hpf_jax.supports_triangle_attention(jnp.float16, 32, masked=True, inf=1e12)
 
     # fallback=True bypasses the backend and uses the pure-JAX reference.
     calls.clear()
@@ -358,7 +393,37 @@ def test_ops_dispatch_to_active_kernel_backend(monkeypatch: pytest.MonkeyPatch) 
     q_ba = jnp.zeros((2, 4, 2, 32), jnp.float16)
     b_ba = jnp.zeros((2, 2, 4, 4), jnp.float32)
     cueq.biased_attention(q_ba, q_ba, q_ba, b_ba)
-    assert calls[-1] == ("triangle_attention", {"layout": "BNSHD", "fallback": None, "shape": (2, 1, 4, 2, 32)})
+    assert calls[-1] == (
+        "triangle_attention",
+        {
+            "layout": "BNSHD",
+            "fallback": None,
+            "shape": (2, 1, 4, 2, 32),
+            "bias_shape": (2, 1, 2, 4, 4),
+            "precision": None,
+        },
+    )
+
+    # Shared bias axes map into triangle_attention's N axis without expanding bias over batch.
+    rng = np.random.default_rng(311)
+    q_sh = jnp.asarray(rng.standard_normal((4, 6, 2, 32)).astype(np.float32), jnp.float16)
+    b_sh = jnp.asarray(rng.standard_normal((1, 2, 6, 6)).astype(np.float32))
+    m_sh = jnp.asarray(rng.random((4, 1, 1, 6)) > 0.2)
+    out_sh = cueq.biased_attention(q_sh, q_sh, q_sh, b_sh, mask=m_sh)
+    ref_sh = cueq.biased_attention(q_sh, q_sh, q_sh, b_sh, mask=m_sh, fallback=True)
+    assert calls[-1][1]["shape"] == (1, 4, 6, 2, 32)
+    assert calls[-1][1]["bias_shape"] == (1, 1, 2, 6, 6)
+    np.testing.assert_allclose(np.asarray(out_sh, np.float32), np.asarray(ref_sh, np.float32), atol=1e-3, rtol=1e-3)
+
+    # Interleaved shared/unshared batch dims permute cleanly and preserve exact parity.
+    q_il = jnp.asarray(rng.standard_normal((2, 3, 4, 5, 2, 32)).astype(np.float32), jnp.float16)
+    b_il = jnp.asarray(rng.standard_normal((2, 1, 4, 2, 5, 5)).astype(np.float32))
+    m_il = jnp.asarray(rng.random((2, 3, 1, 1, 1, 5)) > 0.2)
+    out_il = cueq.biased_attention(q_il, q_il, q_il, b_il, mask=m_il)
+    ref_il = cueq.biased_attention(q_il, q_il, q_il, b_il, mask=m_il, fallback=True)
+    assert calls[-1][1]["shape"] == (8, 3, 5, 2, 32)
+    assert calls[-1][1]["bias_shape"] == (8, 1, 2, 5, 5)
+    np.testing.assert_allclose(np.asarray(out_il, np.float32), np.asarray(ref_il, np.float32), atol=1e-3, rtol=1e-3)
 
     calls.clear()
     q_fp32_d64 = jnp.zeros((2, 4, 2, 64), jnp.float32)
@@ -366,13 +431,29 @@ def test_ops_dispatch_to_active_kernel_backend(monkeypatch: pytest.MonkeyPatch) 
     assert calls == []
 
     cueq.biased_attention(q_fp32_d64, q_fp32_d64, q_fp32_d64, b_ba, fallback=False)
-    assert calls[-1] == ("triangle_attention", {"layout": "BNSHD", "fallback": False, "shape": (2, 1, 4, 2, 64)})
+    assert calls[-1] == (
+        "triangle_attention",
+        {
+            "layout": "BNSHD",
+            "fallback": False,
+            "shape": (2, 1, 4, 2, 64),
+            "bias_shape": (2, 1, 2, 4, 4),
+            "precision": None,
+        },
+    )
 
     # triangle_multiplicative_update dispatches to backend.
     calls.clear()
     z = jnp.zeros((4, 4, 64), jnp.bfloat16)
     cueq.triangle_multiplicative_update(z, key=jax.random.PRNGKey(0))
     assert calls[-1] == ("triangle_multiplicative_update", {"direction": "outgoing", "fallback": None})
+
+    # supports_swiglu permits channels > 512 on kernel backends and respects matmul precision.
+    w12_768 = jnp.zeros((3072, 768), jnp.bfloat16)
+    w3_768 = jnp.zeros((768, 1536), jnp.bfloat16)
+    assert hpf_jax.supports_swiglu(jnp.bfloat16, 768, w12_768, w3_768)
+    with jax.default_matmul_precision("highest"):
+        assert not hpf_jax.supports_swiglu(jnp.bfloat16, 768, w12_768, w3_768)
 
     # swiglu_transition dispatches to swiglu_bf16 and restores stream dtype when residual=False.
     calls.clear()
@@ -384,6 +465,16 @@ def test_ops_dispatch_to_active_kernel_backend(monkeypatch: pytest.MonkeyPatch) 
     out_sw = cueq.swiglu_transition(x32, nw, nb, w12, w3, residual=False, matmul_dtype=jnp.bfloat16)
     assert out_sw.dtype == jnp.float32
     assert calls[-1] == ("swiglu_bf16", {"residual": False, "has_update": False})
+
+    # cueq.jit fast path handles pure array args, None, and mixed static args on non-MLX hosts.
+    @cueq.jit
+    def add_scaled(a: jax.Array, b: jax.Array | None, factor: float = 1.0) -> jax.Array:
+        return (a if b is None else a + b) * factor
+
+    arr = jnp.asarray([1.0, 2.0], jnp.float32)
+    np.testing.assert_allclose(np.asarray(add_scaled(arr, None)), np.asarray([1.0, 2.0]))
+    np.testing.assert_allclose(np.asarray(add_scaled(arr, arr)), np.asarray([2.0, 4.0]))
+    np.testing.assert_allclose(np.asarray(add_scaled(arr, arr, 3.0)), np.asarray([6.0, 12.0]))
 
 
 @requires_mlx_metal
