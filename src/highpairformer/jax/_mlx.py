@@ -477,6 +477,8 @@ def _register_swiglu_handler(name: str, *, residual: bool, has_update: bool, com
 
         if has_update:
             x, update, nw, nb, w12, w3 = args
+            if update.shape != x.shape:
+                return None
         else:
             x, nw, nb, w12, w3 = args
             update = None
@@ -2300,16 +2302,18 @@ def _eigh(x: Any, *, lower: bool = True, subset_by_index: tuple[int, int] | None
 
 def _svd(x: Any, *, compute_uv: bool = True, full_matrices: bool = True) -> list[Any]:
     # MLX implements LAPACK SVD on the CPU stream; JAX's svd primitive returns (s, u, vt) or (s,).
-    xf = x.astype(mx.float32)
+    is_complex = x.dtype == mx.complex64
+    xf = x if is_complex else x.astype(mx.float32)
+    s_dtype = mx.float32 if is_complex else x.dtype
     if not compute_uv:
         s = mx.linalg.svd(xf, compute_uv=False, stream=mx.cpu)
-        return [s.astype(x.dtype)]
+        return [s.astype(s_dtype)]
     u, s, vt = mx.linalg.svd(xf, compute_uv=True, stream=mx.cpu)
     if not full_matrices:
         k = min(x.shape[-2], x.shape[-1])
         u = u[..., :k]
         vt = vt[..., :k, :]
-    return [s.astype(x.dtype), u.astype(x.dtype), vt.astype(x.dtype)]
+    return [s.astype(s_dtype), u.astype(x.dtype), vt.astype(x.dtype)]
 
 
 def _lu_pivots_to_permutation(pivots: Any, permutation_size: int) -> Any:
@@ -2327,6 +2331,8 @@ def _lu_pivots_to_permutation(pivots: Any, permutation_size: int) -> Any:
 
 def _lu(x: Any) -> list[Any]:
     # JAX's lu primitive returns (lu, pivots, permutation) with 0-based int32 pivots/permutation.
+    if x.dtype == mx.complex64:
+        raise NotImplementedError("MLX runtime does not implement complex lu")
     xf = x.astype(mx.float32)
     lu, piv = mx.linalg.lu_factor(xf, stream=mx.cpu)
     piv_np = np.asarray(piv, dtype=np.int32)
@@ -2340,9 +2346,13 @@ def _triangular_solve(
     left_side: bool = False,
     lower: bool = False,
     transpose_a: bool = False,
+    conjugate_a: bool = False,
     unit_diagonal: bool = False,
     **_: Any,
 ) -> Any:
+    if a.dtype == mx.complex64 or b.dtype == mx.complex64:
+        raise NotImplementedError("MLX runtime does not implement complex triangular_solve")
+    del conjugate_a  # No-op for real inputs.
     af = a.astype(mx.float32)
     bf = b.astype(mx.float32)
     if unit_diagonal:
@@ -3288,6 +3298,10 @@ def _matches_custom(eqn: Any) -> str | None:
         ):
             return None
         nw_idx = 2 if len(eqn.invars) == 6 else 1
+        if len(eqn.invars) == 6:
+            u_aval = getattr(eqn.invars[1], "aval", None)
+            if u_aval is None or u_aval.shape != x_aval.shape:
+                return None
         c = x_aval.shape[-1]
         if not (
             _is_channel_vec(getattr(eqn.invars[nw_idx], "aval", None), c)

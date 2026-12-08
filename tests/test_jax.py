@@ -2543,7 +2543,7 @@ def test_jax_weighted_rigid_align_dispatch_vmap_and_grad(monkeypatch: pytest.Mon
     np.testing.assert_allclose(float(ap_m), float(ap_r), atol=1e-3, rtol=1e-3)
     np.testing.assert_allclose(float(at_m), float(at_r), atol=1e-3, rtol=1e-3)
 
-    # Complex64 eigh preserves imaginary components and returns real float32 eigenvalues.
+    # Complex64 eigh/svd preserve imaginary components; complex lu/triangular_solve raise NotImplementedError.
     herm = jnp.array([[2.0 + 0.0j, 1.0 - 2.0j], [1.0 + 2.0j, 3.0 + 0.0j]], dtype=jnp.complex64)
     w_m, v_m = cueq.jit(jnp.linalg.eigh)(herm)
     w_r, _ = jnp.linalg.eigh(herm)
@@ -2552,3 +2552,35 @@ def test_jax_weighted_rigid_align_dispatch_vmap_and_grad(monkeypatch: pytest.Mon
     np.testing.assert_allclose(
         np.asarray(v_m @ jnp.diag(w_m) @ jnp.conj(v_m.T)), np.asarray(herm), atol=1e-5, rtol=1e-5
     )
+
+    cmat = jnp.array([[1.0 + 2.0j, -1.0 + 0.5j], [0.5 - 1.5j, 2.0 + 1.0j]], dtype=jnp.complex64)
+    u_m, s_m, vt_m = cueq.jit(jnp.linalg.svd)(cmat)
+    _, s_r, _ = jnp.linalg.svd(cmat)
+    assert s_m.dtype == jnp.float32 and u_m.dtype == jnp.complex64 and vt_m.dtype == jnp.complex64
+    np.testing.assert_allclose(np.asarray(s_m), np.asarray(s_r), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(np.asarray(u_m @ jnp.diag(s_m) @ vt_m), np.asarray(cmat), atol=1e-5, rtol=1e-5)
+    with pytest.raises(NotImplementedError, match="complex lu"):
+        cueq.jit(jax.lax.linalg.lu)(cmat)
+    with pytest.raises(NotImplementedError, match="complex triangular_solve"):
+        cueq.jit(lambda a, b: jax.lax.linalg.triangular_solve(a, b, lower=True, left_side=True))(cmat, cmat)
+
+    # SwiGLU with unbatched update under vmap falls back cleanly instead of raising ValueError.
+    x_sw = jnp.asarray(rng.standard_normal((3, 8, 64)) * 0.3, jnp.float16)
+    u_sw = jnp.asarray(rng.standard_normal((8, 64)) * 0.3, jnp.float16)
+    nw_sw = jnp.ones((64,), jnp.float32)
+    nb_sw = jnp.zeros((64,), jnp.float32)
+    w12_sw = jnp.asarray(rng.standard_normal((256, 64)) * 0.1, jnp.float16)
+    w3_sw = jnp.asarray(rng.standard_normal((64, 128)) * 0.1, jnp.float16)
+    got_sw = np.asarray(
+        cueq.jit(
+            lambda xa, ua: jax.vmap(
+                lambda xi: cueq.swiglu_transition(xi, nw_sw, nb_sw, w12_sw, w3_sw, update=ua)
+            )(xa)
+        )(x_sw, u_sw),
+        dtype=np.float32,
+    )
+    ref_sw = np.asarray(
+        jax.vmap(lambda xi: cueq.swiglu_transition(xi, nw_sw, nb_sw, w12_sw, w3_sw, update=u_sw, fallback=True))(x_sw),
+        dtype=np.float32,
+    )
+    np.testing.assert_allclose(got_sw, ref_sw, atol=2e-2, rtol=2e-2)
