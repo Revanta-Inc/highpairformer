@@ -7,7 +7,7 @@ from math import prod
 import mlx.core as mx
 
 from highpairformer.mlx._metal import use_metal, with_transforms
-from highpairformer.mlx.triattn import _simd_forward
+from highpairformer.mlx.triattn import _simd_backward, _simd_forward, _simd_lse
 
 
 def _reference(
@@ -59,25 +59,53 @@ def _forward(has_mask: bool) -> Callable:
     def metal(q: mx.array, k: mx.array, v: mx.array, bias: mx.array, keep: mx.array, scale: mx.array) -> mx.array:
         return _simd_forward(q, k, v, bias, keep, scale, sequence_major=True, has_mask=has_mask, stats=False)[0]
 
-    return with_transforms(metal, partial(_reference, has_mask=has_mask))
+    def vjp(primals: tuple[mx.array, ...], cotangent: mx.array, output: mx.array) -> tuple[mx.array, ...]:
+        q, k, v, bias, keep, scale = primals
+        lse = _simd_lse(q, k, bias, keep, scale, sequence_major=True, has_mask=has_mask)
+        dq, dk, dv, db = _simd_backward(
+            q,
+            k,
+            v,
+            bias,
+            keep,
+            scale,
+            output,
+            lse,
+            cotangent,
+            None,
+            sequence_major=True,
+            has_mask=has_mask,
+            additive_mask=False,
+        )
+        return dq, dk, dv, db, mx.zeros_like(keep), mx.zeros_like(scale)
+
+    return with_transforms(metal, partial(_reference, has_mask=has_mask), vjp_fn=vjp)
 
 
-def biased_attention(
+def _reduce_grad_to_shape(grad: mx.array, target_shape: tuple[int, ...]) -> mx.array:
+    """Sum a broadcast gradient back to ``target_shape``."""
+    if grad.shape == target_shape:
+        return grad
+    if grad.ndim < len(target_shape):
+        grad = grad.reshape((1,) * (len(target_shape) - grad.ndim) + grad.shape)
+    lead = grad.ndim - len(target_shape)
+    axes: list[int] = list(range(lead)) if lead > 0 else []
+    for i, dim in enumerate(target_shape):
+        if dim == 1 and grad.shape[lead + i] != 1:
+            axes.append(lead + i)
+    if axes:
+        grad = mx.sum(grad, axis=tuple(axes), keepdims=True)
+    return grad.reshape(target_shape)
+
+
+def _prepare_biased_attention(
     q: mx.array,
     k: mx.array,
     v: mx.array,
     bias: mx.array,
-    mask: mx.array | None = None,
-    *,
-    scale: float | None = None,
-    fallback: bool | None = None,
-) -> mx.array:
-    """Attend over [..., S, H, D] with bias [..., H, S_q, S_k] and a key mask.
-
-    Bias and the optional key mask [..., 1, 1, S_k] broadcast across the
-    batch. The output uses q's shape and dtype. Pass scale=1 for a query
-    that already carries the logit scale.
-    """
+    mask: mx.array | None,
+    scale: float | None,
+) -> tuple[tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array], bool, int, str | None]:
     if q.ndim < 3 or k.ndim != q.ndim or k.shape != v.shape:
         raise ValueError("q, k and v must be [..., S, H, D], and k and v must match")
     batch = q.shape[:-3]
@@ -107,7 +135,7 @@ def biased_attention(
     bias_squeezed = (
         bias.reshape(*bias_prefix[:bias_keep], *bias.shape[-3:]) if bias_keep < len(bias_prefix) else bias
     )
-    bias = mx.broadcast_to(bias_squeezed.astype(mx.float32), bias_target).reshape(b_outer, heads, sq, sk)
+    bias_4d = mx.broadcast_to(bias_squeezed.astype(mx.float32), bias_target).reshape(b_outer, heads, sq, sk)
     has_mask = mask is not None
     keep = (
         mx.array([[[True]]])
@@ -120,6 +148,82 @@ def biased_attention(
         reason = "Metal attention requires nonempty float32, float16 or bfloat16 inputs and head width up to 128"
     elif size >= 2**31 or sq >= 2**29:
         reason = "attention grid dimensions exceed Metal limits"
-    args = (*qkv, bias, keep, logit_scale)
+    return (*qkv, bias_4d, keep, logit_scale), has_mask, split, reason
+
+
+def _biased_attention_with_lse(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    bias: mx.array,
+    mask: mx.array | None = None,
+    *,
+    scale: float | None = None,
+) -> tuple[mx.array, mx.array]:
+    """Forward biased attention returning ``(out, lse)`` for JAX ``custom_vjp``."""
+    args, has_mask, _, reason = _prepare_biased_attention(q, k, v, bias, mask, scale)
+    use_metal(False, reason)
+    out, lse, _ = _simd_forward(*args, sequence_major=True, has_mask=has_mask, stats=True)
+    batch = q.shape[:-3]
+    sq, heads = q.shape[-3], q.shape[-2]
+    return out.reshape(q.shape), lse.reshape(*batch, heads, sq, 1)
+
+
+def _biased_attention_backward(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    bias: mx.array,
+    mask: mx.array | None,
+    out: mx.array,
+    lse: mx.array,
+    dout: mx.array,
+    *,
+    scale: float | None = None,
+) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+    """Backward biased attention returning ``(dq, dk, dv, dbias)`` matching input shapes and dtypes."""
+    args, has_mask, split, reason = _prepare_biased_attention(q, k, v, bias, mask, scale)
+    use_metal(False, reason)
+    q5 = args[0]
+    b_outer, b_shared, sq, heads, _ = q5.shape
+    dq5, dk5, dv5, db4 = _simd_backward(
+        *args,
+        out.astype(q.dtype).reshape(q5.shape),
+        lse.reshape(b_outer, b_shared, heads, sq, 1),
+        dout.reshape(q5.shape),
+        None,
+        sequence_major=True,
+        has_mask=has_mask,
+        additive_mask=False,
+    )
+    batch = q.shape[:-3]
+    sk = k.shape[-3]
+    db_full = db4.reshape(*batch[:split], *((1,) * (len(batch) - split)), heads, sq, sk)
+    db = _reduce_grad_to_shape(db_full, bias.shape).astype(bias.dtype)
+    return (
+        dq5.reshape(q.shape),
+        dk5.astype(k.dtype).reshape(k.shape),
+        dv5.astype(v.dtype).reshape(v.shape),
+        db,
+    )
+
+
+def biased_attention(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    bias: mx.array,
+    mask: mx.array | None = None,
+    *,
+    scale: float | None = None,
+    fallback: bool | None = None,
+) -> mx.array:
+    """Attend over [..., S, H, D] with bias [..., H, S_q, S_k] and a key mask.
+
+    Bias and the optional key mask [..., 1, 1, S_k] broadcast across the
+    batch. The output uses q's shape and dtype. Pass scale=1 for a query
+    that already carries the logit scale.
+    """
+    args, has_mask, _, reason = _prepare_biased_attention(q, k, v, bias, mask, scale)
     out = _forward(has_mask)(*args) if use_metal(fallback, reason) else _reference(*args, has_mask=has_mask)
     return out.reshape(q.shape)

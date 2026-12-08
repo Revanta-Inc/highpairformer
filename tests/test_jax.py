@@ -1218,15 +1218,12 @@ def test_has_ad_tracer_detects_forward_and_reverse_mode() -> None:
         "grad_vmap": True,
     }
 
-    # Under reverse-mode AD, _named_jit must inline instead of emitting hpf_mlx_* jit nodes.
+    # Under forward-mode AD (JVP), attention markers must inline instead of emitting hpf_mlx_* jit nodes.
     q = jnp.ones((2, 8, 2, 16), jnp.float32)
     bias = jnp.ones((2, 2, 8, 8), jnp.float32)
 
     def attn_loss(qa: jax.Array, ba: jax.Array) -> jax.Array:
         return jnp.sum(cueq.biased_attention(qa, qa, qa, ba) ** 2)
-
-    with _mlx.tracing():
-        closed = jax.make_jaxpr(jax.value_and_grad(attn_loss))(q, bias)
 
     def collect_hpf_jits(jpr) -> list[str]:
         names: list[str] = []
@@ -1241,7 +1238,23 @@ def test_has_ad_tracer_detects_forward_and_reverse_mode() -> None:
                 names.extend(collect_hpf_jits(sub.jaxpr if hasattr(sub, "jaxpr") else sub))
         return names
 
-    assert collect_hpf_jits(closed.jaxpr) == []
+    with _mlx.tracing():
+        jvp_closed = jax.make_jaxpr(lambda qa, ba: jax.jvp(attn_loss, (qa, ba), (qa, ba)))(q, bias)
+        vg_closed = jax.make_jaxpr(jax.value_and_grad(attn_loss))(q, bias)
+
+    assert collect_hpf_jits(jvp_closed.jaxpr) == []
+    vg_names = collect_hpf_jits(vg_closed.jaxpr)
+    assert any(n.startswith("hpf_mlx_biased_attn_fwd_") for n in vg_names)
+    assert any(n.startswith("hpf_mlx_biased_attn_bwd_") for n in vg_names)
+
+    # Non-custom_vjp ops (e.g. trimul) still inline under reverse-mode AD.
+    z = jnp.ones((8, 8, 64), jnp.float32)
+    tm = _trimul_weights(np.random.default_rng(7), 64, jnp.float32)
+    with _mlx.tracing():
+        tm_vg_closed = jax.make_jaxpr(
+            jax.value_and_grad(lambda za: jnp.sum(cueq.triangle_multiplicative_update(za, **tm)))
+        )(z)
+    assert collect_hpf_jits(tm_vg_closed.jaxpr) == []
 
 
 def test_attention_custom_matcher_validates_shapes() -> None:
@@ -1376,3 +1389,143 @@ def test_grad_of_jitted_custom_ops_parity() -> None:
     np.testing.assert_allclose(float(val_m), float(val_r), rtol=3e-2, atol=3e-2)
     for gm, gr in zip(grads_m, grads_r, strict=True):
         np.testing.assert_allclose(np.asarray(gm, np.float32), np.asarray(gr, np.float32), rtol=5e-2, atol=5e-2)
+
+
+@requires_mlx_metal
+@pytest.mark.parametrize("layout", ["BNHSD", "BNSHD"])
+@pytest.mark.parametrize("dtype,tol", [(jnp.float32, 3e-4), (jnp.float16, 4e-2), (jnp.bfloat16, 1e-1)])
+def test_triangle_attention_custom_vjp_dispatches_metal_fwd_and_bwd(
+    monkeypatch: pytest.MonkeyPatch, layout: str, dtype: jnp.dtype, tol: float
+) -> None:
+    import highpairformer.mlx as hpf_mlx
+    from highpairformer.mlx import triattn
+
+    fwd_calls = _count_calls(monkeypatch, hpf_mlx, "triangle_attention")
+    bwd_calls = _count_calls(monkeypatch, triattn, "_simd_backward")
+    rng = np.random.default_rng(811)
+    b, n, h, sq, sk, d = 1, 5, 2, 23, 19, 32
+    q_shape = (b, n, h, sq, d) if layout == "BNHSD" else (b, n, sq, h, d)
+    k_shape = (b, n, h, sk, d) if layout == "BNHSD" else (b, n, sk, h, d)
+    q = jnp.asarray(rng.standard_normal(q_shape).astype(np.float32) * 0.5, dtype=dtype)
+    k = jnp.asarray(rng.standard_normal(k_shape).astype(np.float32) * 0.5, dtype=dtype)
+    v = jnp.asarray(rng.standard_normal(k_shape).astype(np.float32) * 0.5, dtype=dtype)
+    bias = jnp.asarray(rng.standard_normal((b, 1, h, sq, sk)).astype(np.float32) * 0.5)
+    mask_np = rng.random((b, n, 1, 1, sk)) > 0.25
+    mask_np[:, 0] = False
+    mask = jnp.asarray(mask_np.astype(np.float32))
+    w_out = jnp.asarray(rng.standard_normal(q_shape).astype(np.float32) * 0.5)
+    w_lse = jnp.asarray(rng.standard_normal((b, n, h, sq, 1)).astype(np.float32) * 0.2)
+
+    def loss(qa, ka, va, ba, *, fb: bool | None = None):
+        o, lse, _ = cueq.triangle_attention(qa, ka, va, ba, mask=mask, layout=layout, fallback=fb)
+        return jnp.sum(o.astype(jnp.float32) * w_out) + jnp.sum(lse * w_lse)
+
+    val_m, grads_m = cueq.value_and_grad(loss, argnums=(0, 1, 2, 3))(q, k, v, bias)
+    assert fwd_calls[0] == 1 and bwd_calls[0] == 1
+    val_r, grads_r = jax.value_and_grad(lambda qa, ka, va, ba: loss(qa, ka, va, ba, fb=True), argnums=(0, 1, 2, 3))(
+        q, k, v, bias
+    )
+    np.testing.assert_allclose(float(val_m), float(val_r), atol=tol, rtol=tol)
+    for gm, gr in zip(grads_m, grads_r, strict=True):
+        np.testing.assert_allclose(np.asarray(gm, np.float32), np.asarray(gr, np.float32), atol=tol, rtol=tol)
+
+
+@requires_mlx_metal
+def test_biased_attention_custom_vjp_checkpoint_and_scan_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    from highpairformer.mlx import attention as hpf_attn
+
+    fwd_calls = _count_calls(monkeypatch, hpf_attn, "_biased_attention_with_lse")
+    bwd_calls = _count_calls(monkeypatch, hpf_attn, "_biased_attention_backward")
+    rng = np.random.default_rng(823)
+    q = jnp.asarray(rng.standard_normal((2, 17, 4, 32)).astype(np.float32) * 0.4)
+    bias = jnp.asarray(rng.standard_normal((1, 4, 17, 17)).astype(np.float32) * 0.3)
+    ws = jnp.asarray(rng.standard_normal((2, 32, 32)).astype(np.float32) * 0.1)
+    mask_np = rng.random((2, 1, 1, 17)) > 0.25
+    mask_np[0] = False
+    mask = jnp.asarray(mask_np.astype(np.float32))
+
+    def loss(qa, ba, weights, *, fb: bool | None = None):
+        @jax.checkpoint
+        def step(carry, w):
+            k = jnp.einsum("bshd,de->bshe", carry, w)
+            out = cueq.biased_attention(carry, k, carry, ba, mask=mask, fallback=fb)
+            return carry + 0.1 * out, None
+
+        final, _ = jax.lax.scan(step, qa, weights)
+        return jnp.sum(final * final)
+
+    val_m, grads_m = cueq.value_and_grad(loss, argnums=(0, 1, 2))(q, bias, ws)
+    # Scan bodies are traced once by mx.compile, so each handler fires at least once across scan steps.
+    assert fwd_calls[0] >= 1 and bwd_calls[0] >= 1
+    val_r, grads_r = jax.value_and_grad(lambda qa, ba, w: loss(qa, ba, w, fb=True), argnums=(0, 1, 2))(q, bias, ws)
+    np.testing.assert_allclose(float(val_m), float(val_r), atol=1e-3, rtol=1e-3)
+    for gm, gr in zip(grads_m, grads_r, strict=True):
+        np.testing.assert_allclose(np.asarray(gm), np.asarray(gr), atol=2e-3, rtol=2e-3)
+
+
+@requires_mlx_metal
+@pytest.mark.parametrize("batched_bias", [True, False])
+def test_vmap_value_and_grad_attention_dispatches_metal_fwd_and_bwd(
+    monkeypatch: pytest.MonkeyPatch, batched_bias: bool
+) -> None:
+    """mufold design wraps value_and_grad in jax.vmap; leading batch axes must fold into Metal kernels."""
+    import highpairformer.mlx as hpf_mlx
+    from highpairformer.mlx import attention as hpf_attn
+    from highpairformer.mlx import triattn
+
+    ta_fwd = _count_calls(monkeypatch, hpf_mlx, "triangle_attention")
+    ta_bwd = _count_calls(monkeypatch, triattn, "_simd_backward")
+    ba_fwd = _count_calls(monkeypatch, hpf_attn, "_biased_attention_with_lse")
+    ba_bwd = _count_calls(monkeypatch, hpf_attn, "_biased_attention_backward")
+
+    rng = np.random.default_rng(853 + int(batched_bias))
+    v_batch, n, h, s, d = 2, 5, 2, 17, 32
+    q5 = jnp.asarray(rng.standard_normal((v_batch, 1, n, s, h, d)).astype(np.float32) * 0.4)
+    b5_shape = (v_batch, 1, 1, h, s, s) if batched_bias else (1, 1, h, s, s)
+    b5 = jnp.asarray(rng.standard_normal(b5_shape).astype(np.float32) * 0.3)
+    m5_np = rng.random((1, n, 1, 1, s)) > 0.25
+    m5_np[:, 0] = False
+    m5 = jnp.asarray(m5_np.astype(np.float32))
+
+    q4 = jnp.asarray(rng.standard_normal((v_batch, 2, s, h, d)).astype(np.float32) * 0.4)
+    b4_shape = (v_batch, 1, h, s, s) if batched_bias else (1, h, s, s)
+    b4 = jnp.asarray(rng.standard_normal(b4_shape).astype(np.float32) * 0.3)
+    m4 = jnp.asarray((rng.random((2, 1, 1, s)) > 0.25).astype(np.float32))
+
+    in_axes = (0, 0, 0, 0) if batched_bias else (0, None, 0, None)
+
+    def make_vmapped(fb: bool | None):
+        def single(qa5, ba5, qa4, ba4):
+            def obj(x5, p5, x4, p4):
+                o5, _, _ = cueq.triangle_attention(x5, x5, x5, p5, mask=m5, layout="BNSHD", fallback=fb)
+                o4 = cueq.biased_attention(x4, x4, x4, p4, mask=m4, fallback=fb)
+                return jnp.sum(o5 * o5) + jnp.sum(o4 * o4)
+
+            return jax.value_and_grad(obj, argnums=(0, 1, 2, 3))(qa5, ba5, qa4, ba4)
+
+        return jax.vmap(single, in_axes=in_axes)
+
+    vals_m, grads_m = cueq.jit(make_vmapped(None))(q5, b5, q4, b4)
+    assert ta_fwd[0] == 1 and ba_fwd[0] == 1 and ba_bwd[0] == 1 and ta_bwd[0] == 1
+    vals_r, grads_r = jax.jit(make_vmapped(True))(q5, b5, q4, b4)
+    np.testing.assert_allclose(np.asarray(vals_m), np.asarray(vals_r), atol=2e-3, rtol=2e-3)
+    for gm, gr in zip(grads_m, grads_r, strict=True):
+        np.testing.assert_allclose(np.asarray(gm), np.asarray(gr), atol=3e-3, rtol=3e-3)
+
+    # Also verify joint value_and_grad(vmap(...)) (summed gradients over vmap axis).
+    def joint_loss(qa5, ba5, qa4, ba4, *, fb: bool | None = None):
+        def one(x5, p5, x4, p4):
+            o5, _, _ = cueq.triangle_attention(x5, x5, x5, p5, mask=m5, layout="BNSHD", fallback=fb)
+            o4 = cueq.biased_attention(x4, x4, x4, p4, mask=m4, fallback=fb)
+            return jnp.sum(o5 * o5) + jnp.sum(o4 * o4)
+
+        return jnp.sum(jax.vmap(one, in_axes=in_axes)(qa5, ba5, qa4, ba4))
+
+    jval_m, jgrads_m = cueq.value_and_grad(joint_loss, argnums=(0, 1, 2, 3))(q5, b5, q4, b4)
+    assert ta_fwd[0] == 2 and ba_fwd[0] == 2 and ba_bwd[0] == 2 and ta_bwd[0] == 2
+    jval_r, jgrads_r = jax.value_and_grad(
+        lambda x5, p5, x4, p4: joint_loss(x5, p5, x4, p4, fb=True), argnums=(0, 1, 2, 3)
+    )(q5, b5, q4, b4)
+    np.testing.assert_allclose(float(jval_m), float(jval_r), atol=2e-3, rtol=2e-3)
+    for gm, gr in zip(jgrads_m, jgrads_r, strict=True):
+        np.testing.assert_allclose(np.asarray(gm), np.asarray(gr), atol=3e-3, rtol=3e-3)

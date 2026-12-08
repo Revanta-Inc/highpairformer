@@ -48,13 +48,19 @@ def use_metal(fallback: bool | None, unsupported: str | None = None) -> bool:
 
 
 def with_transforms(
-    forward: Callable[..., Any], reference: Callable[..., Any], *, outputs: int = 1
+    forward: Callable[..., Any],
+    reference: Callable[..., Any],
+    *,
+    outputs: int = 1,
+    vjp_fn: Callable[[Any, Any, Any], Any] | None = None,
 ) -> Callable[..., Any]:
-    """Use the MLX reference of a Metal kernel for autodiff and vectorization."""
+    """Use the MLX reference (or custom ``vjp_fn``) of a Metal kernel for autodiff and vectorization."""
     custom = mx.custom_function(forward)
 
     @custom.vjp
     def vjp(primals: mx.array | tuple, cotangents: Any, output: Any) -> Any:
+        if vjp_fn is not None:
+            return vjp_fn(primals, cotangents, output)
         unary = isinstance(primals, mx.array)
         inputs = [primals] if unary else list(primals)
         _, gradients = mx.vjp(reference, inputs, list(cotangents) if outputs > 1 else [cotangents])

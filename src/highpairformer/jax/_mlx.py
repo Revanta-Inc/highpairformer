@@ -107,16 +107,26 @@ def _ad_tracer_types() -> tuple[type, ...]:
     return tuple(types)
 
 
-def _has_ad_tracer(args: Sequence[Any]) -> bool:
-    """True when any argument is a JAX forward/reverse AD tracer (possibly inside vmap)."""
-    ad_tracers = _ad_tracer_types()
+def _has_tracer_of_type(args: Sequence[Any], tracer_types: type | tuple[type, ...]) -> bool:
     for arg in args:
         cur = arg
         while isinstance(cur, jax.core.Tracer):
-            if isinstance(cur, ad_tracers):
+            if isinstance(cur, tracer_types):
                 return True
             cur = getattr(cur, "val", None)
     return False
+
+
+def _has_ad_tracer(args: Sequence[Any]) -> bool:
+    """True when any argument is a JAX forward/reverse AD tracer (possibly inside vmap)."""
+    return _has_tracer_of_type(args, _ad_tracer_types())
+
+
+def _has_jvp_tracer(args: Sequence[Any]) -> bool:
+    """True when any argument is a forward-mode JAX ``JVPTracer`` (possibly inside vmap)."""
+    from jax.interpreters import ad as public_ad
+
+    return _has_tracer_of_type(args, public_ad.JVPTracer)
 
 
 def _named_jit(name: str, fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -305,6 +315,22 @@ def _register_trimul_handler(
     _register_custom(name, handler, nin=10 if has_mask else 9, nout=1)
 
 
+def _biased_attention_with_lse_jax(
+    q: Any, k: Any, v: Any, bias: Any, mask: Any | None, *, scale: float
+) -> tuple[Any, Any]:
+    logits = jnp.einsum("...qhd,...khd->...hqk", q, k, preferred_element_type=jnp.float32) * scale
+    logits = logits + bias.astype(jnp.float32)
+    if mask is not None:
+        logits = jnp.where(mask != 0, logits, -1e9)
+    amax = jnp.max(logits, axis=-1, keepdims=True)
+    exp_l = jnp.exp(logits - amax)
+    denom = jnp.sum(exp_l, axis=-1, keepdims=True)
+    lse = amax + jnp.log(denom)
+    weights = exp_l / denom
+    out = jnp.einsum("...hqk,...khd->...qhd", weights, v.astype(jnp.float32)).astype(q.dtype)
+    return out, lse
+
+
 def mark_attention(
     q: Any,
     k: Any,
@@ -315,37 +341,118 @@ def mark_attention(
     scale: float = 1.0,
     fallback: Callable[..., Any],
 ) -> Any:
-    """Emit a named ``jit`` node for biased attention that lowers to ``highpairformer.mlx``."""
+    """Emit named ``jit`` nodes for biased attention (forward + custom_vjp backward) on MLX."""
     has_mask = mask is not None
-    name = f"hpf_mlx_biased_attn_{int(has_mask)}_{_encode_eps(scale)}"
+    scale_f = float(scale)
+    tag = f"{int(has_mask)}_{_encode_eps(scale_f)}"
+    name = f"hpf_mlx_biased_attn_{tag}"
+    fwd_name = f"hpf_mlx_biased_attn_fwd_{tag}"
+    bwd_name = f"hpf_mlx_biased_attn_bwd_{tag}"
 
     if name not in _CUSTOM_HANDLERS:
-        _register_attention_handler(name, has_mask=has_mask, scale=float(scale))
+        _register_attention_handler(name, has_mask=has_mask, scale=scale_f)
+    if fwd_name not in _CUSTOM_HANDLERS:
+        _register_attention_fwd_handler(fwd_name, has_mask=has_mask, scale=scale_f)
+    if bwd_name not in _CUSTOM_HANDLERS:
+        _register_attention_bwd_handler(bwd_name, has_mask=has_mask, scale=scale_f)
 
-    if has_mask:
-        return _named_jit(name, fallback)(q, k, v, bias, mask)
-    return _named_jit(name, lambda qa, ka, va, ba: fallback(qa, ka, va, ba, None))(q, k, v, bias)
+    def _call_ref(*xs: Any) -> Any:
+        return fallback(*xs) if has_mask else fallback(*xs, None)
+
+    args = (q, k, v, bias, mask) if has_mask else (q, k, v, bias)
+    if not _has_ad_tracer(args):
+        return _named_jit(name, _call_ref)(*args)
+    if _has_jvp_tracer(args):
+        token = _TRACING.set(False)
+        try:
+            return fallback(q, k, v, bias, mask)
+        finally:
+            _TRACING.reset(token)
+
+    from jax.custom_derivatives import SymbolicZero
+
+    def _fwd_fallback(*xs: Any) -> tuple[Any, Any]:
+        qa, ka, va, ba = xs[:4]
+        ma = xs[4] if has_mask else None
+        return _biased_attention_with_lse_jax(qa, ka, va, ba, ma, scale=scale_f)
+
+    def _bwd_fallback(*xs: Any) -> tuple[Any, Any, Any, Any]:
+        qa, ka, va, ba, _oa, _lsea, douta = xs[:7]
+        ma = xs[7] if has_mask else None
+        _, pb = jax.vjp(lambda q_, k_, v_, b_: fallback(q_, k_, v_, b_, ma), qa, ka, va, ba)
+        return pb(douta)
+
+    @jax.custom_vjp
+    def _op(*xs: Any) -> Any:
+        return _named_jit(name, _call_ref)(*xs)
+
+    def _op_fwd(*xs: Any) -> tuple[Any, tuple[Any, ...]]:
+        vals = tuple(x.value for x in xs)
+        out, lse = _named_jit(fwd_name, _fwd_fallback)(*vals)
+        return out, (*vals, out, lse)
+
+    def _op_bwd(res: tuple[Any, ...], dout: Any) -> tuple[Any, ...]:
+        xs = res[:-2]
+        out, lse = res[-2], res[-1]
+        if isinstance(dout, SymbolicZero):
+            return (None,) * len(xs)
+        qa, ka, va, ba = xs[:4]
+        ma = (xs[4],) if has_mask else ()
+        dq, dk, dv, db = _named_jit(bwd_name, _bwd_fallback)(qa, ka, va, ba, out, lse, dout.astype(qa.dtype), *ma)
+        return (dq, dk, dv, db, None) if has_mask else (dq, dk, dv, db)
+
+    _op.defvjp(_op_fwd, _op_bwd, symbolic_zeros=True)
+    return _op(*args)
+
+
+def _valid_biased_attn_args(q: Any, k: Any, mask: Any | None, *, check_dtype: bool = False) -> bool:
+    if q.ndim < 4 or k.ndim != q.ndim or q.shape[-1] > 128 or q.size == 0 or k.size == 0:
+        return False
+    if check_dtype and q.dtype not in (mx.float32, mx.float16, mx.bfloat16):
+        return False
+    return mask is None or (
+        mask.ndim >= 3 and mask.shape[-3] == 1 and mask.shape[-2] == 1 and mask.shape[-1] == k.shape[-3]
+    )
 
 
 def _register_attention_handler(name: str, *, has_mask: bool, scale: float) -> None:
     def handler(*args: Any) -> Any:
         from highpairformer import mlx as hpf
 
-        if has_mask:
-            q, k, v, bias, mask = args
-        else:
-            q, k, v, bias = args
-            mask = None
-        # Only dispatch shapes compatible with highpairformer.mlx.biased_attention
-        if q.ndim != 4 or q.shape[-1] > 128 or q.size == 0 or k.size == 0:
-            return None
-        if mask is not None and (
-            mask.ndim < 3 or mask.shape[-3] != 1 or mask.shape[-2] != 1 or mask.shape[-1] != k.shape[1]
-        ):
+        q, k, v, bias = args[:4]
+        mask = args[4] if has_mask else None
+        if not _valid_biased_attn_args(q, k, mask):
             return None
         return hpf.biased_attention(q, k, v, bias, mask, scale=scale)
 
     _register_custom(name, handler, nin=5 if has_mask else 4, nout=1)
+
+
+def _register_attention_fwd_handler(name: str, *, has_mask: bool, scale: float) -> None:
+    def handler(*args: Any) -> Any:
+        from highpairformer.mlx.attention import _biased_attention_with_lse
+
+        q, k, v, bias = args[:4]
+        mask = args[4] if has_mask else None
+        if not _valid_biased_attn_args(q, k, mask, check_dtype=True):
+            return None
+        return _biased_attention_with_lse(q, k, v, bias, mask, scale=scale)
+
+    _register_custom(name, handler, nin=5 if has_mask else 4, nout=2)
+
+
+def _register_attention_bwd_handler(name: str, *, has_mask: bool, scale: float) -> None:
+    def handler(*args: Any, db_shape: tuple[int, ...] | None = None) -> Any:
+        from highpairformer.mlx.attention import _biased_attention_backward
+
+        q, k, v, bias, out, lse, dout = args[:7]
+        mask = args[7] if has_mask else None
+        if not _valid_biased_attn_args(q, k, mask, check_dtype=True):
+            return None
+        bias_in = bias if db_shape is None or bias.shape == db_shape else mx.broadcast_to(bias, db_shape)
+        return _biased_attention_backward(q, k, v, bias_in, mask, out, lse, dout, scale=scale)
+
+    _register_custom(name, handler, nin=8 if has_mask else 7, nout=4)
 
 
 def mark_triattn(
@@ -359,18 +466,72 @@ def mark_triattn(
     layout: str,
     fallback: Callable[..., Any],
 ) -> Any:
-    """Emit a named ``jit`` node for triangle attention that lowers to ``highpairformer.mlx``."""
+    """Emit named ``jit`` nodes for triangle attention (forward + custom_vjp backward) on MLX."""
     has_mask = mask is not None
-    name = f"hpf_mlx_triattn_{int(has_mask)}_{layout}_{_encode_eps(scale)}"
+    scale_f = float(scale)
+    tag = f"{int(has_mask)}_{layout}_{_encode_eps(scale_f)}"
+    name = f"hpf_mlx_triattn_{tag}"
     out_only_name = f"{name}_out_only"
+    bwd_name = f"hpf_mlx_triattn_bwd_{tag}"
 
     if name not in _CUSTOM_HANDLERS:
-        _register_triattn_handler(name, has_mask=has_mask, scale=float(scale), layout=layout)
-        _register_triattn_handler(out_only_name, has_mask=has_mask, scale=float(scale), layout=layout, out_only=True)
+        _register_triattn_handler(name, has_mask=has_mask, scale=scale_f, layout=layout)
+        _register_triattn_handler(out_only_name, has_mask=has_mask, scale=scale_f, layout=layout, out_only=True)
+    if bwd_name not in _CUSTOM_HANDLERS:
+        _register_triattn_bwd_handler(bwd_name, has_mask=has_mask, scale=scale_f, layout=layout)
 
-    if has_mask:
-        return _named_jit(name, fallback)(q, k, v, bias, mask)
-    return _named_jit(name, lambda qa, ka, va, ba: fallback(qa, ka, va, ba, None))(q, k, v, bias)
+    def _call_ref(*xs: Any) -> Any:
+        return fallback(*xs) if has_mask else fallback(*xs, None)
+
+    args = (q, k, v, bias, mask) if has_mask else (q, k, v, bias)
+    if not _has_ad_tracer(args):
+        return _named_jit(name, _call_ref)(*args)
+    if _has_jvp_tracer(args):
+        token = _TRACING.set(False)
+        try:
+            return fallback(q, k, v, bias, mask)
+        finally:
+            _TRACING.reset(token)
+
+    from jax.custom_derivatives import SymbolicZero
+
+    def _bwd_fallback(*xs: Any) -> tuple[Any, Any, Any, Any]:
+        qa, ka, va, ba, _oa, lsea, douta, dlsea = xs[:8]
+        ma = xs[8] if has_mask else None
+        _, pb = jax.vjp(lambda q_, k_, v_, b_: fallback(q_, k_, v_, b_, ma), qa, ka, va, ba)
+        return pb((douta, dlsea, jnp.zeros_like(lsea)))
+
+    @jax.custom_vjp
+    def _op(*xs: Any) -> Any:
+        return _named_jit(name, _call_ref)(*xs)
+
+    def _op_fwd(*xs: Any) -> tuple[Any, tuple[Any, ...]]:
+        vals = tuple(x.value for x in xs)
+        out, lse, amax = _named_jit(name, _call_ref)(*vals)
+        return (out, lse, amax), (*vals, out, lse)
+
+    def _op_bwd(res: tuple[Any, ...], cotangents: tuple[Any, Any, Any]) -> tuple[Any, ...]:
+        xs = res[:-2]
+        out, lse = res[-2], res[-1]
+        dout, dlse, damax = cotangents
+        if isinstance(dout, SymbolicZero) and isinstance(dlse, SymbolicZero) and isinstance(damax, SymbolicZero):
+            return (None,) * len(xs)
+        qa, ka, va, ba = xs[:4]
+        ma = xs[4] if has_mask else None
+        if not isinstance(damax, SymbolicZero):
+            dout_v = jnp.zeros_like(out) if isinstance(dout, SymbolicZero) else dout
+            dlse_v = jnp.zeros_like(lse) if isinstance(dlse, SymbolicZero) else dlse
+            _, pb = jax.vjp(lambda q_, k_, v_, b_: fallback(q_, k_, v_, b_, ma), qa, ka, va, ba)
+            dq, dk, dv, db = pb((dout_v, dlse_v, damax))
+            return (dq, dk, dv, db, None) if has_mask else (dq, dk, dv, db)
+        dout_v = jnp.zeros_like(out) if isinstance(dout, SymbolicZero) else dout.astype(qa.dtype)
+        dlse_v = jnp.zeros_like(lse) if isinstance(dlse, SymbolicZero) else dlse.astype(jnp.float32)
+        m_tail = (ma,) if has_mask else ()
+        dq, dk, dv, db = _named_jit(bwd_name, _bwd_fallback)(qa, ka, va, ba, out, lse, dout_v, dlse_v, *m_tail)
+        return (dq, dk, dv, db, None) if has_mask else (dq, dk, dv, db)
+
+    _op.defvjp(_op_fwd, _op_bwd, symbolic_zeros=True)
+    return _op(*args)
 
 
 def _register_triattn_handler(
@@ -385,13 +546,90 @@ def _register_triattn_handler(
         else:
             q, k, v, bias = args
             mask = None
-        if q.ndim != 5 or q.shape[-1] > 128 or q.size == 0 or k.size == 0:
+        if q.ndim < 5 or k.ndim != q.ndim or q.shape[-1] > 128 or q.size == 0 or k.size == 0:
             return None
+        if q.ndim == 5:
+            if out_only:
+                return _triangle_attention_output_only(q, k, v, bias, mask, scale=scale, layout=layout)
+            return hpf.triangle_attention(q, k, v, bias, mask, scale=scale, layout=layout)
+        # Fold leading vmapped axes (*lead) into the batch axis of 5D triangle_attention.
+        lead = q.shape[:-4]
+        flat_b = math.prod(lead)
+        n = q.shape[-4]
+        seq_axis, head_axis = (-3, -2) if layout == "BNSHD" else (-2, -3)
+        sq, heads = q.shape[seq_axis], q.shape[head_axis]
+        sk = k.shape[seq_axis]
+        q5 = q.reshape(flat_b, *q.shape[-4:])
+        k5 = k.reshape(flat_b, *k.shape[-4:])
+        v5 = v.reshape(flat_b, *v.shape[-4:])
+        b5 = mx.broadcast_to(bias, (*lead, 1, heads, sq, sk)).reshape(flat_b, 1, heads, sq, sk)
+        m5 = None if mask is None else mx.broadcast_to(mask, (*lead, n, 1, 1, sk)).reshape(flat_b, n, 1, 1, sk)
         if out_only:
-            return _triangle_attention_output_only(q, k, v, bias, mask, scale=scale, layout=layout)
-        return hpf.triangle_attention(q, k, v, bias, mask, scale=scale, layout=layout)
+            out5 = _triangle_attention_output_only(q5, k5, v5, b5, m5, scale=scale, layout=layout)
+            return out5.reshape(q.shape)
+        out5, lse5, amax5 = hpf.triangle_attention(q5, k5, v5, b5, m5, scale=scale, layout=layout)
+        stat_shape = (*lead, n, heads, sq, 1)
+        return out5.reshape(q.shape), lse5.reshape(stat_shape), amax5.reshape(stat_shape)
 
     _register_custom(name, handler, nin=5 if has_mask else 4, nout=1 if out_only else 3)
+
+
+def _register_triattn_bwd_handler(name: str, *, has_mask: bool, scale: float, layout: str) -> None:
+    def handler(*args: Any, db_shape: tuple[int, ...] | None = None) -> Any:
+        from highpairformer.mlx.attention import _reduce_grad_to_shape
+        from highpairformer.mlx.triattn import _simd_backward
+
+        if has_mask:
+            q, k, v, bias, out, lse, dout, dlse, mask = args
+        else:
+            q, k, v, bias, out, lse, dout, dlse = args
+            mask = None
+        if q.ndim < 5 or k.ndim != q.ndim or q.shape[-1] > 128 or q.size == 0 or k.size == 0:
+            return None
+        if q.dtype not in (mx.float32, mx.float16, mx.bfloat16):
+            return None
+        sequence_major = layout == "BNSHD"
+        lead = q.shape[:-4]
+        batch = math.prod(lead)
+        rows = q.shape[-4]
+        seq_axis, head_axis = (-3, -2) if sequence_major else (-2, -3)
+        heads, sq, sk = q.shape[head_axis], q.shape[seq_axis], k.shape[seq_axis]
+        if batch * rows >= 2**31 or sq >= 2**29:
+            return None
+        q5 = q.reshape(batch, *q.shape[-4:])
+        k5 = k.astype(q.dtype).reshape(batch, *k.shape[-4:])
+        v5 = v.astype(q.dtype).reshape(batch, *v.shape[-4:])
+        out5 = out.astype(q.dtype).reshape(q5.shape)
+        dout5 = dout.reshape(q5.shape)
+        stat_full = (*lead, rows, heads, sq, 1)
+        lse5 = mx.broadcast_to(lse, stat_full).reshape(batch, rows, heads, sq, 1)
+        dlse5 = mx.broadcast_to(dlse, stat_full).reshape(batch, rows, heads, sq, 1)
+        bias_4d = mx.broadcast_to(bias.astype(mx.float32), (*lead, 1, heads, sq, sk)).reshape(batch, heads, sq, sk)
+        keep = (
+            mx.array([[[True]]])
+            if mask is None
+            else mx.broadcast_to(mask != 0, (*lead, rows, 1, 1, sk)).reshape(batch, rows, sk)
+        )
+        dq5, dk5, dv5, db_4d = _simd_backward(
+            q5,
+            k5,
+            v5,
+            bias_4d,
+            keep,
+            mx.array(scale, mx.float32),
+            out5,
+            lse5,
+            dout5,
+            dlse5,
+            sequence_major=sequence_major,
+            has_mask=has_mask,
+            additive_mask=False,
+        )
+        target_db = bias.shape if db_shape is None else db_shape
+        db = _reduce_grad_to_shape(db_4d.reshape(*lead, 1, heads, sq, sk), target_db).astype(bias.dtype)
+        return dq5.reshape(q.shape), dk5.astype(k.dtype).reshape(k.shape), dv5.astype(v.dtype).reshape(v.shape), db
+
+    _register_custom(name, handler, nin=9 if has_mask else 8, nout=4)
 
 
 # ---------------------------------------------------------------------------
@@ -1553,7 +1791,10 @@ def _eval_eqn(
     if name == "jit":
         matched = _matches_custom(eqn)
         if matched is not None:
-            result = _CUSTOM_HANDLERS[matched][2](*vals)
+            if matched.startswith(("hpf_mlx_triattn_bwd_", "hpf_mlx_biased_attn_bwd_")):
+                result = _CUSTOM_HANDLERS[matched][2](*vals, db_shape=tuple(eqn.outvars[3].aval.shape))
+            else:
+                result = _CUSTOM_HANDLERS[matched][2](*vals)
             if result is not None:
                 return list(result) if isinstance(result, tuple) else [result]
         jit_name = p.get("name", "")
@@ -1726,6 +1967,55 @@ def _can_broadcast_to(src: tuple[int, ...], dst: tuple[int, ...]) -> bool:
     return all(s == 1 or s == d for s, d in zip(src, dst[len(dst) - len(src) :], strict=True))
 
 
+def _validate_biased_attn_avals(
+    q_aval: Any, k_aval: Any, bias_aval: Any, mask_aval: Any | None, *, has_mask: bool
+) -> tuple[tuple[int, ...], int, int, int] | None:
+    if getattr(q_aval, "ndim", -1) < 4 or getattr(k_aval, "ndim", -1) != q_aval.ndim:
+        return None
+    lead = q_aval.shape[:-3]
+    sq, h, d = q_aval.shape[-3:]
+    sk = k_aval.shape[-3]
+    if k_aval.shape[:-3] != lead or k_aval.shape[-2:] != (h, d) or not (0 < d <= 128) or sk <= 0:
+        return None
+    if not _can_broadcast_to(bias_aval.shape, (*lead, h, sq, sk)):
+        return None
+    if has_mask and (
+        mask_aval is None
+        or getattr(mask_aval, "ndim", -1) < 3
+        or mask_aval.shape[-3:] != (1, 1, sk)
+        or not _can_broadcast_to(mask_aval.shape, (*lead, 1, 1, sk))
+    ):
+        return None
+    return lead, h, sq, sk
+
+
+def _validate_triattn_avals(
+    layout: str, q_aval: Any, k_aval: Any, bias_aval: Any, mask_aval: Any | None, *, has_mask: bool
+) -> tuple[tuple[int, ...], int, int, int, int] | None:
+    if layout not in ("BNHSD", "BNSHD"):
+        return None
+    if getattr(q_aval, "ndim", -1) < 5 or getattr(k_aval, "ndim", -1) != q_aval.ndim:
+        return None
+    lead = q_aval.shape[:-4]
+    n = q_aval.shape[-4]
+    seq_axis, head_axis = (-3, -2) if layout == "BNSHD" else (-2, -3)
+    sq, h, d = q_aval.shape[seq_axis], q_aval.shape[head_axis], q_aval.shape[-1]
+    sk = k_aval.shape[seq_axis]
+    if (
+        k_aval.shape[:-3] != (*lead, n)
+        or k_aval.shape[head_axis] != h
+        or k_aval.shape[-1] != d
+        or not (0 < d <= 128)
+        or sk <= 0
+    ):
+        return None
+    if not _can_broadcast_to(bias_aval.shape, (*lead, 1, h, sq, sk)):
+        return None
+    if has_mask and (mask_aval is None or not _can_broadcast_to(mask_aval.shape, (*lead, n, 1, 1, sk))):
+        return None
+    return lead, n, h, sq, sk
+
+
 def _matches_attention_custom(jname: str, eqn: Any, sub: Jaxpr) -> str | None:
     q_aval, k_aval, v_aval, bias_aval = (getattr(v, "aval", None) for v in eqn.invars[:4])
     out_aval = getattr(eqn.outvars[0], "aval", None)
@@ -1739,56 +2029,87 @@ def _matches_attention_custom(jname: str, eqn: Any, sub: Jaxpr) -> str | None:
         or k_aval.shape != v_aval.shape
     ):
         return None
+    has_mask = len(eqn.invars) == 5
+    mask_aval = getattr(eqn.invars[4], "aval", None) if has_mask else None
     if jname.startswith("hpf_mlx_biased_attn_"):
-        if getattr(q_aval, "ndim", -1) != 4 or getattr(k_aval, "ndim", -1) != 4:
+        dims = _validate_biased_attn_avals(q_aval, k_aval, bias_aval, mask_aval, has_mask=has_mask)
+        if dims is None:
             return None
-        b, sq, h, d = q_aval.shape
-        kb, sk, kh, kd = k_aval.shape
-        if (kb, kh, kd) != (b, h, d) or not (0 < d <= 128) or sk <= 0:
-            return None
-        if not _can_broadcast_to(bias_aval.shape, (b, h, sq, sk)):
-            return None
-        if len(eqn.invars) == 5:
-            mask_aval = getattr(eqn.invars[4], "aval", None)
-            if (
-                mask_aval is None
-                or getattr(mask_aval, "ndim", -1) < 3
-                or mask_aval.shape[-3:] != (1, 1, sk)
-                or not _can_broadcast_to(mask_aval.shape, (b, 1, 1, sk))
-            ):
+        lead, h, sq, _ = dims
+        if len(eqn.outvars) == 2:
+            lse_aval = getattr(eqn.outvars[1], "aval", None)
+            if lse_aval is None or lse_aval.shape != (*lead, h, sq, 1) or lse_aval.dtype != jnp.float32:
                 return None
     else:
         parts = jname.split("_")
-        layout = parts[4] if len(parts) > 4 else ""
-        if layout not in ("BNHSD", "BNSHD"):
+        dims = _validate_triattn_avals(
+            parts[4] if len(parts) > 4 else "", q_aval, k_aval, bias_aval, mask_aval, has_mask=has_mask
+        )
+        if dims is None:
             return None
-        if getattr(q_aval, "ndim", -1) != 5 or getattr(k_aval, "ndim", -1) != 5:
-            return None
-        seq_axis, head_axis = (2, 3) if layout == "BNSHD" else (3, 2)
-        b, n = q_aval.shape[:2]
-        sq, h, d = q_aval.shape[seq_axis], q_aval.shape[head_axis], q_aval.shape[-1]
-        sk = k_aval.shape[seq_axis]
-        if (
-            k_aval.shape[:2] != (b, n)
-            or k_aval.shape[head_axis] != h
-            or k_aval.shape[-1] != d
-            or not (0 < d <= 128)
-            or sk <= 0
-        ):
-            return None
-        if not _can_broadcast_to(bias_aval.shape, (b, 1, h, sq, sk)):
-            return None
-        if len(eqn.invars) == 5:
-            mask_aval = getattr(eqn.invars[4], "aval", None)
-            if mask_aval is None or not _can_broadcast_to(mask_aval.shape, (b, n, 1, 1, sk)):
-                return None
+        lead, n, h, sq, _ = dims
         if len(eqn.outvars) == 3:
-            stat_shape = (b, n, h, sq, 1)
+            stat_shape = (*lead, n, h, sq, 1)
             for stat_var in eqn.outvars[1:]:
                 s_aval = getattr(stat_var, "aval", None)
                 if s_aval is None or s_aval.shape != stat_shape or s_aval.dtype != jnp.float32:
                     return None
     return jname if _subjaxpr_has_prim(sub, "exp") else None
+
+
+def _matches_attention_bwd_custom(jname: str, eqn: Any) -> str | None:
+    q_aval, k_aval, v_aval, bias_aval = (getattr(v, "aval", None) for v in eqn.invars[:4])
+    out_avals = tuple(getattr(v, "aval", None) for v in eqn.outvars)
+    if (
+        q_aval is None
+        or k_aval is None
+        or v_aval is None
+        or bias_aval is None
+        or len(out_avals) != 4
+        or out_avals[:3] != (q_aval, k_aval, v_aval)
+        or out_avals[3] is None
+        or out_avals[3].dtype != bias_aval.dtype
+        or not _can_broadcast_to(bias_aval.shape, out_avals[3].shape)
+        or q_aval.dtype not in (jnp.float16, jnp.bfloat16, jnp.float32)
+        or k_aval.shape != v_aval.shape
+    ):
+        return None
+    db_out_aval = out_avals[3]
+    out_in_aval = getattr(eqn.invars[4], "aval", None)
+    lse_aval = getattr(eqn.invars[5], "aval", None)
+    dout_aval = getattr(eqn.invars[6], "aval", None)
+    if out_in_aval != q_aval or dout_aval != q_aval or lse_aval is None or lse_aval.dtype != jnp.float32:
+        return None
+    if jname.startswith("hpf_mlx_biased_attn_bwd_"):
+        has_mask = len(eqn.invars) == 8
+        mask_aval = getattr(eqn.invars[7], "aval", None) if has_mask else None
+        dims = _validate_biased_attn_avals(q_aval, k_aval, bias_aval, mask_aval, has_mask=has_mask)
+        if dims is None:
+            return None
+        lead, h, sq, sk = dims
+        if lse_aval.shape != (*lead, h, sq, 1) or not _can_broadcast_to(db_out_aval.shape, (*lead, h, sq, sk)):
+            return None
+        return jname
+    parts = jname.split("_")
+    has_mask = len(eqn.invars) == 9
+    mask_aval = getattr(eqn.invars[8], "aval", None) if has_mask else None
+    dims = _validate_triattn_avals(
+        parts[5] if len(parts) > 5 else "", q_aval, k_aval, bias_aval, mask_aval, has_mask=has_mask
+    )
+    if dims is None:
+        return None
+    lead, n, h, sq, sk = dims
+    stat_shape = (*lead, n, h, sq, 1)
+    dlse_aval = getattr(eqn.invars[7], "aval", None)
+    if (
+        lse_aval.shape != stat_shape
+        or dlse_aval is None
+        or not _can_broadcast_to(dlse_aval.shape, stat_shape)
+        or dlse_aval.dtype != jnp.float32
+        or not _can_broadcast_to(db_out_aval.shape, (*lead, 1, h, sq, sk))
+    ):
+        return None
+    return jname
 
 
 def _matches_custom(eqn: Any) -> str | None:
@@ -1839,6 +2160,8 @@ def _matches_custom(eqn: Any) -> str | None:
         ):
             return None
         return jname if _subjaxpr_has_prim(sub, "logistic") else None
+    if jname.startswith("hpf_mlx_biased_attn_bwd_") or jname.startswith("hpf_mlx_triattn_bwd_"):
+        return _matches_attention_bwd_custom(jname, eqn)
     if jname.startswith("hpf_mlx_biased_attn_") or jname.startswith("hpf_mlx_triattn_"):
         return _matches_attention_custom(jname, eqn, sub)
     return jname

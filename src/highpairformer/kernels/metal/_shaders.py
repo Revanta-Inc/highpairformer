@@ -914,7 +914,10 @@ ATTENTION = """
     using TileT = conditional_t<RegisterQ && !is_same_v<T, half>, float, T>;
     constexpr uint pitch = RegisterQ ? DP + 8 : DP;
     threadgroup TileT queries[RegisterQ ? 1 : BQ * DP];
-    alignas(16) threadgroup TileT keys[BK * pitch], values[BK * pitch];
+    alignas(16) threadgroup TileT keys[BK * pitch];
+#ifndef HPF_LSE_ONLY
+    alignas(16) threadgroup TileT values[BK * pitch];
+#endif
     simdgroup_matrix<TileT, 8, 8> query_registers[RegisterQ ? DP / 8 : 1];
     if constexpr (RegisterQ) {
         #pragma clang loop unroll(full)
@@ -931,10 +934,12 @@ ATTENTION = """
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     float maximum = -INFINITY, total = 0.0f;
+#ifndef HPF_LSE_ONLY
     simdgroup_float8x8 numerator[DP / 8];
     #pragma clang loop unroll(full)
     for (uint d = 0; d < DP / 8; ++d)
         numerator[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+#endif
 
     for (uint block = 0; block < sk; block += BK) {
         if constexpr (RegisterQ) {
@@ -942,20 +947,29 @@ ATTENTION = """
                 uint r = i / (DP / 4), d = (i % (DP / 4)) * 4;
                 ulong offset = kv_base + (block + r) * stride + d;
                 using Quad = vec<TileT, 4>;
-                Quad key(0), value(0);
+                Quad key(0);
+#ifndef HPF_LSE_ONLY
+                Quad value(0);
+#endif
                 if (block + r < sk) {
                     key = Quad(k[offset], k[offset + 1], k[offset + 2], k[offset + 3]);
+#ifndef HPF_LSE_ONLY
                     value = Quad(v[offset], v[offset + 1], v[offset + 2], v[offset + 3]);
+#endif
                 }
                 *reinterpret_cast<threadgroup Quad*>(keys + r * pitch + d) = key;
+#ifndef HPF_LSE_ONLY
                 *reinterpret_cast<threadgroup Quad*>(values + r * pitch + d) = value;
+#endif
             }
         } else {
             for (uint i = tid; i < BK * DP; i += tiles) {
                 uint pos = block + i / DP, d = i % DP;
                 bool valid = pos < sk && d < width;
                 keys[i] = valid ? k[kv_base + pos * stride + d] : T(0);
+#ifndef HPF_LSE_ONLY
                 values[i] = valid ? v[kv_base + pos * stride + d] : T(0);
+#endif
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1017,6 +1031,7 @@ ATTENTION = """
         total = rescale * total + lane_sum;
         maximum = next_max;
 
+#ifndef HPF_LSE_ONLY
         #pragma clang loop unroll(full)
         for (uint d = 0; d < DP / 8; ++d) {
             numerator[d].thread_elements()[0] *= rescale;
@@ -1038,21 +1053,26 @@ ATTENTION = """
                 }
             }
         }
+#endif
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     if (s < sq) {
+#ifndef HPF_LSE_ONLY
         #pragma clang loop unroll(full)
         for (uint i = 0; i < DP / 8; ++i) {
             uint d = i * 8 + col;
             if (d < width) out[q_base + s * stride + d] = T(numerator[i].thread_elements()[0] / total);
             if (d + 1 < width) out[q_base + s * stride + d + 1] = T(numerator[i].thread_elements()[1] / total);
         }
+#endif
 #ifndef HPF_OUTPUT_ONLY
         if (col == 0) {
             ulong index = (row * heads + head) * sq + s;
             lse[index] = total == 0.0f ? NAN : maximum + log(total);
+#ifndef HPF_LSE_ONLY
             amax[index] = maximum;
+#endif
         }
 #endif
     }
@@ -1607,6 +1627,417 @@ GEMM_16_TO_FP32 = """
                 }
                 simdgroup_barrier(mem_flags::mem_threadgroup);
             }
+        }
+    }
+"""
+
+# FlashAttention-style triangle/biased attention backward: query gradient dQ.
+# RegisterQ loads K and V into separate threadgroup tiles (1 barrier per KV block);
+# !RegisterQ reuses a single kv_buf so DP up to 128 stays below Metal's 32 KiB limit.
+ATTENTION_BWD_DQ = """
+    const uint lane = thread_index_in_simdgroup;
+    const uint simd = simdgroup_index_in_threadgroup;
+    const uint tid = thread_index_in_threadgroup;
+    const uint threads = BQ * 4;
+    const uint rows = q_shape[1];
+    const ulong heads = q_shape[SequenceMajor ? 3 : 2];
+    const ulong sq = q_shape[SequenceMajor ? 2 : 3];
+    const ulong sk = k_shape[SequenceMajor ? 2 : 3];
+    const ulong width = q_shape[4];
+    const ulong row = threadgroup_position_in_grid.y;
+    const ulong head = threadgroup_position_in_grid.z;
+    const uint query = threadgroup_position_in_grid.x * BQ;
+    const ulong stride = SequenceMajor ? heads * width : width;
+    const ulong q_base = row * heads * sq * width + head * (SequenceMajor ? width : sq * width);
+    const ulong kv_base = row * heads * sk * width + head * (SequenceMajor ? width : sk * width);
+    const ulong bias_base = (row / rows * heads + head) * sq * sk;
+    const ulong stat_base = (row * heads + head) * sq;
+    const uint first = simd * 8;
+
+    const uint s = query + first + (((lane >> 1) & 3) | ((lane >> 2) & 4));
+    const uint col = ((lane & 8) >> 1) + ((lane & 1) << 1);
+    const float lse_val = s < sq ? lse[stat_base + s] : 0.0f;
+    const float delta_val = s < sq ? delta[stat_base + s] : 0.0f;
+    const bool row_any_mask = HasMask ? any_mask[row] : true;
+    const float inv_sk = 1.0f / float(sk);
+
+    constexpr float LOG2E = 1.4426950408889634f;
+    using TileT = conditional_t<is_same_v<T, half>, half, float>;
+    constexpr uint pitch = RegisterQ ? DP + 8 : DP + 4;
+    alignas(16) threadgroup TileT queries[RegisterQ ? 1 : BQ * pitch];
+    alignas(16) threadgroup TileT douts[RegisterQ ? 1 : BQ * pitch];
+    alignas(16) threadgroup TileT kv_buf[BK * pitch];
+    alignas(16) threadgroup TileT v_buf[RegisterQ ? BK * pitch : 1];
+    simdgroup_matrix<TileT, 8, 8> q_reg[RegisterQ ? DP / 8 : 1];
+    simdgroup_matrix<TileT, 8, 8> do_reg[RegisterQ ? DP / 8 : 1];
+
+    if constexpr (RegisterQ) {
+        #pragma clang loop unroll(full)
+        for (uint d = 0; d < DP; d += 8) {
+            uint c0 = d + col;
+            ulong off = q_base + s * stride + c0;
+            q_reg[d / 8].thread_elements()[0] = (s < sq && c0 < width) ? TileT(q[off]) : TileT(0);
+            q_reg[d / 8].thread_elements()[1] = (s < sq && c0 + 1 < width) ? TileT(q[off + 1]) : TileT(0);
+            do_reg[d / 8].thread_elements()[0] = (s < sq && c0 < width) ? TileT(dout[off]) : TileT(0);
+            do_reg[d / 8].thread_elements()[1] = (s < sq && c0 + 1 < width) ? TileT(dout[off + 1]) : TileT(0);
+        }
+    } else {
+        for (uint i = tid; i < BQ * DP; i += threads) {
+            uint r = i / DP, d = i % DP;
+            uint pos = query + r;
+            bool valid = pos < sq && d < width;
+            queries[r * pitch + d] = valid ? TileT(q[q_base + pos * stride + d]) : TileT(0);
+            douts[r * pitch + d] = valid ? TileT(dout[q_base + pos * stride + d]) : TileT(0);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_float8x8 dq_acc[DP / 8];
+    #pragma clang loop unroll(full)
+    for (uint d = 0; d < DP / 8; ++d)
+        dq_acc[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint block = 0; block < sk; block += BK) {
+        simdgroup_float8x8 dp_dots[BK / 8];
+        simdgroup_float8x8 s_dots[BK / 8];
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < BK / 8; ++i) {
+            dp_dots[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            s_dots[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+        if constexpr (RegisterQ) {
+            for (uint i = tid; i < BK * DP; i += threads) {
+                uint r = i / DP, d = i % DP;
+                uint pos = block + r;
+                bool valid = pos < sk && d < width;
+                ulong off = kv_base + pos * stride + d;
+                kv_buf[r * pitch + d] = valid ? TileT(k[off]) : TileT(0);
+                v_buf[r * pitch + d] = valid ? TileT(v[off]) : TileT(0);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma clang loop unroll(full)
+            for (uint d = 0; d < DP; d += 8) {
+                simdgroup_matrix<TileT, 8, 8> q_mat = q_reg[d / 8];
+                simdgroup_matrix<TileT, 8, 8> do_mat = do_reg[d / 8];
+                #pragma clang loop unroll(full)
+                for (uint i = 0; i < BK / 8; ++i) {
+                    simdgroup_matrix<TileT, 8, 8> k_mat, v_mat;
+                    simdgroup_load(k_mat, kv_buf + i * 8 * pitch + d, pitch, ulong2(0), true);
+                    simdgroup_load(v_mat, v_buf + i * 8 * pitch + d, pitch, ulong2(0), true);
+                    simdgroup_multiply_accumulate(s_dots[i], q_mat, k_mat, s_dots[i]);
+                    simdgroup_multiply_accumulate(dp_dots[i], do_mat, v_mat, dp_dots[i]);
+                }
+            }
+        } else {
+            for (uint i = tid; i < BK * DP; i += threads) {
+                uint r = i / DP, d = i % DP;
+                uint pos = block + r;
+                kv_buf[r * pitch + d] = (pos < sk && d < width) ? TileT(v[kv_base + pos * stride + d]) : TileT(0);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma clang loop unroll(full)
+            for (uint d = 0; d < DP; d += 8) {
+                simdgroup_matrix<TileT, 8, 8> do_mat, v_mat;
+                simdgroup_load(do_mat, douts + first * pitch + d, pitch);
+                #pragma clang loop unroll(full)
+                for (uint i = 0; i < BK / 8; ++i) {
+                    simdgroup_load(v_mat, kv_buf + i * 8 * pitch + d, pitch, ulong2(0), true);
+                    simdgroup_multiply_accumulate(dp_dots[i], do_mat, v_mat, dp_dots[i]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint i = tid; i < BK * DP; i += threads) {
+                uint r = i / DP, d = i % DP;
+                uint pos = block + r;
+                kv_buf[r * pitch + d] = (pos < sk && d < width) ? TileT(k[kv_base + pos * stride + d]) : TileT(0);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma clang loop unroll(full)
+            for (uint d = 0; d < DP; d += 8) {
+                simdgroup_matrix<TileT, 8, 8> q_mat, k_mat;
+                simdgroup_load(q_mat, queries + first * pitch + d, pitch);
+                #pragma clang loop unroll(full)
+                for (uint i = 0; i < BK / 8; ++i) {
+                    simdgroup_load(k_mat, kv_buf + i * 8 * pitch + d, pitch, ulong2(0), true);
+                    simdgroup_multiply_accumulate(s_dots[i], q_mat, k_mat, s_dots[i]);
+                }
+            }
+        }
+
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < BK / 8; ++i) {
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 2; ++j) {
+                uint key = block + i * 8 + col + j;
+                bool valid = (s < sq) && (key < sk);
+                bool kept = !HasMask || (key < sk && keep[row * sk + key]);
+                float p = 0.0f;
+                if (valid) {
+                    if (HasMask && !row_any_mask) {
+                        p = inv_sk;
+                    } else {
+                        float logit = kept
+                            ? fma(s_dots[i].thread_elements()[j], scale, bias[bias_base + s * sk + key])
+                            : -1e9f;
+                        p = metal::fast::exp2((logit - lse_val) * LOG2E);
+                    }
+                }
+                float ds = p * (dp_dots[i].thread_elements()[j] - delta_val);
+                if constexpr (!AdditiveMask && HasMask) {
+                    if (!kept) ds = 0.0f;
+                }
+                s_dots[i].thread_elements()[j] = ds;
+            }
+        }
+
+        #pragma clang loop unroll(full)
+        for (uint d = 0; d < DP / 8; ++d) {
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < BK / 8; ++i) {
+                simdgroup_matrix<TileT, 8, 8> loaded;
+                simdgroup_load(loaded, kv_buf + i * 8 * pitch + d * 8, pitch);
+                if constexpr (is_same_v<TileT, float>) {
+                    simdgroup_multiply_accumulate(dq_acc[d], s_dots[i], loaded, dq_acc[d]);
+                } else {
+                    simdgroup_float8x8 kf;
+                    kf.thread_elements()[0] = float(loaded.thread_elements()[0]);
+                    kf.thread_elements()[1] = float(loaded.thread_elements()[1]);
+                    simdgroup_multiply_accumulate(dq_acc[d], s_dots[i], kf, dq_acc[d]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (s < sq) {
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < DP / 8; ++i) {
+            uint d = i * 8 + col;
+            if (d < width) dq[q_base + s * stride + d] = T(dq_acc[i].thread_elements()[0] * scale);
+            if (d + 1 < width) dq[q_base + s * stride + d + 1] = T(dq_acc[i].thread_elements()[1] * scale);
+        }
+    }
+"""
+
+# FlashAttention-style triangle/biased attention backward: key/value gradients dK, dV
+# and atomic-free grouped partial dBias [B, groups, H, SQ, SK].
+ATTENTION_BWD_DKDV = """
+    const uint lane = thread_index_in_simdgroup;
+    const uint simd = simdgroup_index_in_threadgroup;
+    const uint tid = thread_index_in_threadgroup;
+    const uint threads = BK * 4;
+    const uint rows = q_shape[1];
+    const ulong heads = q_shape[SequenceMajor ? 3 : 2];
+    const ulong sq = q_shape[SequenceMajor ? 2 : 3];
+    const ulong sk = k_shape[SequenceMajor ? 2 : 3];
+    const ulong width = q_shape[4];
+    const ulong bg = threadgroup_position_in_grid.y;
+    const ulong b = bg / groups;
+    const uint g = uint(bg % groups);
+    const ulong head = threadgroup_position_in_grid.z;
+    const uint key_base = threadgroup_position_in_grid.x * BK;
+    const ulong stride = SequenceMajor ? heads * width : width;
+    const ulong bias_base = (b * heads + head) * sq * sk;
+    const ulong db_group_base = (bg * heads + head) * sq * sk;
+    const uint first = simd * 8;
+
+    const uint k_local = first + (((lane >> 1) & 3) | ((lane >> 2) & 4));
+    const uint k_pos = key_base + k_local;
+    const uint col = ((lane & 8) >> 1) + ((lane & 1) << 1);
+    const float inv_sk = 1.0f / float(sk);
+
+    const uint base_r = rows / groups;
+    const uint rem_r = rows % groups;
+    const uint r_start = g * base_r + min(g, rem_r);
+    const uint r_end = r_start + base_r + (g < rem_r ? 1u : 0u);
+
+    constexpr float LOG2E = 1.4426950408889634f;
+    using TileT = conditional_t<is_same_v<T, half>, half, float>;
+    constexpr uint pitch = RegisterKV ? DP + 8 : DP + 4;
+    constexpr uint bpitch = BK + 1;
+    alignas(16) threadgroup TileT k_tg[RegisterKV ? 1 : BK * pitch];
+    alignas(16) threadgroup TileT v_tg[RegisterKV ? 1 : BK * pitch];
+    alignas(16) threadgroup TileT q_tg[BQ * pitch];
+    alignas(16) threadgroup TileT do_tg[BQ * pitch];
+    alignas(16) threadgroup float bias_tg[BQ * bpitch];
+    threadgroup float lse_tg[BQ];
+    threadgroup float delta_tg[BQ];
+
+    simdgroup_matrix<TileT, 8, 8> k_reg[RegisterKV ? DP / 8 : 1];
+    simdgroup_matrix<TileT, 8, 8> v_reg[RegisterKV ? DP / 8 : 1];
+
+    for (uint r = r_start; r < r_end; ++r) {
+        const bool first_row = (r == r_start);
+        const ulong row = b * rows + r;
+        const ulong q_base = row * heads * sq * width + head * (SequenceMajor ? width : sq * width);
+        const ulong kv_base = row * heads * sk * width + head * (SequenceMajor ? width : sk * width);
+        const ulong stat_base = (row * heads + head) * sq;
+        const bool row_any_mask = HasMask ? any_mask[row] : true;
+        const bool kept = !HasMask || (k_pos < sk && keep[row * sk + k_pos]);
+
+        if constexpr (RegisterKV) {
+            #pragma clang loop unroll(full)
+            for (uint d = 0; d < DP; d += 8) {
+                uint c0 = d + col;
+                ulong off = kv_base + k_pos * stride + c0;
+                k_reg[d / 8].thread_elements()[0] = (k_pos < sk && c0 < width) ? TileT(k[off]) : TileT(0);
+                k_reg[d / 8].thread_elements()[1] = (k_pos < sk && c0 + 1 < width) ? TileT(k[off + 1]) : TileT(0);
+                v_reg[d / 8].thread_elements()[0] = (k_pos < sk && c0 < width) ? TileT(v[off]) : TileT(0);
+                v_reg[d / 8].thread_elements()[1] = (k_pos < sk && c0 + 1 < width) ? TileT(v[off + 1]) : TileT(0);
+            }
+        } else {
+            for (uint i = tid; i < BK * DP; i += threads) {
+                uint kr = i / DP, d = i % DP;
+                uint pos = key_base + kr;
+                bool valid = pos < sk && d < width;
+                k_tg[kr * pitch + d] = valid ? TileT(k[kv_base + pos * stride + d]) : TileT(0);
+                v_tg[kr * pitch + d] = valid ? TileT(v[kv_base + pos * stride + d]) : TileT(0);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        simdgroup_float8x8 dk_acc[DP / 8];
+        simdgroup_float8x8 dv_acc[DP / 8];
+        #pragma clang loop unroll(full)
+        for (uint d = 0; d < DP / 8; ++d) {
+            dk_acc[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            dv_acc[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+
+        for (uint q_blk = 0; q_blk < sq; q_blk += BQ) {
+            for (uint i = tid; i < BQ * DP; i += threads) {
+                uint qr = i / DP, d = i % DP;
+                uint pos = q_blk + qr;
+                bool valid = pos < sq && d < width;
+                q_tg[qr * pitch + d] = valid ? TileT(q[q_base + pos * stride + d]) : TileT(0);
+                do_tg[qr * pitch + d] = valid ? TileT(dout[q_base + pos * stride + d]) : TileT(0);
+            }
+            for (uint i = tid; i < BQ * BK; i += threads) {
+                uint qr = i / BK, kl = i % BK;
+                uint gm = q_blk + qr, gn = key_base + kl;
+                bias_tg[qr * bpitch + kl] = (gm < sq && gn < sk) ? bias[bias_base + gm * sk + gn] : 0.0f;
+            }
+            if (tid < BQ) {
+                uint gm = q_blk + tid;
+                lse_tg[tid] = gm < sq ? lse[stat_base + gm] : 0.0f;
+                delta_tg[tid] = gm < sq ? delta[stat_base + gm] : 0.0f;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            simdgroup_float8x8 st_dots[BQ / 8];
+            simdgroup_float8x8 dpt_dots[BQ / 8];
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < BQ / 8; ++i) {
+                st_dots[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                dpt_dots[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            }
+            #pragma clang loop unroll(full)
+            for (uint d = 0; d < DP; d += 8) {
+                simdgroup_matrix<TileT, 8, 8> km, vm, qm, dom;
+                if constexpr (RegisterKV) {
+                    km = k_reg[d / 8];
+                    vm = v_reg[d / 8];
+                } else {
+                    simdgroup_load(km, k_tg + first * pitch + d, pitch);
+                    simdgroup_load(vm, v_tg + first * pitch + d, pitch);
+                }
+                #pragma clang loop unroll(full)
+                for (uint i = 0; i < BQ / 8; ++i) {
+                    simdgroup_load(qm, q_tg + i * 8 * pitch + d, pitch, ulong2(0), true);
+                    simdgroup_load(dom, do_tg + i * 8 * pitch + d, pitch, ulong2(0), true);
+                    simdgroup_multiply_accumulate(st_dots[i], km, qm, st_dots[i]);
+                    simdgroup_multiply_accumulate(dpt_dots[i], vm, dom, dpt_dots[i]);
+                }
+            }
+
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < BQ / 8; ++i) {
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < 2; ++j) {
+                    uint ql = i * 8 + col + j;
+                    uint q_pos = q_blk + ql;
+                    bool valid = (q_pos < sq) && (k_pos < sk);
+                    float p = 0.0f;
+                    if (valid) {
+                        if (HasMask && !row_any_mask) {
+                            p = inv_sk;
+                        } else {
+                            float logit = kept
+                                ? fma(st_dots[i].thread_elements()[j], scale, bias_tg[ql * bpitch + k_local])
+                                : -1e9f;
+                            p = metal::fast::exp2((logit - lse_tg[ql]) * LOG2E);
+                        }
+                    }
+                    float ds = p * (dpt_dots[i].thread_elements()[j] - delta_tg[ql]);
+                    if constexpr (!AdditiveMask && HasMask) {
+                        if (!kept) ds = 0.0f;
+                    }
+                    st_dots[i].thread_elements()[j] = p;
+                    dpt_dots[i].thread_elements()[j] = ds;
+                }
+            }
+
+            #pragma clang loop unroll(full)
+            for (uint d = 0; d < DP / 8; ++d) {
+                #pragma clang loop unroll(full)
+                for (uint i = 0; i < BQ / 8; ++i) {
+                    simdgroup_matrix<TileT, 8, 8> qm, dom;
+                    simdgroup_load(qm, q_tg + i * 8 * pitch + d * 8, pitch);
+                    simdgroup_load(dom, do_tg + i * 8 * pitch + d * 8, pitch);
+                    if constexpr (is_same_v<TileT, float>) {
+                        simdgroup_multiply_accumulate(dk_acc[d], dpt_dots[i], qm, dk_acc[d]);
+                        simdgroup_multiply_accumulate(dv_acc[d], st_dots[i], dom, dv_acc[d]);
+                    } else {
+                        simdgroup_float8x8 qf, dof;
+                        qf.thread_elements()[0] = float(qm.thread_elements()[0]);
+                        qf.thread_elements()[1] = float(qm.thread_elements()[1]);
+                        dof.thread_elements()[0] = float(dom.thread_elements()[0]);
+                        dof.thread_elements()[1] = float(dom.thread_elements()[1]);
+                        simdgroup_multiply_accumulate(dk_acc[d], dpt_dots[i], qf, dk_acc[d]);
+                        simdgroup_multiply_accumulate(dv_acc[d], st_dots[i], dof, dv_acc[d]);
+                    }
+                }
+            }
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < BQ / 8; ++i) {
+                uint ql = i * 8 + col;
+                bias_tg[ql * bpitch + k_local] = dpt_dots[i].thread_elements()[0];
+                bias_tg[(ql + 1) * bpitch + k_local] = dpt_dots[i].thread_elements()[1];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint idx = tid; idx < BQ * BK; idx += threads) {
+                uint ql = idx / BK, kl = idx % BK;
+                uint gm = q_blk + ql, gn = key_base + kl;
+                if (gm < sq && gn < sk) {
+                    ulong db_off = db_group_base + gm * sk + gn;
+                    float val = bias_tg[ql * bpitch + kl];
+                    if (first_row) db[db_off] = val;
+                    else db[db_off] += val;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (k_pos < sk) {
+            #pragma clang loop unroll(full)
+            for (uint d = 0; d < DP / 8; ++d) {
+                uint c0 = d * 8 + col;
+                if (c0 < width) {
+                    dk[kv_base + k_pos * stride + c0] = T(dk_acc[d].thread_elements()[0] * scale);
+                    dv[kv_base + k_pos * stride + c0] = T(dv_acc[d].thread_elements()[0]);
+                }
+                if (c0 + 1 < width) {
+                    dk[kv_base + k_pos * stride + c0 + 1] = T(dk_acc[d].thread_elements()[1] * scale);
+                    dv[kv_base + k_pos * stride + c0 + 1] = T(dv_acc[d].thread_elements()[1]);
+                }
+            }
+        }
+        if constexpr (!RegisterKV) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 """

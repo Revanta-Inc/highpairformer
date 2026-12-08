@@ -12,10 +12,17 @@ from typing import Any
 
 import torch
 
-from highpairformer.kernels.metal._attention import simd_attention_tile
+from highpairformer.kernels.metal._attention import (
+    attention_bwd_groups,
+    simd_attention_bwd_dkdv_tile,
+    simd_attention_bwd_dq_tile,
+    simd_attention_tile,
+)
 from highpairformer.kernels.metal._device import apple_gpu_capabilities
 from highpairformer.kernels.metal._shaders import (
     ATTENTION,
+    ATTENTION_BWD_DKDV,
+    ATTENTION_BWD_DQ,
     GEMM_RESIDUAL_FP16,
     LN_CHFIRST_HALF,
     LN_HALF,
@@ -98,6 +105,123 @@ kernel void hpf_attention(
 }}
 """
     return torch.mps.compile_shader(src).hpf_attention
+
+
+@cache
+def _compile_attention_bwd_dq(
+    dtype_name: str,
+    dp: int,
+    bq: int,
+    bk: int,
+    sequence_major: bool,
+    has_mask: bool,
+    additive_mask: bool,
+    register_q: bool,
+) -> Any:
+    src = f"""
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+using T = {dtype_name};
+
+kernel void hpf_attention_bwd_dq(
+    device const T* q [[buffer(0)]],
+    device const T* k [[buffer(1)]],
+    device const T* v [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    device const float* lse [[buffer(4)]],
+    device const float* delta [[buffer(5)]],
+    device const T* dout [[buffer(6)]],
+    device const bool* keep [[buffer(7)]],
+    device const bool* any_mask [[buffer(8)]],
+    constant float& scale [[buffer(9)]],
+    device T* dq [[buffer(10)]],
+    constant uint& B [[buffer(11)]],
+    constant uint& N [[buffer(12)]],
+    constant uint& Q2 [[buffer(13)]],
+    constant uint& Q3 [[buffer(14)]],
+    constant uint& K2 [[buffer(15)]],
+    constant uint& K3 [[buffer(16)]],
+    constant uint& W [[buffer(17)]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]
+) {{
+    constexpr uint DP = {dp};
+    constexpr uint BQ = {bq};
+    constexpr uint BK = {bk};
+    constexpr bool SequenceMajor = {_msl_bool(sequence_major)};
+    constexpr bool HasMask = {_msl_bool(has_mask)};
+    constexpr bool AdditiveMask = {_msl_bool(additive_mask)};
+    constexpr bool RegisterQ = {_msl_bool(register_q)};
+    const uint q_shape[5] = {{B, N, Q2, Q3, W}};
+    const uint k_shape[5] = {{B, N, K2, K3, W}};
+{ATTENTION_BWD_DQ}
+}}
+"""
+    return torch.mps.compile_shader(src).hpf_attention_bwd_dq
+
+
+@cache
+def _compile_attention_bwd_dkdv(
+    dtype_name: str,
+    dp: int,
+    bq: int,
+    bk: int,
+    sequence_major: bool,
+    has_mask: bool,
+    additive_mask: bool,
+    register_kv: bool,
+) -> Any:
+    src = f"""
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+using T = {dtype_name};
+
+kernel void hpf_attention_bwd_dkdv(
+    device const T* q [[buffer(0)]],
+    device const T* k [[buffer(1)]],
+    device const T* v [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    device const float* lse [[buffer(4)]],
+    device const float* delta [[buffer(5)]],
+    device const T* dout [[buffer(6)]],
+    device const bool* keep [[buffer(7)]],
+    device const bool* any_mask [[buffer(8)]],
+    constant float& scale [[buffer(9)]],
+    constant uint& groups [[buffer(10)]],
+    device T* dk [[buffer(11)]],
+    device T* dv [[buffer(12)]],
+    device float* db [[buffer(13)]],
+    constant uint& B [[buffer(14)]],
+    constant uint& N [[buffer(15)]],
+    constant uint& Q2 [[buffer(16)]],
+    constant uint& Q3 [[buffer(17)]],
+    constant uint& K2 [[buffer(18)]],
+    constant uint& K3 [[buffer(19)]],
+    constant uint& W [[buffer(20)]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]
+) {{
+    constexpr uint DP = {dp};
+    constexpr uint BQ = {bq};
+    constexpr uint BK = {bk};
+    constexpr bool SequenceMajor = {_msl_bool(sequence_major)};
+    constexpr bool HasMask = {_msl_bool(has_mask)};
+    constexpr bool AdditiveMask = {_msl_bool(additive_mask)};
+    constexpr bool RegisterKV = {_msl_bool(register_kv)};
+    const uint q_shape[5] = {{B, N, Q2, Q3, W}};
+    const uint k_shape[5] = {{B, N, K2, K3, W}};
+{ATTENTION_BWD_DKDV}
+}}
+"""
+    return torch.mps.compile_shader(src).hpf_attention_bwd_dkdv
 
 
 @cache
@@ -344,6 +468,100 @@ def mps_attention_forward(
         threads=grid, group_size=group,
     )
     return (out, *extra)
+
+
+def mps_attention_backward(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    bias: torch.Tensor,
+    keep: torch.Tensor | None,
+    scale: float,
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    dout: torch.Tensor | None,
+    dlse: torch.Tensor | None,
+    *,
+    sequence_major: bool,
+    has_mask: bool,
+    additive_mask: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run fused Metal attention backward (``dQ``, ``dK``, ``dV``, ``dBias``) on MPS."""
+    q = q.contiguous()
+    k = k.to(dtype=q.dtype).contiguous()
+    v = v.to(dtype=q.dtype).contiguous()
+    bias_f = bias.to(dtype=torch.float32).contiguous()
+    out = out.to(dtype=q.dtype).contiguous()
+    lse_f = lse.to(dtype=torch.float32).contiguous()
+    dout_t = torch.zeros_like(q) if dout is None else dout.to(dtype=q.dtype).contiguous()
+
+    batch, rows, q2, q3, width = q.shape
+    _, _, k2, k3, _ = k.shape
+    sq, heads = (q2, q3) if sequence_major else (q3, q2)
+    sk = k2 if sequence_major else k3
+    dtype_name = _DTYPE_TO_MSL[q.dtype]
+
+    delta = (out.float() * dout_t.float()).sum(dim=-1)
+    if sequence_major:
+        delta = delta.transpose(2, 3)
+    if dlse is not None:
+        delta = delta - dlse.float()[..., 0]
+    delta = delta.contiguous()
+
+    if has_mask:
+        assert keep is not None
+        keep_b = keep.to(dtype=torch.bool).contiguous()
+        any_mask = keep_b.any(dim=-1).contiguous()
+    else:
+        keep_b = torch.ones((1, 1, 1), device=q.device, dtype=torch.bool)
+        any_mask = torch.ones((1, 1), device=q.device, dtype=torch.bool)
+
+    dq_tile = simd_attention_bwd_dq_tile(width)
+    dq_bq = dq_tile.queries_per_tile
+    dq_threads = dq_tile.simdgroups_per_threadgroup * 32
+    dq = torch.empty_like(q)
+    dq_kernel = _compile_attention_bwd_dq(
+        dtype_name,
+        dq_tile.padded_head_width,
+        dq_bq,
+        dq_tile.keys_per_tile,
+        sequence_major,
+        has_mask,
+        additive_mask,
+        dq_tile.register_tile,
+    )
+    dq_kernel(
+        q, k, v, bias_f, lse_f, delta, dout_t, keep_b, any_mask, float(scale), dq,
+        batch, rows, q2, q3, k2, k3, width,
+        threads=(dq_threads * ((sq + dq_bq - 1) // dq_bq), batch * rows, heads),
+        group_size=(dq_threads, 1, 1),
+    )
+
+    dkdv_tile = simd_attention_bwd_dkdv_tile(width, dtype_name)
+    dkdv_bk = dkdv_tile.keys_per_tile
+    dkdv_threads = dkdv_tile.simdgroups_per_threadgroup * 32
+    groups = attention_bwd_groups(batch, rows, heads, sq, sk)
+    dk = torch.empty_like(k)
+    dv = torch.empty_like(v)
+    db_partial = torch.empty((batch, groups, heads, sq, sk), device=q.device, dtype=torch.float32)
+    dkdv_kernel = _compile_attention_bwd_dkdv(
+        dtype_name,
+        dkdv_tile.padded_head_width,
+        dkdv_tile.queries_per_tile,
+        dkdv_bk,
+        sequence_major,
+        has_mask,
+        additive_mask,
+        dkdv_tile.register_tile,
+    )
+    dkdv_kernel(
+        q, k, v, bias_f, lse_f, delta, dout_t, keep_b, any_mask, float(scale), groups, dk, dv, db_partial,
+        batch, rows, q2, q3, k2, k3, width,
+        threads=(dkdv_threads * ((sk + dkdv_bk - 1) // dkdv_bk), batch * groups, heads),
+        group_size=(dkdv_threads, 1, 1),
+    )
+    db = db_partial.sum(dim=1).to(dtype=bias.dtype)
+    return dq, dk, dv, db
 
 
 def mps_fused_fp16_trimul_forward(
