@@ -343,3 +343,64 @@ def test_mps_attention_fused_backward_dispatch_and_parity(
     for a, b_ in zip(gm, gr, strict=True):
         assert a is not None and b_ is not None
         np.testing.assert_allclose(a.float().cpu().numpy(), b_.float().cpu().numpy(), atol=tol, rtol=tol)
+
+
+@requires_torch_mps
+@pytest.mark.parametrize("m,c,h,stream_dtype", [(73, 64, 128, torch.float16), (128, 128, 256, torch.float32)])
+@pytest.mark.parametrize("with_update", [False, True])
+@pytest.mark.parametrize("residual", [False, True])
+def test_mps_swiglu_fused_backward_dispatch_and_parity(
+    monkeypatch: pytest.MonkeyPatch,
+    m: int,
+    c: int,
+    h: int,
+    stream_dtype: torch.dtype,
+    with_update: bool,
+    residual: bool,
+) -> None:
+    from highpairformer.torch import _mps
+
+    calls = [0]
+    orig = _mps.mps_fused_fp16_swiglu_backward
+
+    def spy(*args, **kwargs):
+        calls[0] += 1
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(_mps, "mps_fused_fp16_swiglu_backward", spy)
+    torch.manual_seed(113 + m + int(with_update) * 3 + int(residual) * 7)
+    dev = torch.device("mps")
+    x = (torch.randn((m, c), device=dev) * 0.5).to(stream_dtype)
+    upd = (torch.randn((m, c), device=dev) * 0.5).to(stream_dtype) if with_update else None
+    nw = torch.empty((c,), device=dev, dtype=torch.float32).uniform_(0.8, 1.2)
+    nb = torch.randn((c,), device=dev, dtype=torch.float32) * 0.1
+    w12 = (torch.randn((2 * h, c), device=dev) * (c**-0.5)).half()
+    w3 = (torch.randn((c, h), device=dev) * (h**-0.5)).half()
+    w_out = torch.randn((m, c), device=dev, dtype=torch.float32) * 0.25
+
+    def run(fb: bool):
+        xs = [t.detach().clone().requires_grad_(True) for t in (x, nw, nb, w12, w3)]
+        u_t = upd.detach().clone().requires_grad_(True) if upd is not None else None
+        out = hpt.swiglu_transition(
+            xs[0],
+            xs[1],
+            xs[2],
+            xs[3],
+            xs[4],
+            residual=residual,
+            update=u_t,
+            matmul_dtype=torch.float16,
+            fallback=fb,
+        )
+        (out.float() * w_out).sum().backward()
+        grads = [t.grad for t in xs]
+        if u_t is not None:
+            grads.append(u_t.grad)
+        return grads
+
+    gm = run(False)
+    assert calls[0] == 1
+    gr = run(True)
+    for a, b_ in zip(gm, gr, strict=True):
+        assert a is not None and b_ is not None
+        np.testing.assert_allclose(a.float().cpu().numpy(), b_.float().cpu().numpy(), atol=5e-2, rtol=5e-2)

@@ -129,13 +129,17 @@ def _has_jvp_tracer(args: Sequence[Any]) -> bool:
     return _has_tracer_of_type(args, public_ad.JVPTracer)
 
 
+def _call_untraced(fn: Callable[..., Any], *args: Any) -> Any:
+    token = _TRACING.set(False)
+    try:
+        return fn(*args)
+    finally:
+        _TRACING.reset(token)
+
+
 def _named_jit(name: str, fn: Callable[..., Any]) -> Callable[..., Any]:
     def raw_call(*args: Any) -> Any:
-        token = _TRACING.set(False)
-        try:
-            return fn(*args)
-        finally:
-            _TRACING.reset(token)
+        return _call_untraced(fn, *args)
 
     raw_call.__name__ = name
     jitted = jax.jit(raw_call, inline=False)
@@ -189,10 +193,12 @@ def mark_swiglu(
     matmul_dtype: Any,
     fallback: Callable[..., Any],
 ) -> Any:
-    """Emit a named ``jit`` node for SwiGLU that lowers to ``highpairformer.mlx``."""
+    """Emit named ``jit`` nodes for SwiGLU (forward + custom_vjp backward) on MLX."""
     has_update = update is not None
     comp = jnp.dtype(matmul_dtype)
-    name = f"hpf_mlx_swiglu_{int(residual)}_{int(has_update)}_{comp.name}_{_encode_eps(eps)}"
+    tag = f"{int(residual)}_{int(has_update)}_{comp.name}_{_encode_eps(eps)}"
+    name = f"hpf_mlx_swiglu_{tag}"
+    bwd_name = f"hpf_mlx_swiglu_bwd_{tag}"
 
     if name not in _CUSTOM_HANDLERS:
         _register_swiglu_handler(name, residual=residual, has_update=has_update, comp_name=comp.name, eps=float(eps))
@@ -202,14 +208,45 @@ def mark_swiglu(
             _register_swiglu_handler(
                 no_update_name, residual=residual, has_update=False, comp_name=comp.name, eps=float(eps)
             )
-
-    if has_update:
-        return _named_jit(name, lambda a, u, nw, nb, m12, m3: fallback(a, nw, nb, m12, m3, update=u))(
-            x, update, norm_weight, norm_bias, w12, w3
+    if bwd_name not in _CUSTOM_HANDLERS:
+        _register_swiglu_bwd_handler(
+            bwd_name, residual=residual, has_update=has_update, comp_name=comp.name, eps=float(eps)
         )
-    return _named_jit(name, lambda a, nw, nb, m12, m3: fallback(a, nw, nb, m12, m3, update=None))(
-        x, norm_weight, norm_bias, w12, w3
-    )
+
+    def _call_ref(*xs: Any) -> Any:
+        if has_update:
+            a, u, nw, nb, m12, m3 = xs
+            return fallback(a, nw, nb, m12, m3, update=u)
+        a, nw, nb, m12, m3 = xs
+        return fallback(a, nw, nb, m12, m3, update=None)
+
+    args = (x, update, norm_weight, norm_bias, w12, w3) if has_update else (x, norm_weight, norm_bias, w12, w3)
+    if _has_jvp_tracer(args):
+        return _call_untraced(_call_ref, *args)
+
+    from jax.custom_derivatives import SymbolicZero
+
+    def _bwd_fallback(*xs: Any) -> tuple[Any, ...]:
+        primals, douta = xs[:-1], xs[-1]
+        _, pb = jax.vjp(_call_ref, *primals)
+        return pb(douta)
+
+    @jax.custom_vjp
+    def _op(*xs: Any) -> Any:
+        return _named_jit(name, _call_ref)(*xs)
+
+    def _op_fwd(*xs: Any) -> tuple[Any, tuple[Any, ...]]:
+        vals = tuple(x.value for x in xs)
+        out = _named_jit(name, _call_ref)(*vals)
+        return out, vals
+
+    def _op_bwd(res: tuple[Any, ...], dout: Any) -> tuple[Any, ...]:
+        if isinstance(dout, SymbolicZero):
+            return (None,) * len(res)
+        return _named_jit(bwd_name, _bwd_fallback)(*res, dout)
+
+    _op.defvjp(_op_fwd, _op_bwd, symbolic_zeros=True)
+    return _op(*args)
 
 
 def _register_swiglu_handler(name: str, *, residual: bool, has_update: bool, comp_name: str, eps: float) -> None:
@@ -224,6 +261,7 @@ def _register_swiglu_handler(name: str, *, residual: bool, has_update: bool, com
         # JAX partial_eval under remat+grad may hoist broadcast_in_dim(nw/nb, (1, ..., C)) outside the jit node.
         nw, nb = nw.reshape(-1), nb.reshape(-1)
         comp = _to_mx_dtype(comp_name)
+        stream_dtype = x.dtype if update is None else mx.result_type(x, update)
         rows = math.prod(x.shape[:-1])
         hidden = int(w3.shape[1])
         # Row-chunk very large SwiGLU transitions so [rows, hidden] stays bounded to <= 64 MiB.
@@ -247,14 +285,157 @@ def _register_swiglu_handler(name: str, *, residual: bool, has_update: bool, com
                         update=None if u2d is None else u2d[start:stop],
                         matmul_dtype=comp,
                     )
+                    if not residual and chunk.dtype != stream_dtype:
+                        chunk = chunk.astype(stream_dtype)
                     mx.eval(chunk)
                     chunks.append(chunk)
                 return mx.concatenate(chunks, axis=0).reshape(x.shape)
-        return hpf.swiglu_transition(
+        out = hpf.swiglu_transition(
             x, nw, nb, w12, w3, eps=eps, residual=residual, update=update, matmul_dtype=comp
         )
+        return out.astype(stream_dtype) if not residual and out.dtype != stream_dtype else out
 
     _register_custom(name, handler, nin=6 if has_update else 5, nout=1)
+
+
+def _swiglu_bwd_single(
+    x: Any,
+    update: Any | None,
+    nw: Any,
+    nb: Any,
+    w12: Any,
+    w3: Any,
+    dout: Any,
+    *,
+    residual: bool,
+    comp: Any,
+    eps: float,
+) -> tuple[Any, Any | None, Any, Any, Any, Any]:
+    from highpairformer.mlx.swiglu import _swiglu_metal_backward
+
+    shape = x.shape
+    channels = shape[-1]
+    rows = math.prod(shape[:-1])
+    hidden = int(w3.shape[1])
+    if rows == 0:
+        return (
+            mx.zeros_like(x),
+            None if update is None else mx.zeros_like(update),
+            mx.zeros((channels,), dtype=nw.dtype),
+            mx.zeros((channels,), dtype=nb.dtype),
+            mx.zeros_like(w12),
+            mx.zeros_like(w3),
+        )
+    stream_dtype = x.dtype if update is None else mx.result_type(x, update)
+    x2d = x.reshape(rows, channels).astype(stream_dtype)
+    u2d = None if update is None else update.reshape(rows, channels).astype(stream_dtype)
+    dout2d = dout.reshape(rows, channels)
+    nw_f, nb_f = nw.reshape(channels).astype(mx.float32), nb.reshape(channels).astype(mx.float32)
+    w12_c, w3_c = w12.astype(comp), w3.astype(comp)
+    eps_arr = mx.array([eps], mx.float32)
+
+    # Row-chunk very large SwiGLU backwards so [chunk, 2*hidden] stays bounded to <= 64 MiB.
+    chunk_rows = (
+        max(64, ((64 << 20) // max(1, 2 * hidden * comp.size)) // 64 * 64)
+        if rows * 2 * hidden * comp.size >= (128 << 20)
+        else rows
+    )
+    if chunk_rows < rows:
+        dx_chunks: list[Any] = []
+        dnw = mx.zeros((channels,), dtype=mx.float32)
+        dnb = mx.zeros((channels,), dtype=mx.float32)
+        dw12 = mx.zeros((2 * hidden, channels), dtype=mx.float32)
+        dw3 = mx.zeros((channels, hidden), dtype=mx.float32)
+        for start in range(0, rows, chunk_rows):
+            stop = min(rows, start + chunk_rows)
+            dxc, _, dnwc, dnbc, dw12c, dw3c = _swiglu_metal_backward(
+                x2d[start:stop],
+                None if u2d is None else u2d[start:stop],
+                nw_f,
+                nb_f,
+                eps_arr,
+                w12_c,
+                w3_c,
+                dout2d[start:stop],
+                residual=residual,
+                comp=comp,
+            )
+            dnw = dnw + dnwc
+            dnb = dnb + dnbc
+            dw12 = dw12 + dw12c.astype(mx.float32)
+            dw3 = dw3 + dw3c.astype(mx.float32)
+            mx.eval(dxc, dnw, dnb, dw12, dw3)
+            dx_chunks.append(dxc)
+        dstream = mx.concatenate(dx_chunks, axis=0)
+    else:
+        dstream, _, dnw, dnb, dw12, dw3 = _swiglu_metal_backward(
+            x2d, u2d, nw_f, nb_f, eps_arr, w12_c, w3_c, dout2d, residual=residual, comp=comp
+        )
+    return (
+        dstream.astype(x.dtype).reshape(shape),
+        None if update is None else dstream.astype(update.dtype).reshape(shape),
+        dnw.astype(nw.dtype),
+        dnb.astype(nb.dtype),
+        dw12.astype(w12.dtype),
+        dw3.astype(w3.dtype),
+    )
+
+
+def _register_swiglu_bwd_handler(name: str, *, residual: bool, has_update: bool, comp_name: str, eps: float) -> None:
+    def handler(*args: Any, out_shapes: tuple[tuple[int, ...], ...] | None = None) -> Any:
+        if has_update:
+            x, update, nw, nb, w12, w3, dout = args
+        else:
+            x, nw, nb, w12, w3, dout = args
+            update = None
+        comp = _to_mx_dtype(comp_name)
+        w3_out_shape = w3.shape if out_shapes is None else out_shapes[-1]
+        vlead = w3_out_shape[:-2]
+        if not vlead:
+            dx, du, dnw, dnb, dw12, dw3 = _swiglu_bwd_single(
+                x, update, nw, nb, w12, w3, dout, residual=residual, comp=comp, eps=eps
+            )
+            nw_shape = nw.shape if out_shapes is None else out_shapes[2 if has_update else 1]
+            nb_shape = nb.shape if out_shapes is None else out_shapes[3 if has_update else 2]
+            dnw, dnb = dnw.reshape(nw_shape), dnb.reshape(nb_shape)
+            return (dx, du, dnw, dnb, dw12, dw3) if has_update else (dx, dnw, dnb, dw12, dw3)
+
+        # Vmapped backward: compute per-batch gradients when JAX expects leading batch axes on weight grads.
+        nbatch, vlen = math.prod(vlead), len(vlead)
+        x_b = x.reshape(nbatch, *x.shape[vlen:])
+        u_b = None if update is None else update.reshape(nbatch, *update.shape[vlen:])
+        dout_b = dout.reshape(nbatch, *dout.shape[vlen:])
+
+        def _maybe_batched(arr: Any, tail_ndim: int) -> Any | None:
+            if arr.ndim >= vlen + tail_ndim and arr.shape[:vlen] == vlead:
+                return arr.reshape(nbatch, *arr.shape[vlen:]) if tail_ndim > 1 else arr.reshape(nbatch, -1)
+            return None
+
+        nw_b, nb_b = _maybe_batched(nw, 1), _maybe_batched(nb, 1)
+        w12_b, w3_b = _maybe_batched(w12, 2), _maybe_batched(w3, 2)
+        slices = [
+            _swiglu_bwd_single(
+                x_b[bi],
+                None if u_b is None else u_b[bi],
+                nw_b[bi] if nw_b is not None else nw,
+                nb_b[bi] if nb_b is not None else nb,
+                w12_b[bi] if w12_b is not None else w12,
+                w3_b[bi] if w3_b is not None else w3,
+                dout_b[bi],
+                residual=residual,
+                comp=comp,
+                eps=eps,
+            )
+            for bi in range(nbatch)
+        ]
+        assert out_shapes is not None
+        keep_idx = (0, 1, 2, 3, 4, 5) if has_update else (0, 2, 3, 4, 5)
+        return tuple(
+            mx.stack([s[i] for s in slices], axis=0).reshape(shape)
+            for i, shape in zip(keep_idx, out_shapes, strict=True)
+        )
+
+    _register_custom(name, handler, nin=7 if has_update else 6, nout=6 if has_update else 5)
 
 
 def mark_trimul(
@@ -318,10 +499,16 @@ def _register_trimul_handler(
 def _biased_attention_with_lse_jax(
     q: Any, k: Any, v: Any, bias: Any, mask: Any | None, *, scale: float
 ) -> tuple[Any, Any]:
+    if mask is not None:
+        q, k, v, bias, mask, neg_inf = jax.lax.optimization_barrier(
+            (q, k, v, bias, mask, jnp.asarray(-1e9, jnp.float32))
+        )
+    else:
+        neg_inf = -1e9
     logits = jnp.einsum("...qhd,...khd->...hqk", q, k, preferred_element_type=jnp.float32) * scale
     logits = logits + bias.astype(jnp.float32)
     if mask is not None:
-        logits = jnp.where(mask != 0, logits, -1e9)
+        logits = jnp.where(mask != 0, logits, neg_inf)
     amax = jnp.max(logits, axis=-1, keepdims=True)
     exp_l = jnp.exp(logits - amax)
     denom = jnp.sum(exp_l, axis=-1, keepdims=True)
@@ -360,14 +547,8 @@ def mark_attention(
         return fallback(*xs) if has_mask else fallback(*xs, None)
 
     args = (q, k, v, bias, mask) if has_mask else (q, k, v, bias)
-    if not _has_ad_tracer(args):
-        return _named_jit(name, _call_ref)(*args)
     if _has_jvp_tracer(args):
-        token = _TRACING.set(False)
-        try:
-            return fallback(q, k, v, bias, mask)
-        finally:
-            _TRACING.reset(token)
+        return _call_untraced(fallback, q, k, v, bias, mask)
 
     from jax.custom_derivatives import SymbolicZero
 
@@ -484,14 +665,8 @@ def mark_triattn(
         return fallback(*xs) if has_mask else fallback(*xs, None)
 
     args = (q, k, v, bias, mask) if has_mask else (q, k, v, bias)
-    if not _has_ad_tracer(args):
-        return _named_jit(name, _call_ref)(*args)
     if _has_jvp_tracer(args):
-        token = _TRACING.set(False)
-        try:
-            return fallback(q, k, v, bias, mask)
-        finally:
-            _TRACING.reset(token)
+        return _call_untraced(fallback, q, k, v, bias, mask)
 
     from jax.custom_derivatives import SymbolicZero
 
@@ -1604,6 +1779,8 @@ def _eval_eqn(
         return [mx.logical_not(vals[0]) if vals[0].dtype == mx.bool_ else mx.bitwise_invert(vals[0])]
     if name in ("copy", "stop_gradient", "random_wrap", "random_unwrap"):
         return [vals[0]]
+    if name == "optimization_barrier":
+        return list(vals)
 
     if name == "div":
         if mx.issubdtype(vals[0].dtype, mx.signedinteger):
@@ -1788,23 +1965,36 @@ def _eval_eqn(
             return [_searchsorted(vals[0], vals[1], side=prim.side, out_dtype=out_dt)]
         raise NotImplementedError(f"unsupported call_hi_primitive: {prim!r}")
 
-    if name == "jit":
+    if name in ("jit", "custom_vjp_call"):
         matched = _matches_custom(eqn)
         if matched is not None:
             if matched.startswith(("hpf_mlx_triattn_bwd_", "hpf_mlx_biased_attn_bwd_")):
                 result = _CUSTOM_HANDLERS[matched][2](*vals, db_shape=tuple(eqn.outvars[3].aval.shape))
+            elif matched.startswith("hpf_mlx_swiglu_bwd_"):
+                result = _CUSTOM_HANDLERS[matched][2](
+                    *vals, out_shapes=tuple(tuple(v.aval.shape) for v in eqn.outvars)
+                )
+            elif (
+                matched.startswith("hpf_mlx_triattn_")
+                and not matched.endswith("_out_only")
+                and len(eqn.outvars) == 1
+                and f"{matched}_out_only" in _CUSTOM_HANDLERS
+            ):
+                result = _CUSTOM_HANDLERS[f"{matched}_out_only"][2](*vals)
             else:
                 result = _CUSTOM_HANDLERS[matched][2](*vals)
             if result is not None:
-                return list(result) if isinstance(result, tuple) else [result]
-        jit_name = p.get("name", "")
-        builtin = _BUILTIN_JIT_OVERRIDES.get(jit_name)
-        if builtin is not None and len(vals) == 1 and len(eqn.outvars) == 1 and _is_primal_builtin(jit_name, eqn):
-            return [builtin(vals[0])]
-        sub = p["jaxpr"]
-        return _eval_jaxpr(
-            sub.jaxpr, sub.consts, vals, scan_depth=scan_depth, in_compile=in_compile, cache=cache, pending=pending
-        )
+                res_list = list(result) if isinstance(result, tuple) else [result]
+                return res_list[: len(eqn.outvars)]
+        if name == "jit":
+            jit_name = p.get("name", "")
+            builtin = _BUILTIN_JIT_OVERRIDES.get(jit_name)
+            if builtin is not None and len(vals) == 1 and len(eqn.outvars) == 1 and _is_primal_builtin(jit_name, eqn):
+                return [builtin(vals[0])]
+            sub = p["jaxpr"]
+            return _eval_jaxpr(
+                sub.jaxpr, sub.consts, vals, scan_depth=scan_depth, in_compile=in_compile, cache=cache, pending=pending
+            )
 
     if name in _WRAPPER_PRIMS:
         inner, consts = _unwrap_subjaxpr(eqn)
@@ -2048,7 +2238,7 @@ def _matches_attention_custom(jname: str, eqn: Any, sub: Jaxpr) -> str | None:
         if dims is None:
             return None
         lead, n, h, sq, _ = dims
-        if len(eqn.outvars) == 3:
+        if len(eqn.outvars) in (2, 3):
             stat_shape = (*lead, n, h, sq, 1)
             for stat_var in eqn.outvars[1:]:
                 s_aval = getattr(stat_var, "aval", None)
@@ -2112,7 +2302,91 @@ def _matches_attention_bwd_custom(jname: str, eqn: Any) -> str | None:
     return jname
 
 
+def _matches_swiglu_bwd_custom(jname: str, eqn: Any) -> str | None:
+    has_update = len(eqn.invars) == 7
+    x_aval = getattr(eqn.invars[0], "aval", None)
+    u_aval = getattr(eqn.invars[1], "aval", None) if has_update else None
+    nw_idx = 2 if has_update else 1
+    nw_aval = getattr(eqn.invars[nw_idx], "aval", None)
+    nb_aval = getattr(eqn.invars[nw_idx + 1], "aval", None)
+    w12_aval = getattr(eqn.invars[-3], "aval", None)
+    w3_aval = getattr(eqn.invars[-2], "aval", None)
+    dout_aval = getattr(eqn.invars[-1], "aval", None)
+    out_avals = tuple(getattr(v, "aval", None) for v in eqn.outvars)
+    if (
+        x_aval is None
+        or nw_aval is None
+        or nb_aval is None
+        or w12_aval is None
+        or w3_aval is None
+        or dout_aval is None
+        or any(a is None for a in out_avals)
+    ):
+        return None
+    supported = (jnp.float16, jnp.bfloat16, jnp.float32)
+    if (
+        x_aval.ndim < 2
+        or x_aval.dtype not in supported
+        or dout_aval.shape != x_aval.shape
+        or dout_aval.dtype not in supported
+        or out_avals[0] != x_aval
+    ):
+        return None
+    if has_update and (
+        u_aval is None or u_aval.shape != x_aval.shape or u_aval.dtype not in supported or out_avals[1] != u_aval
+    ):
+        return None
+    dnw_aval, dnb_aval, dw12_aval, dw3_aval = out_avals[-4:]
+    assert dnw_aval is not None and dnb_aval is not None and dw12_aval is not None and dw3_aval is not None
+    if dw3_aval.ndim < 2 or dw12_aval.ndim != dw3_aval.ndim:
+        return None
+    vlead = dw3_aval.shape[:-2]
+    c, h = dw3_aval.shape[-2], dw3_aval.shape[-1]
+    if not (0 < c <= 1024) or h <= 0 or x_aval.shape[-1] != c:
+        return None
+    if vlead and (x_aval.ndim < len(vlead) + 2 or x_aval.shape[: len(vlead)] != vlead):
+        return None
+    if (
+        dw12_aval.shape != (*vlead, 2 * h, c)
+        or dw12_aval.dtype != w12_aval.dtype
+        or dw3_aval.dtype != w3_aval.dtype
+        or w12_aval.shape not in ((2 * h, c), (*vlead, 2 * h, c))
+        or w3_aval.shape not in ((c, h), (*vlead, c, h))
+    ):
+        return None
+    nbatch = math.prod(vlead) if vlead else 1
+    for p_aval, dp_aval in ((nw_aval, dnw_aval), (nb_aval, dnb_aval)):
+        if (
+            dp_aval.dtype != p_aval.dtype
+            or dp_aval.ndim < 1
+            or dp_aval.shape[-1] != c
+            or dp_aval.size != nbatch * c
+            or p_aval.ndim < 1
+            or p_aval.shape[-1] != c
+            or p_aval.size not in (c, nbatch * c)
+        ):
+            return None
+    return jname
+
+
+def _unwrap_passthrough_custom_vjp(eqn: Any) -> Any:
+    if eqn.primitive.name != "custom_vjp_call" or eqn.params.get("num_consts", 0) != 0:
+        return eqn
+    cj = eqn.params.get("call_jaxpr")
+    if cj is None:
+        return eqn
+    sub = cj.jaxpr if isinstance(cj, ClosedJaxpr) else cj
+    consts = cj.consts if isinstance(cj, ClosedJaxpr) else ()
+    if consts or len(sub.eqns) != 1:
+        return eqn
+    inner = sub.eqns[0]
+    if inner.primitive.name == "jit" and inner.invars == sub.invars and inner.outvars == sub.outvars:
+        return inner
+    return eqn
+
+
 def _matches_custom(eqn: Any) -> str | None:
+    eqn = _unwrap_passthrough_custom_vjp(eqn)
     if eqn.primitive.name != "jit":
         return None
     jname = eqn.params.get("name", "")
@@ -2120,7 +2394,14 @@ def _matches_custom(eqn: Any) -> str | None:
     if entry is None:
         return None
     nin, nout, _ = entry
-    if len(eqn.invars) != nin or len(eqn.outvars) != nout:
+    is_triattn_fwd = (
+        jname.startswith("hpf_mlx_triattn_")
+        and not jname.startswith("hpf_mlx_triattn_bwd_")
+        and not jname.endswith("_out_only")
+    )
+    if len(eqn.invars) != nin or (
+        len(eqn.outvars) not in (1, 2, 3) if is_triattn_fwd else len(eqn.outvars) != nout
+    ):
         return None
     # Guard against AD-transposed jit nodes that kept the primal function name:
     # linear transposes never contain the nonlinear forward primitive (logistic/exp).
@@ -2140,6 +2421,8 @@ def _matches_custom(eqn: Any) -> str | None:
         ):
             return None
         return jname if _subjaxpr_has_prim(sub, "logistic") else None
+    if jname.startswith("hpf_mlx_swiglu_bwd_"):
+        return _matches_swiglu_bwd_custom(jname, eqn)
     if jname.startswith("hpf_mlx_swiglu_"):
         x_aval = getattr(eqn.invars[0], "aval", None)
         w12_aval = getattr(eqn.invars[-2], "aval", None)
@@ -2533,9 +2816,14 @@ def _build_jaxpr_plan(jaxpr: Jaxpr) -> _JaxprPlan:
             if other is z_var:
                 overrides[idx] = (res_name, list(eqn.invars), list(consumer.outvars))
                 skip.add(c_idx)
-        elif cname == "jit":
+        elif cname in ("jit", "custom_vjp_call"):
             cjname = _matches_custom(consumer) or ""
-            if cjname.startswith("hpf_mlx_swiglu_") and c_slot == 1 and consumer.invars[0] is z_var:
+            if (
+                cjname.startswith("hpf_mlx_swiglu_")
+                and not cjname.startswith("hpf_mlx_swiglu_bwd_")
+                and c_slot == 1
+                and consumer.invars[0] is z_var
+            ):
                 parts = cjname.split("_")
                 if len(parts) >= 6 and parts[4] == "1":
                     z_dt = getattr(getattr(z_var, "aval", None), "dtype", None)
@@ -2719,10 +3007,11 @@ def _is_heavy_pair_custom(jname: str, eqn: Any) -> bool:
             return False
         if x_aval.ndim >= 3:
             return True
-        w3_aval = getattr(eqn.invars[-1], "aval", None)
-        if w3_aval is not None and w3_aval.ndim == 2:
+        w3_idx = -2 if jname.startswith("hpf_mlx_swiglu_bwd_") else -1
+        w3_aval = getattr(eqn.invars[w3_idx], "aval", None)
+        if w3_aval is not None and w3_aval.ndim >= 2:
             rows = math.prod(x_aval.shape[:-1])
-            hidden = int(w3_aval.shape[1])
+            hidden = int(w3_aval.shape[-1])
             return rows * hidden * jnp.dtype(x_aval.dtype).itemsize >= (128 << 20)
     return False
 
