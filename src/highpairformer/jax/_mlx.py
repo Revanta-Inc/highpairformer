@@ -1204,6 +1204,98 @@ def mark_windowed_attention(
     return _named_jit(name, _call_ref)(*args)
 
 
+def _valid_windowed_attn_shapes(
+    q: Any,
+    k: Any,
+    v: Any,
+    bias: Any,
+    mask: Any | None,
+    q_bias: Any | None,
+    gate: Any | None,
+    *,
+    window_queries: int,
+    window_keys: int,
+) -> bool:
+    if (
+        q is None
+        or k is None
+        or v is None
+        or bias is None
+        or q.ndim < 3
+        or k.shape != q.shape
+        or v.shape != q.shape
+        or q.shape[-1] != 32
+        or q.size == 0
+    ):
+        return False
+    batch = q.shape[:-3]
+    n_atoms, heads, width = q.shape[-3:]
+    if (
+        window_queries < 2
+        or window_queries % 2
+        or window_keys < window_queries
+        or window_keys % 2
+        or n_atoms <= 0
+        or n_atoms % window_queries
+    ):
+        return False
+    nw = n_atoms // window_queries
+    if (
+        bias.ndim < 4
+        or bias.ndim > len(batch) + 4
+        or bias.shape[-4:] != (nw, heads, window_queries, window_keys)
+        or not _can_broadcast_to(bias.shape, (*batch, nw, heads, window_queries, window_keys))
+    ):
+        return False
+    if mask is not None and (
+        mask.ndim < 1 or mask.shape[-1] != n_atoms or not _can_broadcast_to(mask.shape, (*batch, n_atoms))
+    ):
+        return False
+    if q_bias is not None and (q_bias.ndim > 2 or q_bias.size != heads * width):
+        return False
+    return gate is None or _can_broadcast_to(gate.shape, q.shape)
+
+
+def _valid_factored_swiglu_gather_shapes(
+    a: Any, b: Any, c: Any, hq: Any, ca: Any, cb: Any, ids: Any
+) -> bool:
+    if any(x is None for x in (a, b, c, hq, ca, cb, ids)):
+        return False
+    if hq.ndim < 2 or hq.size == 0 or hq.shape[-1] <= 0 or hq.shape[-1] % 2 != 0:
+        return False
+    batch = hq.shape[:-2]
+    n_atoms, two_h = hq.shape[-2:]
+    if ids.ndim != 1 or ids.shape != (n_atoms,):
+        return False
+    if a.ndim < 2 or a.shape[-2] <= 0 or a.shape != (*batch, a.shape[-2], two_h):
+        return False
+    t1 = a.shape[-2]
+    if b.ndim < 2 or c.shape != b.shape or b.shape[-2:] != (t1, two_h):
+        return False
+    b_prefix = b.shape[:-2]
+    if b_prefix != batch and not all(d == 1 for d in b_prefix):
+        return False
+    return ca.shape == (*batch, n_atoms) and cb.shape == (*batch, n_atoms)
+
+
+def _valid_weighted_rigid_align_shapes(src: Any, dst: Any, weights: Any) -> bool:
+    if (
+        src is None
+        or dst is None
+        or weights is None
+        or src.ndim < 2
+        or dst.shape != src.shape
+        or src.shape[-1] != 3
+        or src.size == 0
+    ):
+        return False
+    return (
+        1 <= weights.ndim <= src.ndim - 1
+        and weights.shape[-1] == src.shape[-2]
+        and _can_broadcast_to(weights.shape, src.shape[:-1])
+    )
+
+
 def _register_windowed_attention_handler(
     name: str,
     *,
@@ -1226,35 +1318,11 @@ def _register_windowed_attention_handler(
         q_bias = args[idx] if has_q_bias else None
         idx += int(has_q_bias)
         gate = args[idx] if has_gate else None
-        if q.ndim < 3 or k.shape != q.shape or v.shape != q.shape or q.shape[-1] != 32 or q.size == 0:
-            return None
-        batch = q.shape[:-3]
-        n_atoms, heads, width = q.shape[-3:]
-        if (
-            window_queries < 2
-            or window_queries % 2
-            or window_keys < window_queries
-            or window_keys % 2
-            or n_atoms % window_queries
+        if not _valid_windowed_attn_shapes(
+            q, k, v, bias, mask, q_bias, gate, window_queries=window_queries, window_keys=window_keys
         ):
-            return None
-        nw = n_atoms // window_queries
-        if (
-            bias.ndim < 4
-            or bias.ndim > len(batch) + 4
-            or bias.shape[-4:] != (nw, heads, window_queries, window_keys)
-            or not _can_broadcast_to(bias.shape, (*batch, nw, heads, window_queries, window_keys))
-        ):
-            return None
-        if mask is not None and (
-            mask.ndim < 1 or mask.shape[-1] != n_atoms or not _can_broadcast_to(mask.shape, (*batch, n_atoms))
-        ):
-            return None
-        if q_bias is not None and (q_bias.ndim > 2 or q_bias.size != heads * width):
             return None
         if gate is not None and gate.shape != q.shape:
-            if not _can_broadcast_to(gate.shape, q.shape):
-                return None
             gate = mx.broadcast_to(gate, q.shape)
         return hpf.windowed_biased_attention(
             q,
@@ -1300,21 +1368,7 @@ def _register_factored_swiglu_gather_handler(name: str, *, inv_scale: float, out
         from highpairformer import mlx as hpf
 
         a, b, c, hq, ca, cb, ids = args
-        if hq.ndim < 2 or hq.size == 0 or hq.shape[-1] == 0 or hq.shape[-1] % 2 != 0:
-            return None
-        batch = hq.shape[:-2]
-        n_atoms, two_h = hq.shape[-2:]
-        if ids.ndim != 1 or ids.shape != (n_atoms,):
-            return None
-        if a.ndim < 2 or a.shape[-2] == 0 or a.shape != (*batch, a.shape[-2], two_h):
-            return None
-        t1 = a.shape[-2]
-        if b.ndim < 2 or c.shape != b.shape or b.shape[-2:] != (t1, two_h):
-            return None
-        b_prefix = b.shape[:-2]
-        if b_prefix != batch and not all(d == 1 for d in b_prefix):
-            return None
-        if ca.shape != (*batch, n_atoms) or cb.shape != (*batch, n_atoms):
+        if not _valid_factored_swiglu_gather_shapes(a, b, c, hq, ca, cb, ids):
             return None
         odt = getattr(mx, out_dtype_name, None)
         if odt is None:
@@ -1348,14 +1402,7 @@ def _register_weighted_rigid_align_handler(name: str, *, min_weight: float) -> N
         from highpairformer import mlx as hpf
 
         src, dst, weights = args
-        if src.ndim < 2 or dst.shape != src.shape or src.shape[-1] != 3 or src.size == 0:
-            return None
-        if (
-            weights.ndim < 1
-            or weights.ndim > src.ndim - 1
-            or weights.shape[-1] != src.shape[-2]
-            or not _can_broadcast_to(weights.shape, src.shape[:-1])
-        ):
+        if not _valid_weighted_rigid_align_shapes(src, dst, weights):
             return None
         return hpf.weighted_rigid_align(src, dst, weights, min_weight=min_weight)
 
@@ -3320,85 +3367,37 @@ def _matches_custom(eqn: Any) -> str | None:
         wq, wk = int(parts[4]), int(parts[5])
         has_mask, has_q_bias, has_gate = parts[6] == "1", parts[7] == "1", parts[8] == "1"
         q_aval, k_aval, v_aval, bias_aval = (getattr(v, "aval", None) for v in eqn.invars[:4])
+        idx = 4
+        mask_aval = getattr(eqn.invars[idx], "aval", None) if has_mask else None
+        idx += int(has_mask)
+        qb_aval = getattr(eqn.invars[idx], "aval", None) if has_q_bias else None
+        idx += int(has_q_bias)
+        gate_aval = getattr(eqn.invars[idx], "aval", None) if has_gate else None
         out_aval = getattr(eqn.outvars[0], "aval", None)
         if (
             q_aval is None
-            or k_aval is None
-            or v_aval is None
-            or bias_aval is None
             or out_aval != q_aval
-            or q_aval.ndim < 3
-            or k_aval.shape != q_aval.shape
-            or v_aval.shape != q_aval.shape
-            or q_aval.shape[-1] != 32
             or q_aval.dtype not in (jnp.float16, jnp.bfloat16, jnp.float32)
+            or (has_mask and mask_aval is None)
+            or (has_q_bias and qb_aval is None)
+            or (has_gate and gate_aval is None)
+            or not _valid_windowed_attn_shapes(
+                q_aval, k_aval, v_aval, bias_aval, mask_aval, qb_aval, gate_aval, window_queries=wq, window_keys=wk
+            )
         ):
             return None
-        batch = q_aval.shape[:-3]
-        n_atoms, heads, width = q_aval.shape[-3:]
-        if wq < 2 or wq % 2 or wk < wq or wk % 2 or n_atoms <= 0 or n_atoms % wq:
-            return None
-        nw = n_atoms // wq
-        if (
-            bias_aval.ndim < 4
-            or bias_aval.ndim > len(batch) + 4
-            or bias_aval.shape[-4:] != (nw, heads, wq, wk)
-            or not _can_broadcast_to(bias_aval.shape, (*batch, nw, heads, wq, wk))
-        ):
-            return None
-        idx = 4
-        if has_mask:
-            mask_aval = getattr(eqn.invars[idx], "aval", None)
-            if (
-                mask_aval is None
-                or mask_aval.ndim < 1
-                or mask_aval.shape[-1] != n_atoms
-                or not _can_broadcast_to(mask_aval.shape, (*batch, n_atoms))
-            ):
-                return None
-            idx += 1
-        if has_q_bias:
-            qb_aval = getattr(eqn.invars[idx], "aval", None)
-            if qb_aval is None or qb_aval.ndim > 2 or qb_aval.size != heads * width:
-                return None
-            idx += 1
-        if has_gate:
-            gate_aval = getattr(eqn.invars[idx], "aval", None)
-            if gate_aval is None or not _can_broadcast_to(gate_aval.shape, q_aval.shape):
-                return None
         return jname if _subjaxpr_has_prim(sub, "exp") else None
     if jname.startswith("hpf_mlx_factored_swiglu_gather_"):
         odt_name = jname.removeprefix("hpf_mlx_factored_swiglu_gather_").split("_", 1)[0]
         a_aval, b_aval, c_aval, hq_aval, ca_aval, cb_aval, ids_aval = (getattr(v, "aval", None) for v in eqn.invars)
         out_aval = getattr(eqn.outvars[0], "aval", None)
         if (
-            a_aval is None
-            or b_aval is None
-            or c_aval is None
+            out_aval is None
             or hq_aval is None
-            or ca_aval is None
-            or cb_aval is None
-            or ids_aval is None
-            or out_aval is None
+            or not _valid_factored_swiglu_gather_shapes(a_aval, b_aval, c_aval, hq_aval, ca_aval, cb_aval, ids_aval)
+            or out_aval.shape != (*hq_aval.shape[:-1], hq_aval.shape[-1] // 2)
+            or jnp.dtype(out_aval.dtype).name != odt_name
         ):
-            return None
-        if hq_aval.ndim < 2 or hq_aval.shape[-1] <= 0 or hq_aval.shape[-1] % 2 != 0:
-            return None
-        batch = hq_aval.shape[:-2]
-        n_atoms, two_h = hq_aval.shape[-2:]
-        if out_aval.shape != (*batch, n_atoms, two_h // 2) or jnp.dtype(out_aval.dtype).name != odt_name:
-            return None
-        if ids_aval.ndim != 1 or ids_aval.shape != (n_atoms,):
-            return None
-        if a_aval.ndim < 2 or a_aval.shape[-2] <= 0 or a_aval.shape != (*batch, a_aval.shape[-2], two_h):
-            return None
-        t1 = a_aval.shape[-2]
-        if b_aval.ndim < 2 or c_aval.shape != b_aval.shape or b_aval.shape[-2:] != (t1, two_h):
-            return None
-        b_prefix = b_aval.shape[:-2]
-        if b_prefix != batch and not all(d == 1 for d in b_prefix):
-            return None
-        if ca_aval.shape != (*batch, n_atoms) or cb_aval.shape != (*batch, n_atoms):
             return None
         return jname if _subjaxpr_has_prim(sub, "logistic") else None
     if jname.startswith("hpf_mlx_weighted_rigid_align_"):
@@ -3406,17 +3405,9 @@ def _matches_custom(eqn: Any) -> str | None:
         out_aval = getattr(eqn.outvars[0], "aval", None)
         if (
             src_aval is None
-            or dst_aval is None
-            or w_aval is None
             or out_aval != src_aval
-            or src_aval.ndim < 2
-            or dst_aval.shape != src_aval.shape
-            or src_aval.shape[-1] != 3
             or src_aval.dtype not in (jnp.float16, jnp.bfloat16, jnp.float32)
-            or w_aval.ndim < 1
-            or w_aval.ndim > src_aval.ndim - 1
-            or w_aval.shape[-1] != src_aval.shape[-2]
-            or not _can_broadcast_to(w_aval.shape, src_aval.shape[:-1])
+            or not _valid_weighted_rigid_align_shapes(src_aval, dst_aval, w_aval)
         ):
             return None
         return jname if _subjaxpr_has_prim(sub, "eigh") else None
