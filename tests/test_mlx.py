@@ -1072,6 +1072,30 @@ def test_windowed_biased_attention_metal_parity(dtype, tol, use_optional):
     )
 
 
+@pytest.mark.parametrize(("n", "wq", "wk"), [(48, 16, 64), (60, 20, 40)])
+def test_windowed_biased_attention_non32_wq_and_all_masked_window(n, wq, wk):
+    if not hp.available():
+        pytest.skip("Metal GPU unavailable")
+    rng = np.random.default_rng(705 + wq)
+    m, h, d = 2, 4, 32
+    nw = n // wq
+    q = mx.array(rng.standard_normal((m, n, h, d)).astype(np.float32) * 0.5)
+    k = mx.array(rng.standard_normal((m, n, h, d)).astype(np.float32) * 0.5)
+    v = mx.array(rng.standard_normal((m, n, h, d)).astype(np.float32) * 0.5)
+    bias = mx.array(rng.standard_normal((1, nw, h, wq, wk)).astype(np.float32) * 0.3)
+    # Leave batch 0 completely masked (exercises tot == 0) and batch 1 partially masked.
+    mask_np = np.zeros((m, n), dtype=np.bool_)
+    mask_np[1, :wq] = True
+    mask = mx.array(mask_np)
+
+    out_m = hp.windowed_biased_attention(q, k, v, bias, mask, window_queries=wq, window_keys=wk, fallback=False)
+    out_r = hp.windowed_biased_attention(q, k, v, bias, mask, window_queries=wq, window_keys=wk, fallback=True)
+    mx.eval(out_m, out_r)
+    assert np.isfinite(np.asarray(out_m)).all()
+    np.testing.assert_array_equal(np.asarray(out_m)[0], 0.0)
+    np.testing.assert_allclose(np.asarray(out_m), np.asarray(out_r), atol=2e-4, rtol=2e-4)
+
+
 @pytest.mark.parametrize(
     ("dtype", "tol", "hdim"),
     [(mx.float32, 1e-5, 128), (mx.float16, 5e-3, 128), (mx.bfloat16, 2e-2, 128), (mx.float32, 1e-5, 130)],
@@ -1088,7 +1112,9 @@ def test_factored_swiglu_gather_metal_parity(dtype, tol, hdim, mc):
     hq = mx.array(rng.standard_normal((m, n, 2 * hdim)).astype(np.float32) * 0.4).astype(dtype)
     ca = mx.array(rng.standard_normal((m, n)).astype(np.float32) * 0.5)
     cb = mx.array(rng.standard_normal((m, n)).astype(np.float32) * 0.5)
-    ids = mx.array(rng.integers(0, t1, size=(n,), dtype=np.int32))
+    ids_np = rng.integers(0, t1, size=(n,), dtype=np.int32)
+    ids_np[0] = -1  # Exercise negative index normalization in-kernel.
+    ids = mx.array(ids_np)
     inv_scale = 1.0 / 64.0 if dtype == mx.float16 else 1.0
 
     out_m = hp.factored_swiglu_gather(a, b, c, hq, ca, cb, ids, inv_scale=inv_scale, out_dtype=dtype, fallback=False)
@@ -1144,3 +1170,27 @@ def test_weighted_rigid_align_metal_parity(dtype, tol, n_atoms, shared_weights):
     np.testing.assert_allclose(
         np.asarray(out_m.astype(mx.float32)), np.asarray(out_r.astype(mx.float32)), atol=tol, rtol=tol
     )
+
+
+def test_weighted_rigid_align_mlx_transforms_and_mixed_dtype():
+    if not hp.available():
+        pytest.skip("Metal GPU unavailable")
+    rng = np.random.default_rng(733)
+    src_f32 = mx.array(rng.standard_normal((3, 24, 3)).astype(np.float32) * 2.0)
+    dst_f32 = mx.array(rng.standard_normal((3, 24, 3)).astype(np.float32) * 2.0)
+    w = mx.array(np.ones((3, 24), dtype=np.float32))
+
+    # Mixed-dtype (float16 src, float32 dst) promotes to float32 rather than downcasting dst.
+    out_mix_m = hp.weighted_rigid_align(src_f32.astype(mx.float16), dst_f32, w, min_weight=1e-8, fallback=False)
+    out_mix_r = hp.weighted_rigid_align(src_f32.astype(mx.float16), dst_f32, w, min_weight=1e-8, fallback=True)
+    mx.eval(out_mix_m, out_mix_r)
+    assert out_mix_m.dtype == mx.float16
+    np.testing.assert_allclose(
+        np.asarray(out_mix_m.astype(mx.float32)), np.asarray(out_mix_r.astype(mx.float32)), atol=1e-2, rtol=1e-2
+    )
+
+    # Pure MLX vmap falls back cleanly via with_transforms.
+    out_v = mx.vmap(lambda s, d, wi: hp.weighted_rigid_align(s, d, wi, min_weight=1e-8))(src_f32, dst_f32, w)
+    out_d = hp.weighted_rigid_align(src_f32, dst_f32, w, min_weight=1e-8, fallback=True)
+    mx.eval(out_v, out_d)
+    np.testing.assert_allclose(np.asarray(out_v), np.asarray(out_d), atol=5e-5, rtol=5e-5)

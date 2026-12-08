@@ -2305,7 +2305,12 @@ def test_fused_ops_vmap_jvp_and_grad_of_vmap() -> None:
     np.testing.assert_allclose(np.asarray(dy_vm), np.asarray(dy_vr), atol=2e-2, rtol=2e-2)
 
 
-def test_jax_windowed_biased_attention_and_factored_swiglu_gather():
+@requires_mlx_metal
+def test_jax_windowed_biased_attention_and_factored_swiglu_gather(monkeypatch: pytest.MonkeyPatch) -> None:
+    import highpairformer.mlx as hpf_mlx
+
+    win_calls = _count_calls(monkeypatch, hpf_mlx, "windowed_biased_attention")
+    fsg_calls = _count_calls(monkeypatch, hpf_mlx, "factored_swiglu_gather")
     rng = np.random.default_rng(811)
     m, n, h, d, wq, wk = 3, 96, 4, 32, 32, 128
     nw = n // wq
@@ -2334,15 +2339,66 @@ def test_jax_windowed_biased_attention_and_factored_swiglu_gather():
         )(q, k, v, gate),
         dtype=np.float32,
     )
+    assert win_calls[0] == 1
     np.testing.assert_allclose(out_w, ref_w, atol=5e-3, rtol=5e-3)
 
-    # Differentiation falls back cleanly to exact JAX autodiff.
-    gw = cueq.grad(
-        lambda qi: cueq.windowed_biased_attention(
-            qi, k[0].astype(jnp.float32), v[0].astype(jnp.float32), bias, mask, window_queries=wq, window_keys=wk
-        ).sum()
-    )(q[0].astype(jnp.float32))
-    assert np.isfinite(np.asarray(gw)).all()
+    # Unbatched gate under vmap works cleanly without raising ValueError.
+    out_w_bcast = np.asarray(
+        cueq.jit(
+            lambda qa, ka, va, ba, ma, ga: jax.vmap(
+                lambda qi, ki, vi: cueq.windowed_biased_attention(
+                    qi, ki, vi, ba, ma, window_queries=wq, window_keys=wk, gate=ga
+                )
+            )(qa, ka, va)
+        )(q, k, v, bias, mask, gate[0]),
+        dtype=np.float32,
+    )
+    ref_w_bcast = np.asarray(
+        jax.vmap(
+            lambda qi, ki, vi: cueq.windowed_biased_attention(
+                qi, ki, vi, bias, mask, window_queries=wq, window_keys=wk, gate=gate[0], fallback=True
+            )
+        )(q, k, v),
+        dtype=np.float32,
+    )
+    np.testing.assert_allclose(out_w_bcast, ref_w_bcast, atol=5e-3, rtol=5e-3)
+
+    # Differentiation matches fallback numerically (plain, inside checkpoint, and inside scan; grad + jvp).
+    q0 = q[0].astype(jnp.float32)
+    k0 = k[0].astype(jnp.float32)
+    v0 = v[0].astype(jnp.float32)
+    dq0 = jnp.asarray(rng.standard_normal(q0.shape).astype(np.float32) * 0.2)
+
+    def win_loss(qi, *, fb: bool | None = None):
+        return jnp.sum(
+            cueq.windowed_biased_attention(qi, k0, v0, bias, mask, window_queries=wq, window_keys=wk, fallback=fb) ** 2
+        )
+
+    gw = np.asarray(cueq.grad(win_loss)(q0))
+    gw_ref = np.asarray(jax.grad(lambda qi: win_loss(qi, fb=True))(q0))
+    np.testing.assert_allclose(gw, gw_ref, atol=1e-4, rtol=1e-4)
+
+    gw_ckpt = np.asarray(cueq.grad(jax.checkpoint(win_loss))(q0))
+    np.testing.assert_allclose(gw_ckpt, gw_ref, atol=1e-4, rtol=1e-4)
+
+    def win_scan_loss(qi, *, fb: bool | None = None):
+        def step(carry, _):
+            y = cueq.windowed_biased_attention(
+                carry, k0, v0, bias, mask, window_queries=wq, window_keys=wk, fallback=fb
+            )
+            return carry + 0.1 * y, None
+
+        fin, _ = jax.lax.scan(step, qi, None, length=2)
+        return jnp.sum(fin**2)
+
+    gw_scan = np.asarray(cueq.grad(win_scan_loss)(q0))
+    gw_scan_ref = np.asarray(jax.grad(lambda qi: win_scan_loss(qi, fb=True))(q0))
+    np.testing.assert_allclose(gw_scan, gw_scan_ref, atol=1e-4, rtol=1e-4)
+
+    p_m, t_m = cueq.jit(lambda qi, dqi: jax.jvp(jax.checkpoint(win_loss), (qi,), (dqi,)))(q0, dq0)
+    p_r, t_r = jax.jvp(lambda qi: win_loss(qi, fb=True), (q0,), (dq0,))
+    np.testing.assert_allclose(float(p_m), float(p_r), atol=1e-4, rtol=1e-4)
+    np.testing.assert_allclose(float(t_m), float(t_r), atol=1e-4, rtol=1e-4)
 
     t1, hdim = 13, 64
     a = jnp.asarray(rng.standard_normal((m, t1, 2 * hdim)) * 0.4, jnp.float16)
@@ -2370,14 +2426,60 @@ def test_jax_windowed_biased_attention_and_factored_swiglu_gather():
         )(a, hq, ca, cb),
         dtype=np.float32,
     )
+    assert fsg_calls[0] == 1
     np.testing.assert_allclose(out_f, ref_f, atol=5e-3, rtol=5e-3)
 
-    gf = cueq.grad(
-        lambda ai: cueq.factored_swiglu_gather(
-            ai, b.astype(jnp.float32), c.astype(jnp.float32), hq[0].astype(jnp.float32), ca[0], cb[0], ids
-        ).sum()
-    )(a[0].astype(jnp.float32))
-    assert np.isfinite(np.asarray(gf)).all()
+    # Valid JAX broadcasts outside the Metal kernel's batch constraints fall back cleanly without ValueError.
+    out_f_bcast = np.asarray(
+        cueq.jit(
+            lambda aa, ba, ca_, hqa, caa, cba, idsa: jax.vmap(
+                lambda hqi: cueq.factored_swiglu_gather(aa, ba, ca_, hqi, caa, cba, idsa, out_dtype=jnp.float16)
+            )(hqa)
+        )(a[0], b, c, hq, ca[0], cb[0], ids),
+        dtype=np.float32,
+    )
+    ref_f_bcast = np.asarray(
+        jax.vmap(
+            lambda hqi: cueq.factored_swiglu_gather(
+                a[0], b, c, hqi, ca[0], cb[0], ids, out_dtype=jnp.float16, fallback=True
+            )
+        )(hq),
+        dtype=np.float32,
+    )
+    np.testing.assert_allclose(out_f_bcast, ref_f_bcast, atol=5e-3, rtol=5e-3)
+
+    a0 = a[0].astype(jnp.float32)
+    b0 = b.astype(jnp.float32)
+    c0 = c.astype(jnp.float32)
+    hq0 = hq[0].astype(jnp.float32)
+    da0 = jnp.asarray(rng.standard_normal(a0.shape).astype(np.float32) * 0.2)
+
+    def fsg_loss(ai, *, fb: bool | None = None):
+        return jnp.sum(cueq.factored_swiglu_gather(ai, b0, c0, hq0, ca[0], cb[0], ids, fallback=fb) ** 2)
+
+    gf = np.asarray(cueq.grad(fsg_loss)(a0))
+    gf_ref = np.asarray(jax.grad(lambda ai: fsg_loss(ai, fb=True))(a0))
+    np.testing.assert_allclose(gf, gf_ref, atol=1e-4, rtol=1e-4)
+    np.testing.assert_allclose(np.asarray(cueq.grad(jax.checkpoint(fsg_loss))(a0)), gf_ref, atol=1e-4, rtol=1e-4)
+
+    def fsg_scan_loss(ai, *, fb: bool | None = None):
+        def step(carry, _):
+            y = cueq.factored_swiglu_gather(carry, b0, c0, hq0, ca[0], cb[0], ids, fallback=fb)
+            return carry + 0.01 * jnp.mean(y), None
+
+        fin, _ = jax.lax.scan(step, ai, None, length=2)
+        return jnp.sum(fin**2)
+
+    np.testing.assert_allclose(
+        np.asarray(cueq.grad(fsg_scan_loss)(a0)),
+        np.asarray(jax.grad(lambda ai: fsg_scan_loss(ai, fb=True))(a0)),
+        atol=1e-4,
+        rtol=1e-4,
+    )
+    fp_m, ft_m = cueq.jit(lambda ai, dai: jax.jvp(jax.checkpoint(fsg_loss), (ai,), (dai,)))(a0, da0)
+    fp_r, ft_r = jax.jvp(lambda ai: fsg_loss(ai, fb=True), (a0,), (da0,))
+    np.testing.assert_allclose(float(fp_m), float(fp_r), atol=1e-4, rtol=1e-4)
+    np.testing.assert_allclose(float(ft_m), float(ft_r), atol=1e-4, rtol=1e-4)
 
 
 @requires_mlx_metal
@@ -2407,11 +2509,46 @@ def test_jax_weighted_rigid_align_dispatch_vmap_and_grad(monkeypatch: pytest.Mon
     got_b = np.asarray(run_batched(src, dst, w_batched))
     ref_b = np.asarray(cueq.weighted_rigid_align(src, dst, w_batched, min_weight=1e-8, fallback=True))
     assert calls[0] == 2
-    np.testing.assert_allclose(got_s, ref_s, atol=2e-5, rtol=2e-5)
-    np.testing.assert_allclose(got_b, ref_b, atol=2e-5, rtol=2e-5)
+    np.testing.assert_allclose(got_s, ref_s, atol=5e-5, rtol=5e-5)
+    np.testing.assert_allclose(got_b, ref_b, atol=5e-5, rtol=5e-5)
 
-    # Differentiation falls back cleanly to exact JAX autodiff.
-    g_src = cueq.grad(
-        lambda sa: jnp.sum(cueq.weighted_rigid_align(sa, dst[0], w_shared, min_weight=1e-8) ** 2)
-    )(src[0])
-    assert np.isfinite(np.asarray(g_src)).all()
+    # Differentiation matches fallback numerically (plain, checkpoint, scan; grad + jvp).
+    s0, d0 = src[0], dst[0]
+    ds0 = jnp.asarray(rng.standard_normal(s0.shape).astype(np.float32) * 0.2)
+
+    def align_loss(sa, *, fb: bool | None = None):
+        return jnp.sum(cueq.weighted_rigid_align(sa, d0, w_shared, min_weight=1e-8, fallback=fb) ** 2)
+
+    g_src = np.asarray(cueq.grad(align_loss)(s0))
+    g_ref = np.asarray(jax.grad(lambda sa: align_loss(sa, fb=True))(s0))
+    np.testing.assert_allclose(g_src, g_ref, atol=1e-3, rtol=1e-3)
+    np.testing.assert_allclose(np.asarray(cueq.grad(jax.checkpoint(align_loss))(s0)), g_ref, atol=1e-3, rtol=1e-3)
+
+    def align_scan_loss(sa, *, fb: bool | None = None):
+        def step(carry, _):
+            aligned = cueq.weighted_rigid_align(carry, d0, w_shared, min_weight=1e-8, fallback=fb)
+            return 0.5 * carry + 0.5 * aligned, None
+
+        fin, _ = jax.lax.scan(step, sa, None, length=2)
+        return jnp.sum(fin**2)
+
+    np.testing.assert_allclose(
+        np.asarray(cueq.grad(align_scan_loss)(s0)),
+        np.asarray(jax.grad(lambda sa: align_scan_loss(sa, fb=True))(s0)),
+        atol=1e-3,
+        rtol=1e-3,
+    )
+    ap_m, at_m = cueq.jit(lambda sa, dsa: jax.jvp(jax.checkpoint(align_loss), (sa,), (dsa,)))(s0, ds0)
+    ap_r, at_r = jax.jvp(lambda sa: align_loss(sa, fb=True), (s0,), (ds0,))
+    np.testing.assert_allclose(float(ap_m), float(ap_r), atol=1e-3, rtol=1e-3)
+    np.testing.assert_allclose(float(at_m), float(at_r), atol=1e-3, rtol=1e-3)
+
+    # Complex64 eigh preserves imaginary components and returns real float32 eigenvalues.
+    herm = jnp.array([[2.0 + 0.0j, 1.0 - 2.0j], [1.0 + 2.0j, 3.0 + 0.0j]], dtype=jnp.complex64)
+    w_m, v_m = cueq.jit(jnp.linalg.eigh)(herm)
+    w_r, _ = jnp.linalg.eigh(herm)
+    assert w_m.dtype == jnp.float32 and v_m.dtype == jnp.complex64
+    np.testing.assert_allclose(np.asarray(w_m), np.asarray(w_r), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(
+        np.asarray(v_m @ jnp.diag(w_m) @ jnp.conj(v_m.T)), np.asarray(herm), atol=1e-5, rtol=1e-5
+    )

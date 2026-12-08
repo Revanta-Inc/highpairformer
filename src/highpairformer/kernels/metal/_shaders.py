@@ -4096,9 +4096,12 @@ FACTORED_SWIGLU_GATHER = """
     const float sc = inv_scale[0];
 
     const uint mn = thread_position_in_grid.y;
+    if (mn >= uint(hq_shape[0]) * n_atoms) return;
     const uint m = mn / n_atoms;
     const uint n = mn % n_atoms;
-    const uint t = uint(ids[n]);
+    int ti = int(ids[n]);
+    if (ti < 0) ti += int(t1);
+    const uint t = uint(clamp(ti, 0, int(t1) - 1));
     const uint mc = (mc_size == 1u) ? 0u : m;
     const float ca_v = float(ca[mn]);
     const float cb_v = float(cb[mn]);

@@ -7,7 +7,7 @@ from math import prod
 import mlx.core as mx
 
 from highpairformer.kernels.metal._shaders import WEIGHTED_RIGID_ALIGN
-from highpairformer.mlx._metal import metal_kernel, use_metal
+from highpairformer.mlx._metal import metal_kernel, use_metal, with_transforms
 
 
 @cache
@@ -24,7 +24,7 @@ def _weighted_rigid_align_reference(
     src: mx.array,
     dst: mx.array,
     weights: mx.array,
-    min_weight: float,
+    min_weight: mx.array,
 ) -> mx.array:
     out_dtype = src.dtype
     s = src.astype(mx.float32)
@@ -78,6 +78,24 @@ def _weighted_rigid_align_reference(
     return (s0 @ mx.swapaxes(rot, -1, -2) + dc).astype(out_dtype)
 
 
+@cache
+def _weighted_rigid_align_op() -> Callable:
+    kernel = _weighted_rigid_align_kernel()
+
+    def metal(src: mx.array, dst: mx.array, weights: mx.array, min_weight: mx.array) -> mx.array:
+        b_total = src.shape[0]
+        return kernel(
+            inputs=[src, dst, weights, min_weight],
+            template=[("T", src.dtype)],
+            grid=(128, b_total, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[src.shape],
+            output_dtypes=[src.dtype],
+        )[0]
+
+    return with_transforms(metal, _weighted_rigid_align_reference)
+
+
 def weighted_rigid_align(
     src: mx.array,
     dst: mx.array,
@@ -91,9 +109,10 @@ def weighted_rigid_align(
         raise ValueError("src and dst must have matching [..., N, 3] shapes")
     batch = src.shape[:-2]
     n_atoms = src.shape[-2]
-    if weights.shape[-1] != n_atoms or weights.ndim > len(batch) + 1:
+    if weights.ndim < 1 or weights.shape[-1] != n_atoms or weights.ndim > len(batch) + 1:
         raise ValueError(f"weights shape {weights.shape} cannot broadcast to {(*batch, n_atoms)}")
 
+    out_dtype = src.dtype
     b_total = prod(batch) if batch else 1
     w_prefix = weights.shape[:-1]
     if all(d == 1 for d in w_prefix):
@@ -101,23 +120,18 @@ def weighted_rigid_align(
     else:
         w2 = mx.contiguous(mx.broadcast_to(weights.astype(mx.float32), (*batch, n_atoms)).reshape(b_total, n_atoms))
 
-    src3 = mx.contiguous(src.reshape(b_total, n_atoms, 3))
-    dst3 = mx.contiguous(dst.astype(src.dtype).reshape(b_total, n_atoms, 3))
+    # Avoid downcasting higher-precision dst when src/dst dtypes differ.
+    in_dtype = out_dtype if dst.dtype == out_dtype else mx.float32
+    src3 = mx.contiguous(src.astype(in_dtype).reshape(b_total, n_atoms, 3))
+    dst3 = mx.contiguous(dst.astype(in_dtype).reshape(b_total, n_atoms, 3))
+    mw = mx.array([float(min_weight)], dtype=mx.float32)
 
     reason = None
-    if src.dtype not in (mx.float32, mx.float16, mx.bfloat16) or not src.size:
+    if in_dtype not in (mx.float32, mx.float16, mx.bfloat16) or not src.size:
         reason = "Metal weighted_rigid_align requires nonempty float32/float16/bfloat16 inputs"
 
     if use_metal(fallback, reason):
-        mw = mx.array([float(min_weight)], dtype=mx.float32)
-        out = _weighted_rigid_align_kernel()(
-            inputs=[src3, dst3, w2, mw],
-            template=[("T", src.dtype)],
-            grid=(128, b_total, 1),
-            threadgroup=(128, 1, 1),
-            output_shapes=[src3.shape],
-            output_dtypes=[src.dtype],
-        )[0]
+        out = _weighted_rigid_align_op()(src3, dst3, w2, mw)
     else:
-        out = _weighted_rigid_align_reference(src3, dst3, w2, float(min_weight))
-    return out.reshape(src.shape)
+        out = _weighted_rigid_align_reference(src3, dst3, w2, mw)
+    return out.astype(out_dtype).reshape(src.shape)
