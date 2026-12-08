@@ -1350,7 +1350,7 @@ def test_has_ad_tracer_detects_forward_and_reverse_mode() -> None:
         )(z)
     assert collect_hpf_jits(tm_jvp_closed.jaxpr) == []
     tm_vg_names = collect_hpf_jits(tm_vg_closed.jaxpr)
-    assert any(n.startswith("hpf_mlx_trimul_outgoing_") for n in tm_vg_names)
+    assert any(n.startswith("hpf_mlx_trimul_fwd_outgoing_") for n in tm_vg_names)
     assert any(n.startswith("hpf_mlx_trimul_bwd_outgoing_") for n in tm_vg_names)
 
     # Plain _named_jit ops without custom_vjp still inline under reverse-mode AD.
@@ -1821,10 +1821,9 @@ def test_tanh_one_minus_square_and_extra_unary_grads(dtype: jnp.dtype, tol: floa
 def test_trimul_custom_vjp_dispatch_and_parity(
     monkeypatch: pytest.MonkeyPatch, dtype: jnp.dtype, tol: float, direction: str, masked: bool
 ) -> None:
-    import highpairformer.mlx as hpf_mlx
     from highpairformer.mlx import trimul as trimul_mod
 
-    fwd_calls = _count_calls(monkeypatch, hpf_mlx, "triangle_multiplicative_update")
+    fwd_calls = _count_calls(monkeypatch, trimul_mod, "_trimul_metal_forward_with_states")
     bwd_calls = _count_calls(monkeypatch, trimul_mod, "_trimul_metal_backward")
 
     rng = np.random.default_rng(701 + int(masked))
@@ -1938,7 +1937,8 @@ def test_checkpoint_inside_scan_dispatches_metal_for_full_pairformer_block(
     from highpairformer.mlx import triattn as triattn_mod
     from highpairformer.mlx import trimul as trimul_mod
 
-    tm_fwd = _count_calls(monkeypatch, hpf_mlx, "triangle_multiplicative_update")
+    tm_out = _count_calls(monkeypatch, hpf_mlx, "triangle_multiplicative_update")
+    tm_fwd = _count_calls(monkeypatch, trimul_mod, "_trimul_metal_forward_with_states")
     tm_bwd = _count_calls(monkeypatch, trimul_mod, "_trimul_metal_backward")
     ta_out = _count_calls(monkeypatch, triattn_mod, "_triangle_attention_output_only")
     ta_fwd = _count_calls(monkeypatch, hpf_mlx, "triangle_attention")
@@ -2002,7 +2002,7 @@ def test_checkpoint_inside_scan_dispatches_metal_for_full_pairformer_block(
     val_m, grads_m = cueq.value_and_grad(loss, argnums=argnums)(
         z0, nws, nbs, wp_ins, wg_ins, wp_outs, wg_outs, w12s, w3s, bias, pair_mask, attn_mask
     )
-    assert tm_fwd[0] == 2 * layers and tm_bwd[0] == layers
+    assert tm_out[0] == layers and tm_fwd[0] == layers and tm_bwd[0] == layers
     assert ta_out[0] == layers and ta_fwd[0] == layers and ta_bwd[0] == layers
     assert sw_fwd[0] == layers and sw_bwd[0] == layers
     val_r, grads_r = jax.value_and_grad(

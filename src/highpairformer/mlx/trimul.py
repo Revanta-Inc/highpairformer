@@ -11,11 +11,10 @@ from highpairformer.kernels.metal._shaders import (
     LN_CHFIRST_HALF,
     TRIMUL_BMM_FP16_TO_FP32,
     TRIMUL_GATED_PROJECTION,
-    TRIMUL_IN_GATE_UNPACK_BWD,
+    TRIMUL_IN_GATE_BWD_FROM_AB,
     TRIMUL_IN_PACK_FP16,
-    TRIMUL_OUT_GATE_BWD,
+    TRIMUL_OUT_GATE_BWD_FROM_OUT,
     TRIMUL_OUT_GATE_FP16,
-    TRIMUL_PG_PACK,
 )
 from highpairformer.mlx import _metal
 from highpairformer.mlx._metal import SIMD_HEADER, metal_kernel, use_metal, with_transforms
@@ -117,32 +116,22 @@ def _ln_chfirst_bwd_kernel() -> Callable:
 
 
 @cache
-def _trimul_pg_pack_kernel() -> Callable:
+def _trimul_out_gate_bwd_from_out_kernel() -> Callable:
     return metal_kernel(
-        name="hpf_trimul_pg_pack",
-        input_names=["pg_in", "mask"],
-        output_names=["packed"],
-        source=TRIMUL_PG_PACK,
-    )
-
-
-@cache
-def _trimul_out_gate_bwd_kernel() -> Callable:
-    return metal_kernel(
-        name="hpf_trimul_out_gate_bwd",
-        input_names=["p_out", "g_out", "dout"],
+        name="hpf_trimul_out_gate_bwd_from_out",
+        input_names=["out_no_res", "g_out", "dout"],
         output_names=["dp_out", "dg_out"],
-        source=TRIMUL_OUT_GATE_BWD,
+        source=TRIMUL_OUT_GATE_BWD_FROM_OUT,
     )
 
 
 @cache
-def _trimul_in_gate_unpack_bwd_kernel() -> Callable:
+def _trimul_in_gate_bwd_from_ab_kernel() -> Callable:
     return metal_kernel(
-        name="hpf_trimul_in_gate_unpack_bwd",
-        input_names=["da", "db", "pg_in", "mask"],
+        name="hpf_trimul_in_gate_bwd_from_ab",
+        input_names=["da", "db", "packed", "g_in", "mask"],
         output_names=["dpg_in"],
-        source=TRIMUL_IN_GATE_UNPACK_BWD,
+        source=TRIMUL_IN_GATE_BWD_FROM_AB,
     )
 
 
@@ -252,13 +241,121 @@ def _ln_chfirst_bwd(
     groups = min(256, max(1, (rows + p_tile - 1) // p_tile))
     dmixed, dnw_p, dnb_p = _ln_chfirst_bwd_kernel()(
         inputs=[mixed_c_rows, mean, rstd, weight, dmn],
-        template=[("T", dmn.dtype), ("OutT", out_dtype), ("C", c)],
+        template=[("InT", mixed_c_rows.dtype), ("T", dmn.dtype), ("OutT", out_dtype), ("C", c)],
         grid=(128, groups, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(c, rows), (groups, c), (groups, c)],
         output_dtypes=[out_dtype, mx.float32, mx.float32],
     )
     return dmixed, mx.sum(dnw_p, axis=0), mx.sum(dnb_p, axis=0)
+
+
+def _trimul_pack_inputs(
+    xn: mx.array,
+    wp_in: mx.array,
+    wg_in: mx.array,
+    mask_t: mx.array,
+    n: int,
+    c: int,
+    dt: mx.Dtype,
+    *,
+    has_mask: bool,
+) -> mx.array:
+    rows = n * n
+    caps = _metal.gpu_capabilities()
+    if dt in (mx.float16, mx.bfloat16) and c % 32 == 0 and c <= 512 and (dt == mx.float16 or caps.dynamic_caching):
+        return _trimul_in_pack_fp16_kernel()(
+            inputs=[xn, wp_in, wg_in, mask_t],
+            template=[("T", dt), ("NativeTile", True), ("K_DIM", c), ("HasMask", has_mask)],
+            grid=(128 * ((rows + 63) // 64), (2 * c) // 32, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(2 * c, n, n)],
+            output_dtypes=[dt],
+        )[0]
+    if dt in (mx.bfloat16, mx.float32) and c in (64, 128, 256) and n >= 32 and caps.static_registers:
+        mask_f = mask_t.reshape(1, rows).astype(mx.float32) if has_mask else mx.array([1.0], mx.float32)
+        return _project_pack(dt, has_mask)(
+            xn.reshape(1, rows, c), wp_in.astype(mx.float32), wg_in.astype(mx.float32), mask_f
+        ).reshape(2 * c, n, n)
+    if dt == mx.bfloat16 and c % 32 == 0 and c <= 512:
+        return _trimul_in_pack_fp16_kernel()(
+            inputs=[xn, wp_in, wg_in, mask_t],
+            template=[("T", dt), ("NativeTile", False), ("K_DIM", c), ("HasMask", has_mask)],
+            grid=(128 * ((rows + 63) // 64), (2 * c) // 32, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(2 * c, n, n)],
+            output_dtypes=[dt],
+        )[0]
+    p_in = xn @ wp_in.T
+    g_in = xn @ wg_in.T
+    ab = (p_in.astype(mx.float32) * mx.sigmoid(g_in.astype(mx.float32))).astype(dt)
+    if has_mask:
+        ab = ab * mask_t[:, None]
+    return ab.T.reshape(2 * c, n, n)
+
+
+def _trimul_metal_forward_with_states(
+    x: mx.array,
+    mask: mx.array | None,
+    nw_in: mx.array,
+    nb_in: mx.array,
+    wp_in: mx.array,
+    wg_in: mx.array,
+    nw_out: mx.array,
+    nb_out: mx.array,
+    wp_out: mx.array,
+    wg_out: mx.array,
+    eps: float | mx.array,
+    *,
+    outgoing: bool,
+    residual: bool = False,
+) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, mx.array]:
+    """Fused Metal TriMul forward returning ``out`` plus saved states for zero-recompute backward."""
+    n, _, c = x.shape
+    rows = n * n
+    dt = x.dtype
+    mixed_dt = mx.float32 if dt == mx.float16 else dt
+    if rows == 0:
+        return (
+            mx.zeros_like(x),
+            mx.zeros((0, c), dt),
+            mx.zeros((0,), mx.float32),
+            mx.zeros((0,), mx.float32),
+            mx.zeros((2 * c, 0, 0), dt),
+            mx.zeros((c, 0, 0), mixed_dt),
+            mx.zeros((0, c), dt),
+            mx.zeros((0,), mx.float32),
+            mx.zeros((0,), mx.float32),
+            mx.zeros((0, c), dt),
+        )
+    eps_arr = eps.reshape(1).astype(mx.float32) if isinstance(eps, mx.array) else mx.array([float(eps)], mx.float32)
+    x2d = x.reshape(rows, c)
+    nw_in_f, nb_in_f = nw_in.reshape(c).astype(mx.float32), nb_in.reshape(c).astype(mx.float32)
+    nw_out_f, nb_out_f = nw_out.reshape(c).astype(mx.float32), nb_out.reshape(c).astype(mx.float32)
+    wp_in_t, wg_in_t = wp_in.astype(dt), wg_in.astype(dt)
+    wp_out_t, wg_out_t = wp_out.astype(dt), wg_out.astype(dt)
+    has_mask = mask is not None
+    mask_t = mask.reshape(rows).astype(dt) if mask is not None else mx.zeros((1,), dtype=dt)
+
+    xn, mean_in, rstd_in = ln_fwd_stats(x2d, nw_in_f, nb_in_f, eps_arr, out_dtype=dt)
+    packed = _trimul_pack_inputs(xn, wp_in_t, wg_in_t, mask_t, n, c, dt, has_mask=has_mask)
+    if dt == mx.float16:
+        mixed = _trimul_bmm_fp16_to_fp32_kernel()(
+            inputs=[packed],
+            template=[("T", dt), ("OutT", mx.float32), ("Outgoing", outgoing)],
+            grid=(128 * ((n + 63) // 64), (n + 63) // 64, c),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(c, n, n)],
+            output_dtypes=[mx.float32],
+        )[0]
+    else:
+        a, b = mx.split(packed, 2, axis=0)
+        mixed = (a @ b.swapaxes(-1, -2)) if outgoing else (a.swapaxes(-1, -2) @ b)
+    mn, mean_out, rstd_out = _ln_chfirst_fwd_stats(mixed.reshape(c, rows), nw_out_f, nb_out_f, eps_arr, dt)
+    p_out = mn @ wp_out_t.T
+    g_out = xn @ wg_out_t.T
+    out = _steel_out_gate_res(p_out, g_out, x) if residual else _steel_out_gate(p_out, g_out).reshape(n, n, c)
+    return out, xn, mean_in, rstd_in, packed, mixed, mn, mean_out, rstd_out, g_out
 
 
 def _trimul_metal_backward(
@@ -277,6 +374,9 @@ def _trimul_metal_backward(
     *,
     outgoing: bool,
     residual: bool,
+    out_no_res: mx.array | None = None,
+    saved: tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, mx.array]
+    | None = None,
 ) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, mx.array]:
     """Fused Metal triangle multiplicative update backward over ``[N, N, C]`` (``0 < C <= 512``)."""
     n, _, c = x.shape
@@ -302,51 +402,41 @@ def _trimul_metal_backward(
     wp_in_t, wg_in_t = wp_in.astype(dt), wg_in.astype(dt)
     wp_out_t, wg_out_t = wp_out.astype(dt), wg_out.astype(dt)
     has_mask = mask is not None
-    dummy = mx.zeros((1,), dtype=dt)
-    mask_t = mask.reshape(rows).astype(dt) if mask is not None else dummy
+    mask_t = mask.reshape(rows).astype(dt) if mask is not None else mx.zeros((1,), dtype=dt)
 
-    # 1. Recompute forward states without saving [M, 2C] or [C, N, N] across layers.
-    xn, mean_in, rstd_in = ln_fwd_stats(x2d, nw_in_f, nb_in_f, eps_arr, out_dtype=dt)
-    w_in = mx.concatenate([wp_in_t, wg_in_t], axis=0)
-    pg_in = xn @ w_in.T
-    if c % 16 == 0:
-        packed = _trimul_pg_pack_kernel()(
-            inputs=[pg_in, mask_t],
-            template=[("T", dt), ("HasMask", has_mask)],
-            grid=(128 * ((rows + 31) // 32), (2 * c) // 32, 1),
-            threadgroup=(128, 1, 1),
-            output_shapes=[(2 * c, n, n)],
-            output_dtypes=[dt],
-        )[0]
+    # 1. Consume saved forward states when provided; otherwise recompute without [M, 4C] pg_in.
+    if saved is not None:
+        xn, mean_in, rstd_in, packed, mixed, mn, mean_out, rstd_out, g_out = saved
+        a, b = mx.split(packed, 2, axis=0)
     else:
-        p_in_s, g_in_s = mx.split(pg_in, 2, axis=-1)
-        ab_s = (p_in_s.astype(mx.float32) * mx.sigmoid(g_in_s.astype(mx.float32))).astype(dt)
-        if has_mask:
-            ab_s = ab_s * mask_t[:, None]
-        packed = ab_s.T.reshape(2 * c, n, n)
+        xn, mean_in, rstd_in = ln_fwd_stats(x2d, nw_in_f, nb_in_f, eps_arr, out_dtype=dt)
+        packed = _trimul_pack_inputs(xn, wp_in_t, wg_in_t, mask_t, n, c, dt, has_mask=has_mask)
+        a, b = mx.split(packed, 2, axis=0)
+        if dt == mx.float16:
+            mixed = _trimul_bmm_fp16_to_fp32_kernel()(
+                inputs=[packed],
+                template=[("T", dt), ("OutT", mx.float32), ("Outgoing", outgoing)],
+                grid=(128 * ((n + 63) // 64), (n + 63) // 64, c),
+                threadgroup=(128, 1, 1),
+                output_shapes=[(c, n, n)],
+                output_dtypes=[mx.float32],
+            )[0]
+        else:
+            mixed = (a @ b.swapaxes(-1, -2)) if outgoing else (a.swapaxes(-1, -2) @ b)
+        mn, mean_out, rstd_out = _ln_chfirst_fwd_stats(mixed.reshape(c, rows), nw_out_f, nb_out_f, eps_arr, dt)
+        g_out = xn @ wg_out_t.T
 
-    a, b = mx.split(packed, 2, axis=0)
-    if dt == mx.float16:
-        mixed = _trimul_bmm_fp16_to_fp32_kernel()(
-            inputs=[packed],
-            template=[("T", dt), ("OutT", mx.float32), ("Outgoing", outgoing)],
-            grid=(128 * ((n + 63) // 64), (n + 63) // 64, c),
-            threadgroup=(128, 1, 1),
-            output_shapes=[(c, n, n)],
-            output_dtypes=[mx.float32],
-        )[0]
-    else:
-        mixed = (a @ b.swapaxes(-1, -2)) if outgoing else (a.swapaxes(-1, -2) @ b)
-    mn, mean_out, rstd_out = _ln_chfirst_fwd_stats(mixed.reshape(c, rows), nw_out_f, nb_out_f, eps_arr, dt)
-
-    # 2. Output projection + gate backward.
-    p_out = mn @ wp_out_t.T
-    g_out = xn @ wg_out_t.T
+    # 2. Output projection + gate backward (uses out_no_res = p_out * sigmoid(g_out), skipping p_out).
+    out_nr2d = (
+        out_no_res.reshape(rows, c).astype(dt)
+        if out_no_res is not None
+        else _steel_out_gate(mn @ wp_out_t.T, g_out).reshape(rows, c).astype(dt)
+    )
     nvec = (rows * c + 3) // 4
     gx = min(nvec, 65536)
     gy = (nvec + 65535) // 65536
-    dp_out, dg_out = _trimul_out_gate_bwd_kernel()(
-        inputs=[p_out, g_out, dout2d],
+    dp_out, dg_out = _trimul_out_gate_bwd_from_out_kernel()(
+        inputs=[out_nr2d, g_out.reshape(rows, c).astype(dt), dout2d],
         template=[("T", dt)],
         grid=(gx, gy, 1),
         threadgroup=(min(gx, 256), 1, 1),
@@ -370,10 +460,11 @@ def _trimul_metal_backward(
         da = b @ dm.swapaxes(-1, -2)
         db = a @ dm
 
-    # 5. Input gate + unpack backward -> single concatenated dpg_in [rows, 4C].
+    # 5. Input gate + unpack backward using packed = p_in * sigmoid(g_in) * mask (only g_in, no p_in).
+    g_in = xn @ wg_in_t.T
     if c % 16 == 0:
-        dpg_in = _trimul_in_gate_unpack_bwd_kernel()(
-            inputs=[da.reshape(c, rows), db.reshape(c, rows), pg_in, mask_t],
+        dpg_in = _trimul_in_gate_bwd_from_ab_kernel()(
+            inputs=[da.reshape(c, rows), db.reshape(c, rows), packed.reshape(2 * c, rows), g_in, mask_t],
             template=[("T", dt), ("HasMask", has_mask)],
             grid=(128 * ((rows + 31) // 32), (2 * c) // 32, 1),
             threadgroup=(128, 1, 1),
@@ -382,17 +473,17 @@ def _trimul_metal_backward(
         )[0]
     else:
         dab = mx.concatenate([da.reshape(c, rows), db.reshape(c, rows)], axis=0).T
-        if has_mask:
-            dab = dab * mask_t[:, None]
-        p_in_s, g_in_s = mx.split(pg_in, 2, axis=-1)
-        s = mx.sigmoid(g_in_s.astype(mx.float32))
+        ab = packed.reshape(2 * c, rows).T
+        s = mx.sigmoid(g_in.astype(mx.float32))
         dab_f = dab.astype(mx.float32)
-        dp_in_s = (dab_f * s).astype(dt)
-        dg_in_s = (dab_f * p_in_s.astype(mx.float32) * s * (1.0 - s)).astype(dt)
+        m_f = mask_t[:, None].astype(mx.float32) if has_mask else 1.0
+        dp_in_s = (dab_f * s * m_f).astype(dt)
+        dg_in_s = (dab_f * ab.astype(mx.float32) * (1.0 - s)).astype(dt)
         dpg_in = mx.concatenate([dp_in_s, dg_in_s], axis=-1)
 
     dw_in = _splitk_tmm(dpg_in, xn, dt)
     dwp_in, dwg_in = mx.split(dw_in, 2, axis=0)
+    w_in = mx.concatenate([wp_in_t, wg_in_t], axis=0)
     dxn = dpg_in @ w_in + dxn_gate
 
     # 6. Input LayerNorm (+ optional residual) backward.
@@ -428,6 +519,7 @@ def _make_trimul_vjp(outgoing: bool, has_mask: bool, residual: bool) -> Callable
             eps,
             outgoing=outgoing,
             residual=residual,
+            out_no_res=None if residual else output,
         )
         return (
             dx,

@@ -518,3 +518,54 @@ def test_mps_triattn_d32_backward_full_and_tail(
     for a, b_ in zip(gm, gr, strict=True):
         assert a is not None and b_ is not None
         np.testing.assert_allclose(a.float().cpu().numpy(), b_.float().cpu().numpy(), atol=tol, rtol=tol)
+
+
+@requires_torch_mps
+@pytest.mark.parametrize("dtype,tol", [(torch.float32, 2e-3), (torch.float16, 3e-2)])
+@pytest.mark.parametrize("layout", ["BNHSD", "BNSHD"])
+@pytest.mark.parametrize("sq,sk", [(64, 64), (23, 37)])
+def test_mps_triattn_d64_backward_full_and_tail(
+    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype, tol: float, layout: str, sq: int, sk: int
+) -> None:
+    from highpairformer.torch import _mps
+
+    dq_calls = [0]
+    dkdv_calls = [0]
+    orig_dq = _mps._compile_attention_bwd_dq_d64
+    orig_dkdv = _mps._compile_attention_bwd_dkdv_d64
+
+    def spy_dq(*args, **kwargs):
+        dq_calls[0] += 1
+        return orig_dq(*args, **kwargs)
+
+    def spy_dkdv(*args, **kwargs):
+        dkdv_calls[0] += 1
+        return orig_dkdv(*args, **kwargs)
+
+    monkeypatch.setattr(_mps, "_compile_attention_bwd_dq_d64", spy_dq)
+    monkeypatch.setattr(_mps, "_compile_attention_bwd_dkdv_d64", spy_dkdv)
+    torch.manual_seed(273 + sq + sk)
+    dev = torch.device("mps")
+    b, r, h, d = 1, 4, 4, 64
+    q_shape = (b, r, sq, h, d) if layout == "BNSHD" else (b, r, h, sq, d)
+    kv_shape = (b, r, sk, h, d) if layout == "BNSHD" else (b, r, h, sk, d)
+    q = (torch.randn(q_shape, device=dev) * 0.5).to(dtype)
+    k = (torch.randn(kv_shape, device=dev) * 0.5).to(dtype)
+    v = (torch.randn(kv_shape, device=dev) * 0.5).to(dtype)
+    bias = torch.randn((b, 1, h, sq, sk), device=dev, dtype=torch.float32) * 0.3
+    mask = (torch.rand((b, r, 1, 1, sk), device=dev) > 0.25).float()
+    mask[0, 0] = 0.0
+    w_out = torch.randn(q_shape, device=dev, dtype=torch.float32) * 0.25
+
+    def run(fb: bool):
+        xs = [t.detach().clone().requires_grad_(True) for t in (q, k, v, bias)]
+        out = hpt.triangle_attention(xs[0], xs[1], xs[2], xs[3], mask=mask, layout=layout, fallback=fb)
+        (out.float() * w_out).sum().backward()
+        return [t.grad for t in xs]
+
+    gm = run(False)
+    assert dq_calls[0] == 1 and dkdv_calls[0] == 1
+    gr = run(True)
+    for a, b_ in zip(gm, gr, strict=True):
+        assert a is not None and b_ is not None
+        np.testing.assert_allclose(a.float().cpu().numpy(), b_.float().cpu().numpy(), atol=tol, rtol=tol)
