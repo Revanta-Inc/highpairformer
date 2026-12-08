@@ -1309,7 +1309,9 @@ def test_has_ad_tracer_detects_forward_and_reverse_mode() -> None:
         "grad_vmap": True,
     }
 
-    # Under forward-mode AD (JVP), attention markers must inline instead of emitting hpf_mlx_* jit nodes.
+    # Under forward-mode AD (JVP), custom_jvp markers emit fused forward + hpf_linear_call
+    # (plain JVP tangent, no custom_lin or backward node); under value_and_grad they emit
+    # both fused forward and fused backward nodes.
     q = jnp.ones((2, 8, 2, 16), jnp.float32)
     bias = jnp.ones((2, 2, 8, 8), jnp.float32)
 
@@ -1324,21 +1326,33 @@ def test_has_ad_tracer_detects_forward_and_reverse_mode() -> None:
                 if jname.startswith("hpf_mlx_"):
                     names.append(jname)
                 names.extend(collect_hpf_jits(eqn.params["jaxpr"].jaxpr))
-            elif "jaxpr" in eqn.params:
-                sub = eqn.params["jaxpr"]
-                names.extend(collect_hpf_jits(sub.jaxpr if hasattr(sub, "jaxpr") else sub))
+            for key in ("jaxpr", "call_jaxpr", "callee"):
+                if key in eqn.params:
+                    sub = eqn.params[key]
+                    names.extend(collect_hpf_jits(sub.jaxpr if hasattr(sub, "jaxpr") else sub))
         return names
+
+    def collect_prims(jpr) -> set[str]:
+        prims: set[str] = set()
+        for eqn in jpr.eqns:
+            prims.add(eqn.primitive.name)
+            for key in ("jaxpr", "call_jaxpr", "callee"):
+                if key in eqn.params:
+                    sub = eqn.params[key]
+                    prims.update(collect_prims(sub.jaxpr if hasattr(sub, "jaxpr") else sub))
+        return prims
 
     with _mlx.tracing():
         jvp_closed = jax.make_jaxpr(lambda qa, ba: jax.jvp(attn_loss, (qa, ba), (qa, ba)))(q, bias)
         vg_closed = jax.make_jaxpr(jax.value_and_grad(attn_loss))(q, bias)
 
-    assert collect_hpf_jits(jvp_closed.jaxpr) == []
+    assert "custom_lin" not in collect_prims(jvp_closed.jaxpr)
+    assert not any("_bwd_" in n for n in collect_hpf_jits(jvp_closed.jaxpr))
     vg_names = collect_hpf_jits(vg_closed.jaxpr)
     assert any(n.startswith("hpf_mlx_biased_attn_fwd_") for n in vg_names)
     assert any(n.startswith("hpf_mlx_biased_attn_bwd_") for n in vg_names)
 
-    # TriMul has custom_vjp: emits forward + backward nodes under value_and_grad, inlines under jvp.
+    # TriMul uses custom_jvp + hpf_linear_call: no custom_lin under jvp, fused fwd+bwd under value_and_grad.
     z = jnp.ones((8, 8, 64), jnp.float32)
     tm = _trimul_weights(np.random.default_rng(7), 64, jnp.float32)
     with _mlx.tracing():
@@ -1348,12 +1362,13 @@ def test_has_ad_tracer_detects_forward_and_reverse_mode() -> None:
         tm_vg_closed = jax.make_jaxpr(
             jax.value_and_grad(lambda za: jnp.sum(cueq.triangle_multiplicative_update(za, **tm)))
         )(z)
-    assert collect_hpf_jits(tm_jvp_closed.jaxpr) == []
+    assert "custom_lin" not in collect_prims(tm_jvp_closed.jaxpr)
+    assert not any("_bwd_" in n for n in collect_hpf_jits(tm_jvp_closed.jaxpr))
     tm_vg_names = collect_hpf_jits(tm_vg_closed.jaxpr)
     assert any(n.startswith("hpf_mlx_trimul_fwd_outgoing_") for n in tm_vg_names)
     assert any(n.startswith("hpf_mlx_trimul_bwd_outgoing_") for n in tm_vg_names)
 
-    # Plain _named_jit ops without custom_vjp still inline under reverse-mode AD.
+    # Plain _named_jit ops without custom_jvp still inline under reverse-mode AD.
     with _mlx.tracing():
         plain_vg_closed = jax.make_jaxpr(
             jax.value_and_grad(lambda za: jnp.sum(_mlx._named_jit("hpf_mlx_plain_test", lambda a: a * a)(za)))
@@ -1671,14 +1686,20 @@ def test_swiglu_custom_vjp_dispatches_metal_fwd_and_bwd(
         )
         return jnp.sum(out.astype(jnp.float32) * w_out)
 
-    # Verify JVP inlines cleanly while value_and_grad emits fused forward + backward nodes.
+    # Verify JVP uses custom_jvp + hpf_linear_call (no custom_lin or backward node) and matches fallback.
     with _mlx.tracing():
         jvp_closed = jax.make_jaxpr(lambda a: jax.jvp(lambda z: loss(z, u, nw, nb, w12, w3), (a,), (a,)))(x)
+    assert all(eqn.primitive.name != "custom_lin" for eqn in jvp_closed.jaxpr.eqns)
     assert all(
-        not eqn.params.get("name", "").startswith("hpf_mlx_swiglu_")
+        not eqn.params.get("name", "").startswith("hpf_mlx_swiglu_bwd_")
         for eqn in jvp_closed.jaxpr.eqns
         if eqn.primitive.name == "jit"
     )
+    jvp_y_m, jvp_dy_m = cueq.jit(lambda a: jax.jvp(lambda z: loss(z, u, nw, nb, w12, w3), (a,), (a,)))(x)
+    jvp_y_r, jvp_dy_r = jax.jit(lambda a: jax.jvp(lambda z: loss(z, u, nw, nb, w12, w3, fb=True), (a,), (a,)))(x)
+    np.testing.assert_allclose(float(jvp_y_m), float(jvp_y_r), atol=tol, rtol=tol)
+    np.testing.assert_allclose(float(jvp_dy_m), float(jvp_dy_r), atol=tol, rtol=tol)
+    fwd_calls[0] = 0
 
     argnums = (0, 1, 2, 3, 4, 5) if with_update else (0, 2, 3, 4, 5)
     val_m, grads_m = cueq.value_and_grad(loss, argnums=argnums)(x, u, nw, nb, w12, w3)
@@ -2086,3 +2107,199 @@ def test_disable_jit_honored_by_jit_and_filter_jit() -> None:
         out = g_eqx(mx.array([2.0, 4.0], dtype=mx.float32), 3.0)
         np.testing.assert_allclose(np.asarray(out), [6.0, 12.0])
     assert len(seen_eqx) == 1
+
+
+@requires_mlx_metal
+def test_mlx_empty2_cond_reverse_mode_and_linear_call() -> None:
+    """Reverse mode through plain lax.cond emits empty2, and linear_call must evaluate on MLX."""
+
+    def cond_fn(pred: jax.Array, x: jax.Array) -> jax.Array:
+        out = jax.lax.cond(pred, lambda a: jnp.sin(a * a) + jnp.tanh(a), lambda a: a * 2.0, x)
+        return jnp.sum(out)
+
+    x = jnp.linspace(-0.5, 0.8, 12, dtype=jnp.float32).reshape(3, 4)
+    for flag in (True, False):
+        pred = jnp.array(flag)
+        val_m, g_m = cueq.value_and_grad(cond_fn, argnums=1)(pred, x)
+        val_r, g_r = jax.value_and_grad(cond_fn, argnums=1)(pred, x)
+        np.testing.assert_allclose(float(val_m), float(val_r), atol=1e-5, rtol=1e-5)
+        np.testing.assert_allclose(np.asarray(g_m), np.asarray(g_r), atol=1e-5, rtol=1e-5)
+
+    # Direct jax.custom_derivatives.linear_call (forward + reverse mode) on MLX runtime.
+    def lin_f(r: jax.Array, a: jax.Array) -> jax.Array:
+        return a * r
+
+    def lin_t(r: jax.Array, ct: jax.Array) -> jax.Array:
+        return ct * r
+
+    def wrap(r: jax.Array, a: jax.Array) -> jax.Array:
+        return jax.custom_derivatives.linear_call(lin_f, lin_t, r, a)
+
+    r = jnp.linspace(0.5, 2.0, 12, dtype=jnp.float32).reshape(3, 4)
+    y_m = cueq.jit(wrap)(r, x)
+    y_r = jax.jit(wrap)(r, x)
+    np.testing.assert_allclose(np.asarray(y_m), np.asarray(y_r), atol=1e-6, rtol=1e-6)
+    val_m, g_m = cueq.value_and_grad(lambda a: jnp.sum(wrap(r, a) ** 2))(x)
+    val_r, g_r = jax.value_and_grad(lambda a: jnp.sum(wrap(r, a) ** 2))(x)
+    np.testing.assert_allclose(float(val_m), float(val_r), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(np.asarray(g_m), np.asarray(g_r), atol=1e-5, rtol=1e-5)
+
+
+@requires_mlx_metal
+@pytest.mark.parametrize("op_name", ["trimul", "triattn", "biased_attn", "swiglu"])
+@pytest.mark.parametrize("context", ["direct", "scan", "cond", "checkpoint", "scan_checkpoint"])
+def test_fused_ops_jvp_and_vjp_all_contexts(op_name: str, context: str) -> None:
+    """All 4 fused markers must support both forward-mode JVP and reverse-mode VJP in all 5 staging contexts."""
+    ops = ("trimul", "triattn", "biased_attn", "swiglu")
+    contexts = ("direct", "scan", "cond", "checkpoint", "scan_checkpoint")
+    rng = np.random.default_rng(1200 + ops.index(op_name) * 10 + contexts.index(context))
+
+    if op_name == "trimul":
+        n, c = 8, 64
+        x0 = jnp.asarray(rng.standard_normal((n, n, c)).astype(np.float32) * 0.25)
+        dx0 = jnp.asarray(rng.standard_normal((n, n, c)).astype(np.float32) * 0.2)
+        tm = _trimul_weights(rng, c, jnp.float32)
+        mask = jnp.asarray((rng.random((n, n)) > 0.2).astype(np.float32))
+        tol = 2e-2
+
+        def call_op(a: jax.Array, fb: bool | None) -> jax.Array:
+            return cueq.triangle_multiplicative_update(a, mask=mask, **tm, fallback=fb)
+
+    elif op_name == "triattn":
+        n, s, h, d = 4, 8, 2, 32
+        x0 = jnp.asarray(rng.standard_normal((1, n, s, h, d)).astype(np.float32) * 0.3)
+        dx0 = jnp.asarray(rng.standard_normal((1, n, s, h, d)).astype(np.float32) * 0.2)
+        bias = jnp.asarray(rng.standard_normal((1, 1, h, s, s)).astype(np.float32) * 0.2)
+        mask = jnp.asarray((rng.random((1, n, 1, 1, s)) > 0.2).astype(np.float32))
+        tol = 5e-3
+
+        def call_op(a: jax.Array, fb: bool | None) -> jax.Array:
+            out, _, _ = cueq.triangle_attention(a, a, a, bias, mask=mask, layout="BNSHD", fallback=fb)
+            return out
+
+    elif op_name == "biased_attn":
+        b, s, h, d = 2, 12, 2, 32
+        x0 = jnp.asarray(rng.standard_normal((b, s, h, d)).astype(np.float32) * 0.3)
+        dx0 = jnp.asarray(rng.standard_normal((b, s, h, d)).astype(np.float32) * 0.2)
+        bias = jnp.asarray(rng.standard_normal((1, h, s, s)).astype(np.float32) * 0.2)
+        mask = jnp.asarray((rng.random((b, 1, 1, s)) > 0.2).astype(np.float32))
+        tol = 5e-3
+
+        def call_op(a: jax.Array, fb: bool | None) -> jax.Array:
+            return cueq.biased_attention(a, a, a, bias, mask=mask, fallback=fb)
+
+    else:
+        m, c, h = 32, 64, 128
+        x0 = jnp.asarray(rng.standard_normal((m, c)).astype(np.float32) * 0.3)
+        dx0 = jnp.asarray(rng.standard_normal((m, c)).astype(np.float32) * 0.2)
+        nw = jnp.asarray(rng.uniform(0.8, 1.2, (c,)).astype(np.float32))
+        nb = jnp.asarray(rng.standard_normal((c,)).astype(np.float32) * 0.1)
+        w12 = jnp.asarray((rng.standard_normal((2 * h, c)) * (c**-0.5)).astype(np.float32), dtype=jnp.float16)
+        w3 = jnp.asarray((rng.standard_normal((c, h)) * (h**-0.5)).astype(np.float32), dtype=jnp.float16)
+        tol = 5e-2
+
+        def call_op(a: jax.Array, fb: bool | None) -> jax.Array:
+            return cueq.swiglu_transition(a, nw, nb, w12, w3, residual=True, matmul_dtype=jnp.float16, fallback=fb)
+
+    def make_fn(fb: bool | None, pred_val: bool = True):
+        if context == "direct":
+            return lambda a: call_op(a, fb)
+        if context in ("scan", "scan_checkpoint"):
+
+            def fn_scan(a: jax.Array) -> jax.Array:
+                def body(carry, _):
+                    return carry + 0.2 * call_op(carry, fb), None
+
+                step = jax.checkpoint(body) if context == "scan_checkpoint" else body
+                out, _ = jax.lax.scan(step, a, None, length=2)
+                return out
+
+            return fn_scan
+        if context == "cond":
+            pred = jnp.array(pred_val)
+            return lambda a: jax.lax.cond(pred, lambda z: call_op(z, fb), lambda z: z * 0.5, a)
+        return jax.checkpoint(lambda a: call_op(a, fb))
+
+    def _check_modes(fn_m, fn_r) -> None:
+        y_m, dy_m = cueq.jit(lambda a, da: jax.jvp(fn_m, (a,), (da,)))(x0, dx0)
+        y_r, dy_r = jax.jit(lambda a, da: jax.jvp(fn_r, (a,), (da,)))(x0, dx0)
+        np.testing.assert_allclose(np.asarray(y_m, np.float32), np.asarray(y_r, np.float32), atol=tol, rtol=tol)
+        np.testing.assert_allclose(np.asarray(dy_m, np.float32), np.asarray(dy_r, np.float32), atol=tol, rtol=tol)
+
+        v_m, g_m = cueq.value_and_grad(lambda a: jnp.sum(fn_m(a).astype(jnp.float32) ** 2))(x0)
+        v_r, g_r = jax.value_and_grad(lambda a: jnp.sum(fn_r(a).astype(jnp.float32) ** 2))(x0)
+        np.testing.assert_allclose(float(v_m), float(v_r), atol=tol * 2, rtol=tol)
+        np.testing.assert_allclose(np.asarray(g_m, np.float32), np.asarray(g_r, np.float32), atol=tol * 2, rtol=tol)
+
+        # Second JVP call after VJP verifies cached traced body stays valid in forward mode.
+        _, dy_m2 = cueq.jit(lambda a, da: jax.jvp(fn_m, (a,), (da,)))(x0, dx0)
+        np.testing.assert_allclose(np.asarray(dy_m2, np.float32), np.asarray(dy_r, np.float32), atol=tol, rtol=tol)
+
+    preds = (True, False) if context == "cond" else (True,)
+    for pred_val in preds:
+        # Reuse the SAME function object across JVP -> VJP -> JVP to test cached scan/cond/checkpoint reuse.
+        _check_modes(make_fn(None, pred_val), make_fn(True, pred_val))
+
+
+@requires_mlx_metal
+def test_fused_ops_vmap_jvp_and_grad_of_vmap() -> None:
+    """Verify vmap(jvp), jvp(vmap), and grad(vmap) with shared weights across fused markers."""
+    rng = np.random.default_rng(1337)
+    b, n, c = 2, 8, 64
+    zb = jnp.asarray(rng.standard_normal((b, n, n, c)).astype(np.float32) * 0.25)
+    dzb = jnp.asarray(rng.standard_normal((b, n, n, c)).astype(np.float32) * 0.2)
+    tm = _trimul_weights(rng, c, jnp.float32)
+    w_keys = (
+        "norm_in_weight",
+        "norm_in_bias",
+        "p_in_weight",
+        "g_in_weight",
+        "norm_out_weight",
+        "norm_out_bias",
+        "p_out_weight",
+        "g_out_weight",
+    )
+    w_tuple = tuple(tm[k] for k in w_keys)
+    dw_tuple = tuple(jnp.asarray(rng.standard_normal(w.shape).astype(np.float32) * 0.1) for w in w_tuple)
+
+    def tm_call(z: jax.Array, ws: tuple[jax.Array, ...], fb: bool | None) -> jax.Array:
+        kw = dict(zip(w_keys, ws, strict=True))
+        return cueq.triangle_multiplicative_update(z, **kw, fallback=fb)
+
+    # 1. grad(vmap(..., in_axes=(0, None))) — shared weights summed across batch axis in transpose
+    v_m, (gz_m, gws_m) = cueq.value_and_grad(
+        lambda z, ws: jnp.sum(jax.vmap(lambda zi: tm_call(zi, ws, None))(z) ** 2), argnums=(0, 1)
+    )(zb, w_tuple)
+    v_r, (gz_r, gws_r) = jax.value_and_grad(
+        lambda z, ws: jnp.sum(jax.vmap(lambda zi: tm_call(zi, ws, True))(z) ** 2), argnums=(0, 1)
+    )(zb, w_tuple)
+    np.testing.assert_allclose(float(v_m), float(v_r), atol=2e-2, rtol=2e-2)
+    np.testing.assert_allclose(np.asarray(gz_m), np.asarray(gz_r), atol=2e-2, rtol=2e-2)
+    for gm, gr in zip(gws_m, gws_r, strict=True):
+        np.testing.assert_allclose(np.asarray(gm), np.asarray(gr), atol=2e-2, rtol=2e-2)
+
+    # 2. jvp(vmap(..., in_axes=(0, None)))
+    y_m, dy_m = cueq.jit(
+        lambda z, ws, dz, dws: jax.jvp(lambda a, b_: jax.vmap(lambda ai: tm_call(ai, b_, None))(a), (z, ws), (dz, dws))
+    )(zb, w_tuple, dzb, dw_tuple)
+    y_r, dy_r = jax.jit(
+        lambda z, ws, dz, dws: jax.jvp(lambda a, b_: jax.vmap(lambda ai: tm_call(ai, b_, True))(a), (z, ws), (dz, dws))
+    )(zb, w_tuple, dzb, dw_tuple)
+    np.testing.assert_allclose(np.asarray(y_m), np.asarray(y_r), atol=2e-2, rtol=2e-2)
+    np.testing.assert_allclose(np.asarray(dy_m), np.asarray(dy_r), atol=2e-2, rtol=2e-2)
+
+    # 3. vmap(jvp(...))
+    y_vm, dy_vm = cueq.jit(
+        jax.vmap(
+            lambda zi, dzi: jax.jvp(lambda a: tm_call(a, w_tuple, None), (zi,), (dzi,)),
+            in_axes=(0, 0),
+        )
+    )(zb, dzb)
+    y_vr, dy_vr = jax.jit(
+        jax.vmap(
+            lambda zi, dzi: jax.jvp(lambda a: tm_call(a, w_tuple, True), (zi,), (dzi,)),
+            in_axes=(0, 0),
+        )
+    )(zb, dzb)
+    np.testing.assert_allclose(np.asarray(y_vm), np.asarray(y_vr), atol=2e-2, rtol=2e-2)
+    np.testing.assert_allclose(np.asarray(dy_vm), np.asarray(dy_vr), atol=2e-2, rtol=2e-2)
