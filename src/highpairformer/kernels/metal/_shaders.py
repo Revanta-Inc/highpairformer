@@ -68,8 +68,8 @@ SWIGLU_GATE = """
     out[row * hidden + col] = T(float(silu) * float(ab[base + hidden]));
 """
 
-# Fast 16-bit LayerNorm (exact FP32 statistics) with optional fused residual update.
-# Supports any C divisible by 32 (4 simdgroups = 128 threads, 4 rows per threadgroup).
+# Fast LayerNorm (exact FP32 statistics) with optional fused residual update and saved stats.
+# Supports any 0 < C <= 1024 (4 simdgroups = 128 threads, 4 rows per threadgroup).
 LN_HALF = """
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
@@ -77,14 +77,21 @@ LN_HALF = """
     const uint M = x_shape[0];
     if (r >= M) return;
     const ulong base = ulong(r) * C;
-    constexpr uint K = C / 32;
+    constexpr uint K = (C + 31) / 32;
+    constexpr bool Aligned = (C % 32) == 0;
     float vals[K];
     float sum = 0.0f;
     #pragma clang loop unroll(full)
     for (uint i = 0; i < K; ++i) {
         uint c = lane + i * 32;
-        float v = float(x[base + c]);
-        if (HasUpdate) v += float(update[base + c]);
+        float v = 0.0f;
+        if (Aligned || c < C) {
+            if constexpr (HasUpdate) {
+                v = float(x[base + c] + update[base + c]);
+            } else {
+                v = float(x[base + c]);
+            }
+        }
         vals[i] = v;
         sum += v;
     }
@@ -92,14 +99,175 @@ LN_HALF = """
     float sq = 0.0f;
     #pragma clang loop unroll(full)
     for (uint i = 0; i < K; ++i) {
-        vals[i] -= mean;
-        sq += vals[i] * vals[i];
+        uint c = lane + i * 32;
+        float d = (Aligned || c < C) ? vals[i] - mean : 0.0f;
+        vals[i] = d;
+        sq += d * d;
     }
     float inv = rsqrt(simd_sum(sq) * (1.0f / float(C)) + eps[0]);
+#ifdef HPF_LN_STATS
+    if (lane == 0) {
+        mean_out[r] = mean;
+        rstd_out[r] = inv;
+    }
+#endif
     #pragma clang loop unroll(full)
     for (uint i = 0; i < K; ++i) {
         uint c = lane + i * 32;
-        out[base + c] = O(vals[i] * inv * nw[c] + nb[c]);
+        if (Aligned || c < C) out[base + c] = O(vals[i] * inv * nw[c] + nb[c]);
+    }
+"""
+
+# Fused LayerNorm (+ optional residual add) backward with atomic-free grouped partial dNw/dNb.
+# Grid: (128, groups, 1), threadgroup: (128, 1, 1). Supports any 0 < C <= 1024.
+LN_BWD = """
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint g = threadgroup_position_in_grid.y;
+    const uint M = x_shape[0];
+    const uint groups = threadgroups_per_grid.y;
+    const uint base_r = M / groups;
+    const uint rem_r = M % groups;
+    const uint r0 = g * base_r + min(g, rem_r);
+    const uint r1 = r0 + base_r + (g < rem_r ? 1u : 0u);
+
+    constexpr uint K = (C + 31) / 32;
+    constexpr bool Aligned = (C % 32) == 0;
+    float nw_reg[K];
+    float dnw_acc[K];
+    float dnb_acc[K];
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < K; ++i) {
+        uint c = lane + i * 32;
+        nw_reg[i] = (Aligned || c < C) ? nw[c] : 0.0f;
+        dnw_acc[i] = 0.0f;
+        dnb_acc[i] = 0.0f;
+    }
+
+    for (uint r = r0 + sg; r < r1; r += 4) {
+        const ulong base = ulong(r) * C;
+        const float m = mean[r];
+        const float inv = rstd[r];
+        float xhat[K];
+        float dyw[K];
+        float s1 = 0.0f;
+        float s2 = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < K; ++i) {
+            uint c = lane + i * 32;
+            if (Aligned || c < C) {
+                float v;
+                if constexpr (HasUpdate) {
+                    v = float(x[base + c] + update[base + c]);
+                } else {
+                    v = float(x[base + c]);
+                }
+                float xh = (v - m) * inv;
+                float dy = float(dxn[base + c]);
+                float dw = dy * nw_reg[i];
+                xhat[i] = xh;
+                dyw[i] = dw;
+                dnw_acc[i] += dy * xh;
+                dnb_acc[i] += dy;
+                s1 += dw;
+                s2 += dw * xh;
+            }
+        }
+        float c1 = simd_sum(s1) * (1.0f / float(C));
+        float c2 = simd_sum(s2) * (1.0f / float(C));
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < K; ++i) {
+            uint c = lane + i * 32;
+            if (Aligned || c < C) {
+                float ds = (dyw[i] - c1 - xhat[i] * c2) * inv;
+                if constexpr (HasResidual) ds += float(dout[base + c]);
+                dx[base + c] = T(ds);
+            }
+        }
+    }
+
+    threadgroup float tg_red[4][C];
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < K; ++i) {
+        uint c = lane + i * 32;
+        if (Aligned || c < C) tg_red[sg][c] = dnw_acc[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < K; ++i) {
+            uint c = lane + i * 32;
+            if (Aligned || c < C) {
+                dnw_partial[ulong(g) * C + c] = tg_red[0][c] + tg_red[1][c] + tg_red[2][c] + tg_red[3][c];
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < K; ++i) {
+        uint c = lane + i * 32;
+        if (Aligned || c < C) tg_red[sg][c] = dnb_acc[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < K; ++i) {
+            uint c = lane + i * 32;
+            if (Aligned || c < C) {
+                dnb_partial[ulong(g) * C + c] = tg_red[0][c] + tg_red[1][c] + tg_red[2][c] + tg_red[3][c];
+            }
+        }
+    }
+"""
+
+# Fused SwiGLU gate backward: (ab [M, 2H], dg [M, H]) -> dab [M, 2H] (and optionally g_out [M, H]).
+SWIGLU_GATE_BWD = """
+    const ulong row = thread_position_in_grid.y;
+    const ulong hidden = dg_shape[1];
+    if (row >= ulong(dg_shape[0])) return;
+    if constexpr (Vec4) {
+        const ulong col = thread_position_in_grid.x * 4;
+        if (col >= hidden) return;
+        const ulong base = row * (2 * hidden) + col;
+        vec<T, 4> av = *reinterpret_cast<const device vec<T, 4>*>(ab + base);
+        vec<T, 4> bv = *reinterpret_cast<const device vec<T, 4>*>(ab + base + hidden);
+        vec<T, 4> dgv = *reinterpret_cast<const device vec<T, 4>*>(dg + row * hidden + col);
+        vec<T, 4> dav, dbv;
+#ifdef HPF_SAVE_G
+        vec<T, 4> gv;
+#endif
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 4; ++i) {
+            float a = float(av[i]);
+            float b = float(bv[i]);
+            float gg = float(dgv[i]);
+            float s = 1.0f / (1.0f + exp(-a));
+            float silu = a * s;
+            dav[i] = T(gg * b * (s + silu * (1.0f - s)));
+            dbv[i] = T(gg * silu);
+#ifdef HPF_SAVE_G
+            gv[i] = T(silu * b);
+#endif
+        }
+        *reinterpret_cast<device vec<T, 4>*>(dab + base) = dav;
+        *reinterpret_cast<device vec<T, 4>*>(dab + base + hidden) = dbv;
+#ifdef HPF_SAVE_G
+        *reinterpret_cast<device vec<T, 4>*>(g_out + row * hidden + col) = gv;
+#endif
+    } else {
+        const ulong col = thread_position_in_grid.x;
+        if (col >= hidden) return;
+        const ulong base = row * (2 * hidden) + col;
+        float a = float(ab[base]);
+        float b = float(ab[base + hidden]);
+        float gg = float(dg[row * hidden + col]);
+        float s = 1.0f / (1.0f + exp(-a));
+        float silu = a * s;
+        dab[base] = T(gg * b * (s + silu * (1.0f - s)));
+        dab[base + hidden] = T(gg * silu);
+#ifdef HPF_SAVE_G
+        g_out[row * hidden + col] = T(silu * b);
+#endif
     }
 """
 
@@ -422,6 +590,189 @@ SWIGLU_UP_GATE_FP16 = """
             *reinterpret_cast<device vec<T, 4>*>(G + gr * H_DIM + tg_h + c) = vec<T, 4>(gv);
         }
     }
+"""
+
+# Fused 16-bit SwiGLU up-projection recompute + gate backward (strict FP32 accumulation).
+# Recomputes (a, b) = X @ W12^T in registers without materializing [M, 2H], then writes
+# dAB [M, 2H] (and optionally G [M, H] when HPF_SAVE_G is defined).
+SWIGLU_BWD_UP_GATE_FP16 = """
+    const uint tid = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint tg_m = threadgroup_position_in_grid.y * 64;
+    const uint tg_h = threadgroup_position_in_grid.x * 32;
+    const uint M = X_shape[0];
+    const uint sg_r = (sg / 2) * 32;
+    const uint sg_c = (sg % 2) * 16;
+
+    using TileT = conditional_t<NativeTile, T, float>;
+    constexpr uint BK = NativeTile ? 32 : 16;
+    constexpr uint PITCH = NativeTile ? 40 : 20;
+    struct TileBufs {
+        TileT As[64 * PITCH];
+        TileT W1s[32 * PITCH];
+        TileT W2s[32 * PITCH];
+    };
+    union SharedMem {
+        TileBufs tiles;
+        TileT buf[64 * 32];
+    };
+    alignas(16) threadgroup SharedMem smem;
+
+    simdgroup_matrix<float, 8, 8> acc_a[4][2];
+    simdgroup_matrix<float, 8, 8> acc_b[4][2];
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 2; ++j) {
+            acc_a[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            acc_b[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+
+    constexpr uint A_ITERS = (64 * BK) / 512;
+    constexpr uint W_ITERS = (32 * BK) / 512;
+
+    for (uint k = 0; k < K_DIM; k += BK) {
+        #pragma clang loop unroll(full)
+        for (uint t = 0; t < A_ITERS; ++t) {
+            uint idx = (tid + t * 128) * 4;
+            uint r = idx / BK, c = idx % BK;
+            ulong gr = tg_m + r;
+            vec<T, 4> xv = gr < M
+                ? *reinterpret_cast<const device vec<T, 4>*>(X + gr * K_DIM + k + c)
+                : vec<T, 4>(0);
+            *reinterpret_cast<threadgroup vec<TileT, 4>*>(smem.tiles.As + r * PITCH + c) = vec<TileT, 4>(xv);
+        }
+        #pragma clang loop unroll(full)
+        for (uint t = 0; t < W_ITERS; ++t) {
+            uint idx = (tid + t * 128) * 4;
+            uint r = idx / BK, c = idx % BK;
+            vec<T, 4> w1v = *reinterpret_cast<const device vec<T, 4>*>(W12 + ulong(tg_h + r) * K_DIM + k + c);
+            vec<T, 4> w2v = *reinterpret_cast<const device vec<T, 4>*>(W12 + ulong(H_DIM + tg_h + r) * K_DIM + k + c);
+            *reinterpret_cast<threadgroup vec<TileT, 4>*>(smem.tiles.W1s + r * PITCH + c) = vec<TileT, 4>(w1v);
+            *reinterpret_cast<threadgroup vec<TileT, 4>*>(smem.tiles.W2s + r * PITCH + c) = vec<TileT, 4>(w2v);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_matrix<TileT, 8, 8> x_m[4], w1_m[2], w2_m[2];
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i)
+                simdgroup_load(x_m[i], smem.tiles.As + (sg_r + i * 8) * PITCH + kk, PITCH);
+            #pragma clang loop unroll(full)
+            for (int j = 0; j < 2; ++j) {
+                simdgroup_load(w1_m[j], smem.tiles.W1s + (sg_c + j * 8) * PITCH + kk, PITCH, ulong2(0), true);
+                simdgroup_load(w2_m[j], smem.tiles.W2s + (sg_c + j * 8) * PITCH + kk, PITCH, ulong2(0), true);
+            }
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i)
+                for (int j = 0; j < 2; ++j) {
+                    simdgroup_multiply_accumulate(acc_a[i][j], x_m[i], w1_m[j], acc_a[i][j]);
+                    simdgroup_multiply_accumulate(acc_b[i][j], x_m[i], w2_m[j], acc_b[i][j]);
+                }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if constexpr (NativeTile) {
+        if (tg_m + 64 <= M) {
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i)
+                for (int j = 0; j < 2; ++j) {
+                    simdgroup_matrix<T, 8, 8> dg_m, da_m, db_m;
+#ifdef HPF_SAVE_G
+                    simdgroup_matrix<T, 8, 8> g_m;
+#endif
+                    ulong r0 = tg_m + sg_r + i * 8;
+                    ulong c0 = tg_h + sg_c + j * 8;
+                    simdgroup_load(dg_m, dG + r0 * H_DIM + c0, H_DIM);
+                    #pragma clang loop unroll(full)
+                    for (int e = 0; e < 2; ++e) {
+                        float a = acc_a[i][j].thread_elements()[e];
+                        float b = acc_b[i][j].thread_elements()[e];
+                        float gg = float(dg_m.thread_elements()[e]);
+                        float s = 1.0f / (1.0f + exp(-a));
+                        float silu = a * s;
+                        da_m.thread_elements()[e] = T(gg * b * (s + silu * (1.0f - s)));
+                        db_m.thread_elements()[e] = T(gg * silu);
+#ifdef HPF_SAVE_G
+                        g_m.thread_elements()[e] = T(silu * b);
+#endif
+                    }
+                    simdgroup_store(da_m, dAB + r0 * (2 * H_DIM) + c0, 2 * H_DIM);
+                    simdgroup_store(db_m, dAB + r0 * (2 * H_DIM) + H_DIM + c0, 2 * H_DIM);
+#ifdef HPF_SAVE_G
+                    simdgroup_store(g_m, G + r0 * H_DIM + c0, H_DIM);
+#endif
+                }
+            return;
+        }
+    }
+
+    // Tail or non-NativeTile path: stage dG into smem.buf, compute da/db/g in registers,
+    // and stream each output tile sequentially through smem.buf.
+    #pragma clang loop unroll(full)
+    for (uint t = 0; t < 4; ++t) {
+        uint idx = (tid + t * 128) * 4;
+        uint r = idx / 32, c = idx % 32;
+        ulong gr = tg_m + r;
+        vec<T, 4> dgv = gr < M
+            ? *reinterpret_cast<const device vec<T, 4>*>(dG + gr * H_DIM + tg_h + c)
+            : vec<T, 4>(0);
+        *reinterpret_cast<threadgroup vec<TileT, 4>*>(smem.buf + idx) = vec<TileT, 4>(dgv);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_matrix<TileT, 8, 8> da_m[4][2], db_m[4][2];
+#ifdef HPF_SAVE_G
+    simdgroup_matrix<TileT, 8, 8> g_m[4][2];
+#endif
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 2; ++j) {
+            simdgroup_matrix<TileT, 8, 8> dg_m;
+            simdgroup_load(dg_m, smem.buf + (sg_r + i * 8) * 32 + sg_c + j * 8, 32);
+            #pragma clang loop unroll(full)
+            for (int e = 0; e < 2; ++e) {
+                float a = acc_a[i][j].thread_elements()[e];
+                float b = acc_b[i][j].thread_elements()[e];
+                float gg = float(dg_m.thread_elements()[e]);
+                float s = 1.0f / (1.0f + exp(-a));
+                float silu = a * s;
+                da_m[i][j].thread_elements()[e] = TileT(gg * b * (s + silu * (1.0f - s)));
+                db_m[i][j].thread_elements()[e] = TileT(gg * silu);
+#ifdef HPF_SAVE_G
+                g_m[i][j].thread_elements()[e] = TileT(silu * b);
+#endif
+            }
+        }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    #define HPF_FLUSH_TILE(MAT, DST, ROW_STRIDE, COL_OFF) do { \\
+        _Pragma("clang loop unroll(full)") \\
+        for (int i = 0; i < 4; ++i) \\
+            for (int j = 0; j < 2; ++j) \\
+                simdgroup_store(MAT[i][j], smem.buf + (sg_r + i * 8) * 32 + sg_c + j * 8, 32); \\
+        threadgroup_barrier(mem_flags::mem_threadgroup); \\
+        _Pragma("clang loop unroll(full)") \\
+        for (uint t = 0; t < 4; ++t) { \\
+            uint idx = (tid + t * 128) * 4; \\
+            uint r = idx / 32, c = idx % 32; \\
+            ulong gr = tg_m + r; \\
+            if (gr < M) { \\
+                vec<TileT, 4> v = *reinterpret_cast<threadgroup vec<TileT, 4>*>(smem.buf + idx); \\
+                *reinterpret_cast<device vec<T, 4>*>(DST + gr * (ROW_STRIDE) + (COL_OFF) + tg_h + c) = vec<T, 4>(v); \\
+            } \\
+        } \\
+    } while (0)
+
+    HPF_FLUSH_TILE(da_m, dAB, 2 * H_DIM, 0);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    HPF_FLUSH_TILE(db_m, dAB, 2 * H_DIM, H_DIM);
+#ifdef HPF_SAVE_G
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    HPF_FLUSH_TILE(g_m, G, H_DIM, 0);
+#endif
+    #undef HPF_FLUSH_TILE
 """
 
 # Fast FP16 NT GEMM (strict FP32 accumulation) with optional fused residual (+ update) epilogue.

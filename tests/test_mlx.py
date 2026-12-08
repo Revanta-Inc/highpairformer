@@ -815,3 +815,77 @@ def test_biased_attention_fused_metal_backward_full_mask(monkeypatch: pytest.Mon
     mx.eval(*gm, *gr)
     for a, b_ in zip(gm, gr, strict=True):
         np.testing.assert_allclose(np.asarray(a), np.asarray(b_), atol=2e-4, rtol=2e-4)
+
+
+@pytest.mark.parametrize(
+    "m,c,h,dtype,tol",
+    [
+        (73, 50, 70, mx.float32, 3e-4),
+        (73, 64, 128, mx.float16, 4e-2),
+        (73, 64, 128, mx.bfloat16, 1e-1),
+        (2048, 128, 512, mx.float16, 6e-2),
+    ],
+)
+@pytest.mark.parametrize("with_update", [False, True])
+@pytest.mark.parametrize("residual", [False, True])
+def test_swiglu_fused_metal_backward_dispatch_and_parity(
+    monkeypatch: pytest.MonkeyPatch,
+    m: int,
+    c: int,
+    h: int,
+    dtype: mx.Dtype,
+    tol: float,
+    with_update: bool,
+    residual: bool,
+) -> None:
+    bwd_calls = _count_calls(monkeypatch, swiglu, "_swiglu_metal_backward")
+    rng = np.random.default_rng(191 + c + int(with_update) * 7 + int(residual) * 13)
+    x, upd, nw, nb, w12, w3 = _swiglu_inputs(rng, m, c, h, dtype, with_update=with_update, scale_x=0.5)
+    w_out = mx.array(rng.standard_normal((m, c)).astype(np.float32) * 0.25)
+
+    def loss(a, u, nw_, nb_, m12, m3, *, fb: bool) -> mx.array:
+        out = hp.swiglu_transition(
+            a, nw_, nb_, m12, m3, residual=residual, update=u if with_update else None, fallback=fb
+        )
+        return mx.sum(out.astype(mx.float32) * w_out)
+
+    u_arg = upd if upd is not None else mx.zeros_like(x)
+    argnums = (0, 1, 2, 3, 4, 5) if with_update else (0, 2, 3, 4, 5)
+    gm = mx.grad(lambda a, u, nw_, nb_, m12, m3: loss(a, u, nw_, nb_, m12, m3, fb=False), argnums=argnums)(
+        x, u_arg, nw, nb, w12, w3
+    )
+    assert bwd_calls[0] == 1
+    gr = mx.grad(lambda a, u, nw_, nb_, m12, m3: loss(a, u, nw_, nb_, m12, m3, fb=True), argnums=argnums)(
+        x, u_arg, nw, nb, w12, w3
+    )
+    mx.eval(*gm, *gr)
+    for a, b_ in zip(gm, gr, strict=True):
+        np.testing.assert_allclose(
+            np.asarray(a.astype(mx.float32)), np.asarray(b_.astype(mx.float32)), atol=tol, rtol=tol
+        )
+
+
+@pytest.mark.parametrize("dtype,tol", [(mx.float16, 4e-2), (mx.bfloat16, 1e-1)])
+def test_swiglu_up_gate_16bit_vjp_tail_parity(monkeypatch: pytest.MonkeyPatch, dtype: mx.Dtype, tol: float) -> None:
+    bwd_calls = _count_calls(monkeypatch, swiglu, "_run_up_gate_bwd_16bit")
+    rng = np.random.default_rng(211)
+    m, c, h = 77, 64, 96  # Non-multiple-of-64 rows exercises tail smem path in SWIGLU_BWD_UP_GATE_FP16.
+    x = mx.array(rng.standard_normal((m, c)).astype(np.float32) * 0.5).astype(dtype)
+    w12 = mx.array((rng.standard_normal((2 * h, c)) * (c**-0.5)).astype(np.float32)).astype(dtype)
+    w_g = mx.array(rng.standard_normal((m, h)).astype(np.float32) * 0.25)
+    native = dtype == mx.float16 or _metal.gpu_capabilities().dynamic_caching
+
+    gm = mx.grad(
+        lambda a, m12: mx.sum(swiglu._up_gate_16bit(dtype, native)(a, m12).astype(mx.float32) * w_g),
+        argnums=(0, 1),
+    )(x, w12)
+    assert bwd_calls[0] == 1
+    gr = mx.grad(
+        lambda a, m12: mx.sum(swiglu._gate_reference(a @ m12.T).astype(mx.float32) * w_g),
+        argnums=(0, 1),
+    )(x, w12)
+    mx.eval(*gm, *gr)
+    for a, b_ in zip(gm, gr, strict=True):
+        np.testing.assert_allclose(
+            np.asarray(a.astype(mx.float32)), np.asarray(b_.astype(mx.float32)), atol=tol, rtol=tol
+        )

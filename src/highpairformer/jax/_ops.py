@@ -316,13 +316,19 @@ def _triattn_reference(
     precision: Precision,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     prec = Precision(precision).to_jax()
+    if mask is not None:
+        q, k, v, bias, mask, neg_inf = jax.lax.optimization_barrier(
+            (q, k, v, bias, mask, jnp.asarray(-1e9, jnp.float32))
+        )
+    else:
+        neg_inf = -1e9
     q_h = q if layout == "BNHSD" else jnp.swapaxes(q, 2, 3)
     k_h = k if layout == "BNHSD" else jnp.swapaxes(k, 2, 3)
     v_h = v if layout == "BNHSD" else jnp.swapaxes(v, 2, 3)
     logits = jnp.einsum("bnhqd,bnhkd->bnhqk", q_h, k_h, precision=prec, preferred_element_type=jnp.float32) * scale
     logits = logits + bias.astype(jnp.float32)
     if mask is not None:
-        logits = jnp.where(mask != 0, logits, -1e9)
+        logits = jnp.where(mask != 0, logits, neg_inf)
     amax = jnp.max(logits, axis=-1, keepdims=True)
     exp_l = jnp.exp(logits - amax)
     denom = jnp.sum(exp_l, axis=-1, keepdims=True)
@@ -409,10 +415,16 @@ def _biased_attention_reference(
     scale: float,
 ) -> jax.Array:
     # q, k, v: [..., S, H, D]; bias: [..., H, Sq, Sk]; mask: [..., 1, 1, Sk]
+    if mask is not None:
+        q, k, v, bias, mask, neg_inf = jax.lax.optimization_barrier(
+            (q, k, v, bias, mask, jnp.asarray(-1e9, jnp.float32))
+        )
+    else:
+        neg_inf = -1e9
     logits = jnp.einsum("...qhd,...khd->...hqk", q, k, preferred_element_type=jnp.float32) * scale
     logits = logits + bias.astype(jnp.float32)
     if mask is not None:
-        logits = jnp.where(mask != 0, logits, -1e9)
+        logits = jnp.where(mask != 0, logits, neg_inf)
     weights = jax.nn.softmax(logits, axis=-1)
     return jnp.einsum("...hqk,...khd->...qhd", weights, v.astype(jnp.float32)).astype(q.dtype)
 

@@ -24,8 +24,10 @@ from highpairformer.kernels.metal._shaders import (
     ATTENTION_BWD_DKDV,
     ATTENTION_BWD_DQ,
     GEMM_RESIDUAL_FP16,
+    LN_BWD,
     LN_CHFIRST_HALF,
     LN_HALF,
+    SWIGLU_GATE_BWD,
     SWIGLU_UP_GATE_FP16,
     TRIMUL_BMM_FP16_TO_FP32,
     TRIMUL_IN_PACK_FP16,
@@ -225,19 +227,24 @@ kernel void hpf_attention_bwd_dkdv(
 
 
 @cache
-def _compile_ln_half(in_dtype_name: str, c: int, has_update: bool) -> Any:
+def _compile_ln_half(in_dtype_name: str, c: int, has_update: bool, *, stats: bool = False) -> Any:
+    stats_def = "#define HPF_LN_STATS 1\n" if stats else ""
+    stats_bufs = (
+        "    device float* mean_out [[buffer(5)]],\n    device float* rstd_out [[buffer(6)]],\n" if stats else ""
+    )
+    m_buf, eps_buf = (7, 8) if stats else (5, 6)
     src = f"""
 #include <metal_stdlib>
 using namespace metal;
-
+{stats_def}
 kernel void hpf_ln_half(
     device const {in_dtype_name}* x [[buffer(0)]],
     device const {in_dtype_name}* update [[buffer(1)]],
     device const float* nw [[buffer(2)]],
     device const float* nb [[buffer(3)]],
     device half* out [[buffer(4)]],
-    constant uint& M_dim [[buffer(5)]],
-    constant float& eps_val [[buffer(6)]],
+{stats_bufs}    constant uint& M_dim [[buffer({m_buf})]],
+    constant float& eps_val [[buffer({eps_buf})]],
     uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
     uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
     uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]
@@ -251,6 +258,65 @@ kernel void hpf_ln_half(
 }}
 """
     return torch.mps.compile_shader(src).hpf_ln_half
+
+
+@cache
+def _compile_ln_bwd(stream_dtype_name: str, c: int, has_update: bool, has_residual: bool) -> Any:
+    src = f"""
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void hpf_ln_bwd(
+    device const {stream_dtype_name}* x [[buffer(0)]],
+    device const {stream_dtype_name}* update [[buffer(1)]],
+    device const float* mean [[buffer(2)]],
+    device const float* rstd [[buffer(3)]],
+    device const float* nw [[buffer(4)]],
+    device const half* dxn [[buffer(5)]],
+    device const {stream_dtype_name}* dout [[buffer(6)]],
+    device {stream_dtype_name}* dx [[buffer(7)]],
+    device float* dnw_partial [[buffer(8)]],
+    device float* dnb_partial [[buffer(9)]],
+    constant uint& M_dim [[buffer(10)]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 threadgroups_per_grid [[threadgroups_per_grid]]
+) {{
+    constexpr uint C = {c};
+    constexpr bool HasUpdate = {_msl_bool(has_update)};
+    constexpr bool HasResidual = {_msl_bool(has_residual)};
+    using T = {stream_dtype_name};
+    const uint x_shape[2] = {{M_dim, C}};
+{LN_BWD}
+}}
+"""
+    return torch.mps.compile_shader(src).hpf_ln_bwd
+
+
+@cache
+def _compile_swiglu_gate_bwd(vec4: bool) -> Any:
+    src = f"""
+#include <metal_stdlib>
+using namespace metal;
+#define HPF_SAVE_G 1
+
+kernel void hpf_swiglu_gate_bwd(
+    device const half* ab [[buffer(0)]],
+    device const half* dg [[buffer(1)]],
+    device half* dab [[buffer(2)]],
+    device half* g_out [[buffer(3)]],
+    constant uint& M_dim [[buffer(4)]],
+    constant uint& H_dim [[buffer(5)]],
+    uint3 thread_position_in_grid [[thread_position_in_grid]]
+) {{
+    constexpr bool Vec4 = {_msl_bool(vec4)};
+    using T = half;
+    const uint dg_shape[2] = {{M_dim, H_dim}};
+{SWIGLU_GATE_BWD}
+}}
+"""
+    return torch.mps.compile_shader(src).hpf_swiglu_gate_bwd
 
 
 @cache
@@ -691,3 +757,100 @@ def mps_fused_fp16_swiglu_forward(
         group_size=(128, 1, 1),
     )
     return out
+
+
+def _mps_splitk_tmm(a: torch.Tensor, b: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+    """Compute ``a.T @ b`` with batched split-K on MPS when ``a.shape[0]`` is large."""
+    rows, out_m = a.shape
+    out_n = b.shape[1]
+    if rows >= 8192:
+        for splits in (64, 32, 16, 8):
+            if rows % splits == 0 and splits * out_m * out_n * 4 <= (32 << 20):
+                partials = torch.bmm(
+                    a.view(splits, rows // splits, out_m).transpose(1, 2),
+                    b.view(splits, rows // splits, out_n),
+                )
+                return partials.float().sum(dim=0).to(dtype=out_dtype)
+    return torch.mm(a.t(), b).to(dtype=out_dtype)
+
+
+def mps_fused_fp16_swiglu_backward(
+    x: torch.Tensor,
+    update: torch.Tensor | None,
+    nw: torch.Tensor,
+    nb: torch.Tensor,
+    w12: torch.Tensor,
+    w3: torch.Tensor,
+    dout: torch.Tensor,
+    eps: float,
+    *,
+    residual: bool,
+    needs_grad: tuple[bool, ...],
+) -> tuple[torch.Tensor | None, ...]:
+    """Run fused Metal FP16 SwiGLU backward on MPS."""
+    rows, channels = x.shape
+    hidden = w3.shape[1]
+    dev = x.device
+    has_update = update is not None
+    stream_dtype = x.dtype if update is None else torch.promote_types(x.dtype, update.dtype)
+    stream_msl = _DTYPE_TO_MSL[stream_dtype]
+    x_s = x.to(dtype=stream_dtype).contiguous()
+    u_s = (
+        update.to(dtype=stream_dtype).contiguous()
+        if update is not None
+        else torch.zeros((1,), device=dev, dtype=stream_dtype)
+    )
+    nw_f, nb_f = (t.to(dtype=torch.float32).contiguous() for t in (nw, nb))
+    w12_h, w3_h = (t.to(dtype=torch.float16).contiguous() for t in (w12, w3))
+    dout_h = dout.to(dtype=torch.float16).contiguous()
+
+    xn = torch.empty((rows, channels), device=dev, dtype=torch.float16)
+    mean = torch.empty((rows,), device=dev, dtype=torch.float32)
+    rstd = torch.empty((rows,), device=dev, dtype=torch.float32)
+    _compile_ln_half(stream_msl, channels, has_update, stats=True)(
+        x_s, u_s, nw_f, nb_f, xn, mean, rstd, rows, float(eps),
+        threads=(128, (rows + 3) // 4, 1),
+        group_size=(128, 1, 1),
+    )
+
+    dg = torch.mm(dout_h, w3_h).contiguous()
+    ab = torch.mm(xn, w12_h.t()).contiguous()
+    dab = torch.empty((rows, 2 * hidden), device=dev, dtype=torch.float16)
+    gated = torch.empty((rows, hidden), device=dev, dtype=torch.float16)
+    vec4 = hidden % 4 == 0
+    nx = hidden // 4 if vec4 else hidden
+    tg_x = min(nx, 256)
+    tg_y = min(rows, 256 // tg_x)
+    _compile_swiglu_gate_bwd(vec4)(
+        ab, dg, dab, gated, rows, hidden,
+        threads=(nx, rows, 1),
+        group_size=(tg_x, tg_y, 1),
+    )
+
+    dw3 = _mps_splitk_tmm(dout_h, gated, w3.dtype) if needs_grad[5] else None
+    dw12 = _mps_splitk_tmm(dab, xn, w12.dtype) if needs_grad[4] else None
+
+    if any(needs_grad[:4]):
+        dxn = torch.mm(dab, w12_h).contiguous()
+        groups = min(256, max(1, (rows + 3) // 4))
+        dout_s = (
+            dout.to(dtype=stream_dtype).contiguous()
+            if residual
+            else torch.zeros((1,), device=dev, dtype=stream_dtype)
+        )
+        dx_s = torch.empty((rows, channels), device=dev, dtype=stream_dtype)
+        dnw_p = torch.empty((groups, channels), device=dev, dtype=torch.float32)
+        dnb_p = torch.empty((groups, channels), device=dev, dtype=torch.float32)
+        _compile_ln_bwd(stream_msl, channels, has_update, residual)(
+            x_s, u_s, mean, rstd, nw_f, dxn, dout_s, dx_s, dnw_p, dnb_p, rows,
+            threads=(128, groups, 1),
+            group_size=(128, 1, 1),
+        )
+        dx = dx_s.to(dtype=x.dtype) if needs_grad[0] else None
+        du = dx_s.to(dtype=update.dtype) if (update is not None and needs_grad[1]) else None
+        dnw = dnw_p.sum(dim=0).to(dtype=nw.dtype) if needs_grad[2] else None
+        dnb = dnb_p.sum(dim=0).to(dtype=nb.dtype) if needs_grad[3] else None
+    else:
+        dx = du = dnw = dnb = None
+
+    return dx, du, dnw, dnb, dw12, dw3

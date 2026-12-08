@@ -5,7 +5,7 @@ from functools import cache, partial
 
 import mlx.core as mx
 
-from highpairformer.kernels.metal._shaders import LN_HALF, NORMALIZE
+from highpairformer.kernels.metal._shaders import LN_BWD, LN_HALF, NORMALIZE
 from highpairformer.mlx._metal import metal_kernel, with_transforms
 
 
@@ -97,6 +97,82 @@ def _ln_half_kernel() -> Callable:
 
 
 @cache
+def _ln_fwd_stats_kernel() -> Callable:
+    return metal_kernel(
+        name="hpf_ln_fwd_stats",
+        input_names=["x", "update", "nw", "nb", "eps"],
+        output_names=["out", "mean_out", "rstd_out"],
+        header="#define HPF_LN_STATS 1\n",
+        source=LN_HALF,
+    )
+
+
+@cache
+def _ln_bwd_kernel() -> Callable:
+    return metal_kernel(
+        name="hpf_ln_bwd",
+        input_names=["x", "update", "mean", "rstd", "nw", "dxn", "dout"],
+        output_names=["dx", "dnw_partial", "dnb_partial"],
+        source=LN_BWD,
+    )
+
+
+def ln_fwd_stats(
+    x2d: mx.array,
+    weight: mx.array,
+    bias: mx.array,
+    eps: mx.array,
+    update: mx.array | None = None,
+    *,
+    out_dtype: mx.Dtype | None = None,
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Apply fused LayerNorm over `[rows, c]` (`0 < c <= 1024`), returning `(out, mean, rstd)`."""
+    rows, c = x2d.shape
+    out_dt = x2d.dtype if out_dtype is None else out_dtype
+    u_in = mx.zeros((1,), dtype=x2d.dtype) if update is None else update
+    out, mean, rstd = _ln_fwd_stats_kernel()(
+        inputs=[x2d, u_in, weight, bias, eps],
+        template=[("O", out_dt), ("C", c), ("HasUpdate", update is not None)],
+        grid=(128, (rows + 3) // 4, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(rows, c), (rows,), (rows,)],
+        output_dtypes=[out_dt, mx.float32, mx.float32],
+    )
+    return out, mean, rstd
+
+
+def ln_bwd(
+    x2d: mx.array,
+    mean: mx.array,
+    rstd: mx.array,
+    weight: mx.array,
+    dxn: mx.array,
+    *,
+    update: mx.array | None = None,
+    dout: mx.array | None = None,
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Fused LayerNorm (+ optional residual add) backward over `[rows, c]` (`0 < c <= 1024`)."""
+    rows, c = x2d.shape
+    groups = min(256, max(1, (rows + 3) // 4))
+    u_in = mx.zeros((1,), dtype=x2d.dtype) if update is None else update
+    dout_in = mx.zeros((1,), dtype=x2d.dtype) if dout is None else dout
+    dx, dnw_partial, dnb_partial = _ln_bwd_kernel()(
+        inputs=[x2d, u_in, mean, rstd, weight, dxn, dout_in],
+        template=[
+            ("T", x2d.dtype),
+            ("C", c),
+            ("HasUpdate", update is not None),
+            ("HasResidual", dout is not None),
+        ],
+        grid=(128, groups, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(rows, c), (groups, c), (groups, c)],
+        output_dtypes=[x2d.dtype, mx.float32, mx.float32],
+    )
+    return dx, mx.sum(dnw_partial, axis=0), mx.sum(dnb_partial, axis=0)
+
+
+@cache
 def _ln_half_op(has_update: bool, out_dtype: mx.Dtype | None = None) -> Callable:
     def metal(x2d: mx.array, u_in: mx.array, weight: mx.array, bias: mx.array, eps: mx.array) -> mx.array:
         rows, c = x2d.shape
@@ -115,7 +191,14 @@ def _ln_half_op(has_update: bool, out_dtype: mx.Dtype | None = None) -> Callable
         stream = x2d + u_in if has_update else x2d
         return _layer_norm_f32(stream, weight, bias, eps).astype(out_dt)
 
-    return with_transforms(metal, reference)
+    def vjp(primals: tuple[mx.array, ...], cotangent: mx.array, output: mx.array) -> tuple[mx.array, ...]:
+        x2d, u_in, weight, bias, eps = primals
+        upd = u_in if has_update else None
+        _, mean, rstd = ln_fwd_stats(x2d, weight, bias, eps, update=upd, out_dtype=output.dtype)
+        dx, dnw, dnb = ln_bwd(x2d, mean, rstd, weight, cotangent, update=upd)
+        return dx, dx if has_update else mx.zeros_like(u_in), dnw, dnb, mx.zeros_like(eps)
+
+    return with_transforms(metal, reference, vjp_fn=vjp)
 
 
 def ln_half(

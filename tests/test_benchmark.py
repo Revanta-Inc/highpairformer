@@ -532,3 +532,35 @@ def test_benchmark_cli_jax_runtime_op(tmp_path: Path) -> None:
         "triattn_out_only",
         "nested_scan_c64",
     }
+
+
+@requires_mlx_metal
+def test_benchmark_cli_backward_and_jax_training_ops(tmp_path: Path) -> None:
+    bwd_out = tmp_path / "bwd.jsonl"
+    rc = benchmark.main([
+        "--backward", "--dtypes", "fp16", "--tokens", "32", "--pair-widths", "64",
+        "--warmup", "0", "--repeats", "1", "--compare", "reference", "--output", str(bwd_out),
+    ])
+    assert rc == 0
+    bwd_rows = _result_rows(bwd_out)
+    assert {r["op"] for r in bwd_rows} == {
+        "triangle_attention_bwd",
+        "biased_attention_bwd",
+        "swiglu_transition_bwd",
+    }
+    assert all("reference_median_ms" in r and r["median_ms"] > 0 for r in bwd_rows)
+
+    jax_out = tmp_path / "jax_train.jsonl"
+    rc = benchmark.main([
+        "--ops", "jax_training", "--dtypes", "bf16", "--tokens", "32", "--pair-widths", "64",
+        "--warmup", "0", "--repeats", "1", "--compare", "reference", "--output", str(jax_out),
+    ])
+    assert rc == 0
+    jax_rows = _result_rows(jax_out)
+    assert {r["op"] for r in jax_rows} == {"jax_training"}
+    assert {r["variant"] for r in jax_rows} == {
+        "triattn_vg_bnshd",
+        "swiglu_vg_c64",
+        "ckpt_scan_4l_c64",
+    }
+    assert all("reference_median_ms" in r and r["median_ms"] > 0 for r in jax_rows)

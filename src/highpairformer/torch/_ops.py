@@ -577,6 +577,7 @@ class _FusedSwigluFn(torch.autograd.Function):
         eps: float,
         residual: bool,
     ) -> torch.Tensor:
+        ctx.set_materialize_grads(False)
         ctx.save_for_backward(x, update, nw, nb, w12, w3)
         ctx.eps = eps
         ctx.residual = residual
@@ -584,13 +585,22 @@ class _FusedSwigluFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, *grad_outputs: Any) -> tuple[torch.Tensor | None, ...]:
-        grads = _recompute_backward(
-            lambda *xs: _swiglu_reference(
-                *xs, eps=ctx.eps, residual=ctx.residual, matmul_dtype=torch.float16
-            ).to(torch.float16),
-            ctx.saved_tensors,
-            ctx.needs_input_grad[:6],
-            (grad_outputs[0],),
+        dout = grad_outputs[0]
+        needs = tuple(bool(n) for n in ctx.needs_input_grad[:6])
+        if dout is None or not any(needs):
+            return (None,) * 8
+        x, update, nw, nb, w12, w3 = ctx.saved_tensors
+        grads = _mps.mps_fused_fp16_swiglu_backward(
+            x,
+            update,
+            nw,
+            nb,
+            w12,
+            w3,
+            dout,
+            ctx.eps,
+            residual=ctx.residual,
+            needs_grad=needs,
         )
         return (*grads, None, None)
 
