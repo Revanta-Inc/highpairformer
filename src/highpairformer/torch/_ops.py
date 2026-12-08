@@ -418,6 +418,7 @@ class _FusedTrimulFn(torch.autograd.Function):
         ctx.eps = eps
         ctx.outgoing = outgoing
         ctx.residual = residual
+        ctx.set_materialize_grads(False)
         return _mps.mps_fused_fp16_trimul_forward(
             x, mask, nw_in, nb_in, wp_in, wg_in, nw_out, nb_out, wp_out, wg_out, eps,
             outgoing=outgoing, residual=residual,
@@ -425,12 +426,26 @@ class _FusedTrimulFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, *grad_outputs: Any) -> tuple[torch.Tensor | None, ...]:
-        direction = "outgoing" if ctx.outgoing else "incoming"
-        grads = _recompute_backward(
-            lambda *xs: _trimul_reference(*xs, direction=direction, eps=ctx.eps, residual=ctx.residual),
-            ctx.saved_tensors,
-            ctx.needs_input_grad[:10],
-            (grad_outputs[0],),
+        dout = grad_outputs[0]
+        if dout is None:
+            return (None,) * 13
+        needs_grad = tuple(ctx.needs_input_grad[:10])
+        if needs_grad[1]:
+            direction = "outgoing" if ctx.outgoing else "incoming"
+            grads = _recompute_backward(
+                lambda *xs: _trimul_reference(*xs, direction=direction, eps=ctx.eps, residual=ctx.residual),
+                ctx.saved_tensors,
+                needs_grad,
+                (dout,),
+            )
+            return (*grads, None, None, None)
+        grads = _mps.mps_fused_fp16_trimul_backward(
+            *ctx.saved_tensors,
+            dout,
+            ctx.eps,
+            outgoing=ctx.outgoing,
+            residual=ctx.residual,
+            needs_grad=needs_grad,
         )
         return (*grads, None, None, None)
 

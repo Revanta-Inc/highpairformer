@@ -21,17 +21,24 @@ from highpairformer.kernels.metal._attention import (
 from highpairformer.kernels.metal._device import apple_gpu_capabilities
 from highpairformer.kernels.metal._shaders import (
     ATTENTION,
+    ATTENTION_BWD_DELTA,
     ATTENTION_BWD_DKDV,
+    ATTENTION_BWD_DKDV_D32,
     ATTENTION_BWD_DQ,
+    ATTENTION_BWD_DQ_D32,
     GEMM_RESIDUAL_FP16,
     LN_BWD,
+    LN_CHFIRST_BWD,
     LN_CHFIRST_HALF,
     LN_HALF,
     SWIGLU_GATE_BWD,
     SWIGLU_UP_GATE_FP16,
     TRIMUL_BMM_FP16_TO_FP32,
+    TRIMUL_IN_GATE_UNPACK_BWD,
     TRIMUL_IN_PACK_FP16,
+    TRIMUL_OUT_GATE_BWD,
     TRIMUL_OUT_GATE_FP16,
+    TRIMUL_PG_PACK,
 )
 
 _DTYPE_TO_MSL: dict[torch.dtype, str] = {
@@ -227,6 +234,143 @@ kernel void hpf_attention_bwd_dkdv(
 
 
 @cache
+def _compile_attention_bwd_delta(dtype_name: str, sequence_major: bool, d32: bool) -> Any:
+    src = f"""
+#include <metal_stdlib>
+using namespace metal;
+
+using T = {dtype_name};
+
+kernel void hpf_attention_bwd_delta(
+    device const T* out [[buffer(0)]],
+    device const T* dout [[buffer(1)]],
+    device float* delta [[buffer(2)]],
+    constant uint& B [[buffer(3)]],
+    constant uint& N [[buffer(4)]],
+    constant uint& Q2 [[buffer(5)]],
+    constant uint& Q3 [[buffer(6)]],
+    constant uint& W [[buffer(7)]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]
+) {{
+    constexpr bool SequenceMajor = {_msl_bool(sequence_major)};
+    constexpr bool D32 = {_msl_bool(d32)};
+    const uint out_shape[5] = {{B, N, Q2, Q3, W}};
+{ATTENTION_BWD_DELTA}
+}}
+"""
+    return torch.mps.compile_shader(src).hpf_attention_bwd_delta
+
+
+@cache
+def _compile_attention_bwd_dq_d32(
+    dtype_name: str,
+    sequence_major: bool,
+    has_mask: bool,
+    additive_mask: bool,
+    full_tiles: bool,
+) -> Any:
+    src = f"""
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+using T = {dtype_name};
+
+kernel void hpf_attention_bwd_dq_d32(
+    device const T* q [[buffer(0)]],
+    device const T* k [[buffer(1)]],
+    device const T* v [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    device const float* lse [[buffer(4)]],
+    device const float* delta [[buffer(5)]],
+    device const T* dout [[buffer(6)]],
+    device const bool* keep [[buffer(7)]],
+    device const bool* any_mask [[buffer(8)]],
+    constant float& scale [[buffer(9)]],
+    device T* dq [[buffer(10)]],
+    constant uint& B [[buffer(11)]],
+    constant uint& N [[buffer(12)]],
+    constant uint& Q2 [[buffer(13)]],
+    constant uint& Q3 [[buffer(14)]],
+    constant uint& K2 [[buffer(15)]],
+    constant uint& K3 [[buffer(16)]],
+    constant uint& W [[buffer(17)]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]
+) {{
+    constexpr bool SequenceMajor = {_msl_bool(sequence_major)};
+    constexpr bool HasMask = {_msl_bool(has_mask)};
+    constexpr bool AdditiveMask = {_msl_bool(additive_mask)};
+    constexpr bool FullTiles = {_msl_bool(full_tiles)};
+    const uint q_shape[5] = {{B, N, Q2, Q3, W}};
+    const uint k_shape[5] = {{B, N, K2, K3, W}};
+{ATTENTION_BWD_DQ_D32}
+}}
+"""
+    return torch.mps.compile_shader(src).hpf_attention_bwd_dq_d32
+
+
+@cache
+def _compile_attention_bwd_dkdv_d32(
+    dtype_name: str,
+    bq: int,
+    sequence_major: bool,
+    has_mask: bool,
+    additive_mask: bool,
+    full_tiles: bool,
+) -> Any:
+    src = f"""
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+using T = {dtype_name};
+
+kernel void hpf_attention_bwd_dkdv_d32(
+    device const T* q [[buffer(0)]],
+    device const T* k [[buffer(1)]],
+    device const T* v [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    device const float* lse [[buffer(4)]],
+    device const float* delta [[buffer(5)]],
+    device const T* dout [[buffer(6)]],
+    device const bool* keep [[buffer(7)]],
+    device const bool* any_mask [[buffer(8)]],
+    constant float& scale [[buffer(9)]],
+    constant uint& groups [[buffer(10)]],
+    device T* dk [[buffer(11)]],
+    device T* dv [[buffer(12)]],
+    device float* db [[buffer(13)]],
+    constant uint& B [[buffer(14)]],
+    constant uint& N [[buffer(15)]],
+    constant uint& Q2 [[buffer(16)]],
+    constant uint& Q3 [[buffer(17)]],
+    constant uint& K2 [[buffer(18)]],
+    constant uint& K3 [[buffer(19)]],
+    constant uint& W [[buffer(20)]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]
+) {{
+    constexpr uint BQ = {bq};
+    constexpr bool SequenceMajor = {_msl_bool(sequence_major)};
+    constexpr bool HasMask = {_msl_bool(has_mask)};
+    constexpr bool AdditiveMask = {_msl_bool(additive_mask)};
+    constexpr bool FullTiles = {_msl_bool(full_tiles)};
+    const uint q_shape[5] = {{B, N, Q2, Q3, W}};
+    const uint k_shape[5] = {{B, N, K2, K3, W}};
+{ATTENTION_BWD_DKDV_D32}
+}}
+"""
+    return torch.mps.compile_shader(src).hpf_attention_bwd_dkdv_d32
+
+
+@cache
 def _compile_ln_half(in_dtype_name: str, c: int, has_update: bool, *, stats: bool = False) -> Any:
     stats_def = "#define HPF_LN_STATS 1\n" if stats else ""
     stats_bufs = (
@@ -320,18 +464,23 @@ kernel void hpf_swiglu_gate_bwd(
 
 
 @cache
-def _compile_ln_chfirst_half(c: int) -> Any:
+def _compile_ln_chfirst_half(c: int, *, stats: bool = False) -> Any:
+    stats_def = "#define HPF_LN_STATS 1\n" if stats else ""
+    stats_bufs = (
+        "    device float* mean_out [[buffer(4)]],\n    device float* rstd_out [[buffer(5)]],\n" if stats else ""
+    )
+    m_buf, eps_buf = (6, 7) if stats else (4, 5)
     src = f"""
 #include <metal_stdlib>
 using namespace metal;
-
+{stats_def}
 kernel void hpf_ln_chfirst_half(
     device const float* x [[buffer(0)]],
     device const float* nw [[buffer(1)]],
     device const float* nb [[buffer(2)]],
     device half* out [[buffer(3)]],
-    constant uint& M_dim [[buffer(4)]],
-    constant float& eps_val [[buffer(5)]],
+{stats_bufs}    constant uint& M_dim [[buffer({m_buf})]],
+    constant float& eps_val [[buffer({eps_buf})]],
     uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
     uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]]
 ) {{
@@ -343,6 +492,112 @@ kernel void hpf_ln_chfirst_half(
 }}
 """
     return torch.mps.compile_shader(src).hpf_ln_chfirst_half
+
+
+@cache
+def _compile_ln_chfirst_bwd(c: int) -> Any:
+    src = f"""
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void hpf_ln_chfirst_bwd(
+    device const float* x [[buffer(0)]],
+    device const float* mean [[buffer(1)]],
+    device const float* rstd [[buffer(2)]],
+    device const float* nw [[buffer(3)]],
+    device const half* dmn [[buffer(4)]],
+    device half* dx [[buffer(5)]],
+    device float* dnw_partial [[buffer(6)]],
+    device float* dnb_partial [[buffer(7)]],
+    constant uint& M_dim [[buffer(8)]],
+    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 threadgroups_per_grid [[threadgroups_per_grid]]
+) {{
+    constexpr uint C = {c};
+    using T = half;
+    using OutT = half;
+    const uint x_shape[2] = {{C, M_dim}};
+{LN_CHFIRST_BWD}
+}}
+"""
+    return torch.mps.compile_shader(src).hpf_ln_chfirst_bwd
+
+
+@cache
+def _compile_trimul_pg_pack(has_mask: bool) -> Any:
+    src = f"""
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void hpf_trimul_pg_pack(
+    device const half* pg_in [[buffer(0)]],
+    device const half* mask [[buffer(1)]],
+    device half* packed [[buffer(2)]],
+    constant uint& M_dim [[buffer(3)]],
+    constant uint& C4_dim [[buffer(4)]],
+    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]
+) {{
+    constexpr bool HasMask = {_msl_bool(has_mask)};
+    using T = half;
+    const uint pg_in_shape[2] = {{M_dim, C4_dim}};
+{TRIMUL_PG_PACK}
+}}
+"""
+    return torch.mps.compile_shader(src).hpf_trimul_pg_pack
+
+
+@cache
+def _compile_trimul_out_gate_bwd() -> Any:
+    src = f"""
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void hpf_trimul_out_gate_bwd(
+    device const half* p_out [[buffer(0)]],
+    device const half* g_out [[buffer(1)]],
+    device const half* dout [[buffer(2)]],
+    device half* dp_out [[buffer(3)]],
+    device half* dg_out [[buffer(4)]],
+    constant uint& M_dim [[buffer(5)]],
+    constant uint& C_dim [[buffer(6)]],
+    uint3 thread_position_in_grid [[thread_position_in_grid]]
+) {{
+    using T = half;
+    const uint dout_shape[2] = {{M_dim, C_dim}};
+{TRIMUL_OUT_GATE_BWD}
+}}
+"""
+    return torch.mps.compile_shader(src).hpf_trimul_out_gate_bwd
+
+
+@cache
+def _compile_trimul_in_gate_unpack_bwd(has_mask: bool) -> Any:
+    src = f"""
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void hpf_trimul_in_gate_unpack_bwd(
+    device const half* da [[buffer(0)]],
+    device const half* db [[buffer(1)]],
+    device const half* pg_in [[buffer(2)]],
+    device const half* mask [[buffer(3)]],
+    device half* dpg_in [[buffer(4)]],
+    constant uint& M_dim [[buffer(5)]],
+    constant uint& C4_dim [[buffer(6)]],
+    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]
+) {{
+    constexpr bool HasMask = {_msl_bool(has_mask)};
+    using T = half;
+    const uint pg_in_shape[2] = {{M_dim, C4_dim}};
+{TRIMUL_IN_GATE_UNPACK_BWD}
+}}
+"""
+    return torch.mps.compile_shader(src).hpf_trimul_in_gate_unpack_bwd
 
 
 @cache
@@ -567,12 +822,18 @@ def mps_attention_backward(
     sk = k2 if sequence_major else k3
     dtype_name = _DTYPE_TO_MSL[q.dtype]
 
-    delta = (out.float() * dout_t.float()).sum(dim=-1)
-    if sequence_major:
-        delta = delta.transpose(2, 3)
+    d32 = width == 32
+    total_rows = batch * rows * heads * sq
+    delta = torch.empty((batch, rows, heads, sq), device=q.device, dtype=torch.float32)
+    if total_rows > 0:
+        rows_per_tg = 16 if (d32 and not sequence_major) else 4
+        _compile_attention_bwd_delta(dtype_name, sequence_major, d32)(
+            out, dout_t, delta, batch, rows, q2, q3, width,
+            threads=(128 * ((total_rows + rows_per_tg - 1) // rows_per_tg), 1, 1),
+            group_size=(128, 1, 1),
+        )
     if dlse is not None:
-        delta = delta - dlse.float()[..., 0]
-    delta = delta.contiguous()
+        delta = (delta - dlse.float()[..., 0]).contiguous()
 
     if has_mask:
         assert keep is not None
@@ -582,50 +843,68 @@ def mps_attention_backward(
         keep_b = torch.ones((1, 1, 1), device=q.device, dtype=torch.bool)
         any_mask = torch.ones((1, 1), device=q.device, dtype=torch.bool)
 
-    dq_tile = simd_attention_bwd_dq_tile(width)
-    dq_bq = dq_tile.queries_per_tile
-    dq_threads = dq_tile.simdgroups_per_threadgroup * 32
     dq = torch.empty_like(q)
-    dq_kernel = _compile_attention_bwd_dq(
-        dtype_name,
-        dq_tile.padded_head_width,
-        dq_bq,
-        dq_tile.keys_per_tile,
-        sequence_major,
-        has_mask,
-        additive_mask,
-        dq_tile.register_tile,
-    )
-    dq_kernel(
-        q, k, v, bias_f, lse_f, delta, dout_t, keep_b, any_mask, float(scale), dq,
-        batch, rows, q2, q3, k2, k3, width,
-        threads=(dq_threads * ((sq + dq_bq - 1) // dq_bq), batch * rows, heads),
-        group_size=(dq_threads, 1, 1),
-    )
-
-    dkdv_tile = simd_attention_bwd_dkdv_tile(width, dtype_name)
-    dkdv_bk = dkdv_tile.keys_per_tile
-    dkdv_threads = dkdv_tile.simdgroups_per_threadgroup * 32
     groups = attention_bwd_groups(batch, rows, heads, sq, sk)
     dk = torch.empty_like(k)
     dv = torch.empty_like(v)
     db_partial = torch.empty((batch, groups, heads, sq, sk), device=q.device, dtype=torch.float32)
-    dkdv_kernel = _compile_attention_bwd_dkdv(
-        dtype_name,
-        dkdv_tile.padded_head_width,
-        dkdv_tile.queries_per_tile,
-        dkdv_bk,
-        sequence_major,
-        has_mask,
-        additive_mask,
-        dkdv_tile.register_tile,
-    )
-    dkdv_kernel(
-        q, k, v, bias_f, lse_f, delta, dout_t, keep_b, any_mask, float(scale), groups, dk, dv, db_partial,
-        batch, rows, q2, q3, k2, k3, width,
-        threads=(dkdv_threads * ((sk + dkdv_bk - 1) // dkdv_bk), batch * groups, heads),
-        group_size=(dkdv_threads, 1, 1),
-    )
+
+    if d32:
+        dq_full_tiles = sq % 64 == 0 and sk % 16 == 0
+        _compile_attention_bwd_dq_d32(dtype_name, sequence_major, has_mask, additive_mask, dq_full_tiles)(
+            q, k, v, bias_f, lse_f, delta, dout_t, keep_b, any_mask, float(scale), dq,
+            batch, rows, q2, q3, k2, k3, width,
+            threads=(128 * ((sq + 63) // 64), batch * rows, heads),
+            group_size=(128, 1, 1),
+        )
+        dkdv_bq = 32 if q.dtype == torch.float16 else 16
+        dkdv_full_tiles = sq % dkdv_bq == 0 and sk % 64 == 0
+        _compile_attention_bwd_dkdv_d32(dtype_name, dkdv_bq, sequence_major, has_mask, additive_mask, dkdv_full_tiles)(
+            q, k, v, bias_f, lse_f, delta, dout_t, keep_b, any_mask, float(scale), groups, dk, dv, db_partial,
+            batch, rows, q2, q3, k2, k3, width,
+            threads=(128 * ((sk + 63) // 64), batch * groups, heads),
+            group_size=(128, 1, 1),
+        )
+    else:
+        dq_tile = simd_attention_bwd_dq_tile(width)
+        dq_bq = dq_tile.queries_per_tile
+        dq_threads = dq_tile.simdgroups_per_threadgroup * 32
+        dq_kernel = _compile_attention_bwd_dq(
+            dtype_name,
+            dq_tile.padded_head_width,
+            dq_bq,
+            dq_tile.keys_per_tile,
+            sequence_major,
+            has_mask,
+            additive_mask,
+            dq_tile.register_tile,
+        )
+        dq_kernel(
+            q, k, v, bias_f, lse_f, delta, dout_t, keep_b, any_mask, float(scale), dq,
+            batch, rows, q2, q3, k2, k3, width,
+            threads=(dq_threads * ((sq + dq_bq - 1) // dq_bq), batch * rows, heads),
+            group_size=(dq_threads, 1, 1),
+        )
+
+        dkdv_tile = simd_attention_bwd_dkdv_tile(width, dtype_name)
+        dkdv_bk = dkdv_tile.keys_per_tile
+        dkdv_threads = dkdv_tile.simdgroups_per_threadgroup * 32
+        dkdv_kernel = _compile_attention_bwd_dkdv(
+            dtype_name,
+            dkdv_tile.padded_head_width,
+            dkdv_tile.queries_per_tile,
+            dkdv_bk,
+            sequence_major,
+            has_mask,
+            additive_mask,
+            dkdv_tile.register_tile,
+        )
+        dkdv_kernel(
+            q, k, v, bias_f, lse_f, delta, dout_t, keep_b, any_mask, float(scale), groups, dk, dv, db_partial,
+            batch, rows, q2, q3, k2, k3, width,
+            threads=(dkdv_threads * ((sk + dkdv_bk - 1) // dkdv_bk), batch * groups, heads),
+            group_size=(dkdv_threads, 1, 1),
+        )
     db = db_partial.sum(dim=1).to(dtype=bias.dtype)
     return dq, dk, dv, db
 
@@ -700,6 +979,156 @@ def mps_fused_fp16_trimul_forward(
         group_size=(128, 1, 1),
     )
     return out.reshape(n, n, c)
+
+
+def mps_fused_fp16_trimul_backward(
+    x: torch.Tensor,
+    mask: torch.Tensor | None,
+    nw_in: torch.Tensor,
+    nb_in: torch.Tensor,
+    wp_in: torch.Tensor,
+    wg_in: torch.Tensor,
+    nw_out: torch.Tensor,
+    nb_out: torch.Tensor,
+    wp_out: torch.Tensor,
+    wg_out: torch.Tensor,
+    dout: torch.Tensor,
+    eps: float,
+    *,
+    outgoing: bool,
+    residual: bool,
+    needs_grad: tuple[bool, ...],
+) -> tuple[torch.Tensor | None, ...]:
+    """Run fused Metal FP16 triangle multiplicative update backward on MPS."""
+    n, _, c = x.shape
+    rows = n * n
+    dev = x.device
+    x2d = x.reshape(rows, c).to(dtype=torch.float16).contiguous()
+    dout2d = dout.reshape(rows, c).to(dtype=torch.float16).contiguous()
+    dummy = torch.zeros((1,), device=dev, dtype=torch.float16)
+    nw_in_f, nb_in_f, nw_out_f, nb_out_f = (
+        t.to(dtype=torch.float32).contiguous() for t in (nw_in, nb_in, nw_out, nb_out)
+    )
+    wp_in_h, wg_in_h, wp_out_h, wg_out_h = (
+        t.to(dtype=torch.float16).contiguous() for t in (wp_in, wg_in, wp_out, wg_out)
+    )
+    has_mask = mask is not None
+    mask_h = mask.reshape(rows).to(dtype=torch.float16).contiguous() if mask is not None else dummy
+
+    # 1. Recompute forward states with saved LayerNorm stats.
+    xn = torch.empty((rows, c), device=dev, dtype=torch.float16)
+    mean_in = torch.empty((rows,), device=dev, dtype=torch.float32)
+    rstd_in = torch.empty((rows,), device=dev, dtype=torch.float32)
+    _compile_ln_half("half", c, False, stats=True)(
+        x2d, dummy, nw_in_f, nb_in_f, xn, mean_in, rstd_in, rows, float(eps),
+        threads=(128, (rows + 3) // 4, 1),
+        group_size=(128, 1, 1),
+    )
+
+    w_in = torch.cat([wp_in_h, wg_in_h], dim=0).contiguous()
+    pg_in = torch.mm(xn, w_in.t()).contiguous()
+    packed = torch.empty((2 * c, n, n), device=dev, dtype=torch.float16)
+    _compile_trimul_pg_pack(has_mask)(
+        pg_in, mask_h, packed, rows, 4 * c,
+        threads=(128 * ((rows + 31) // 32), (2 * c) // 32, 1),
+        group_size=(128, 1, 1),
+    )
+
+    mixed = torch.empty((c, n, n), device=dev, dtype=torch.float32)
+    _compile_trimul_bmm(outgoing)(
+        packed, mixed, 2 * c, n,
+        threads=(128 * ((n + 63) // 64), (n + 63) // 64, c),
+        group_size=(128, 1, 1),
+    )
+
+    mn = torch.empty((rows, c), device=dev, dtype=torch.float16)
+    mean_out = torch.empty((rows,), device=dev, dtype=torch.float32)
+    rstd_out = torch.empty((rows,), device=dev, dtype=torch.float32)
+    _compile_ln_chfirst_half(c, stats=True)(
+        mixed.reshape(c, rows), nw_out_f, nb_out_f, mn, mean_out, rstd_out, rows, float(eps),
+        threads=(((rows + 31) // 32) * 32, 4, 1),
+        group_size=(32, 4, 1),
+    )
+
+    # 2. Output projection + gate backward.
+    p_out = torch.mm(mn, wp_out_h.t()).contiguous()
+    g_out = torch.mm(xn, wg_out_h.t()).contiguous()
+    dp_out = torch.empty((rows, c), device=dev, dtype=torch.float16)
+    dg_out = torch.empty((rows, c), device=dev, dtype=torch.float16)
+    nvec = (rows * c + 3) // 4
+    gx = min(nvec, 65536)
+    gy = (nvec + 65535) // 65536
+    _compile_trimul_out_gate_bwd()(
+        p_out, g_out, dout2d, dp_out, dg_out, rows, c,
+        threads=(gx, gy, 1),
+        group_size=(min(gx, 256), 1, 1),
+    )
+    dwp_out = _mps_splitk_tmm(dp_out, mn, wp_out.dtype) if needs_grad[8] else None
+    dwg_out = _mps_splitk_tmm(dg_out, xn, wg_out.dtype) if needs_grad[9] else None
+
+    if not any(needs_grad[:8]):
+        return None, None, None, None, None, None, None, None, dwp_out, dwg_out
+
+    dmn = torch.mm(dp_out, wp_out_h).contiguous()
+    p_tile = 32 if c <= 128 else (16 if c <= 256 else 8)
+    cf_groups = min(256, max(1, (rows + p_tile - 1) // p_tile))
+    dmixed = torch.empty((c, rows), device=dev, dtype=torch.float16)
+    dnw_out_p = torch.empty((cf_groups, c), device=dev, dtype=torch.float32)
+    dnb_out_p = torch.empty((cf_groups, c), device=dev, dtype=torch.float32)
+    _compile_ln_chfirst_bwd(c)(
+        mixed.reshape(c, rows), mean_out, rstd_out, nw_out_f, dmn, dmixed, dnw_out_p, dnb_out_p, rows,
+        threads=(128, cf_groups, 1),
+        group_size=(128, 1, 1),
+    )
+    dnw_out = dnw_out_p.sum(dim=0).to(dtype=nw_out.dtype) if needs_grad[6] else None
+    dnb_out = dnb_out_p.sum(dim=0).to(dtype=nb_out.dtype) if needs_grad[7] else None
+
+    if not any(needs_grad[:6]):
+        return None, None, None, None, None, None, dnw_out, dnb_out, dwp_out, dwg_out
+
+    # 3. Triangle contraction backward.
+    a, b = packed[:c], packed[c:]
+    dm = dmixed.reshape(c, n, n)
+    if outgoing:
+        da = torch.bmm(dm, b).contiguous()
+        db = torch.bmm(dm.transpose(1, 2), a).contiguous()
+    else:
+        da = torch.bmm(b, dm.transpose(1, 2)).contiguous()
+        db = torch.bmm(a, dm).contiguous()
+
+    # 4. Input gate + unpack backward.
+    dpg_in = torch.empty((rows, 4 * c), device=dev, dtype=torch.float16)
+    _compile_trimul_in_gate_unpack_bwd(has_mask)(
+        da.reshape(c, rows), db.reshape(c, rows), pg_in, mask_h, dpg_in, rows, 4 * c,
+        threads=(128 * ((rows + 31) // 32), (2 * c) // 32, 1),
+        group_size=(128, 1, 1),
+    )
+    if needs_grad[4] or needs_grad[5]:
+        dw_in = _mps_splitk_tmm(dpg_in, xn, torch.float32)
+        dwp_in = dw_in[: 2 * c].to(dtype=wp_in.dtype) if needs_grad[4] else None
+        dwg_in = dw_in[2 * c :].to(dtype=wg_in.dtype) if needs_grad[5] else None
+    else:
+        dwp_in = dwg_in = None
+
+    # 5. Input LayerNorm (+ optional residual) backward.
+    if any(needs_grad[:4]):
+        dxn = (torch.mm(dpg_in, w_in) + torch.mm(dg_out, wg_out_h)).contiguous()
+        in_groups = min(256, max(1, (rows + 3) // 4))
+        dx2d = torch.empty((rows, c), device=dev, dtype=torch.float16)
+        dnw_in_p = torch.empty((in_groups, c), device=dev, dtype=torch.float32)
+        dnb_in_p = torch.empty((in_groups, c), device=dev, dtype=torch.float32)
+        _compile_ln_bwd("half", c, False, residual)(
+            x2d, dummy, mean_in, rstd_in, nw_in_f, dxn, dout2d if residual else dummy, dx2d, dnw_in_p, dnb_in_p, rows,
+            threads=(128, in_groups, 1),
+            group_size=(128, 1, 1),
+        )
+        dx = dx2d.reshape(n, n, c).to(dtype=x.dtype) if needs_grad[0] else None
+        dnw_in = dnw_in_p.sum(dim=0).to(dtype=nw_in.dtype) if needs_grad[2] else None
+        dnb_in = dnb_in_p.sum(dim=0).to(dtype=nb_in.dtype) if needs_grad[3] else None
+    else:
+        dx = dnw_in = dnb_in = None
+
+    return dx, None, dnw_in, dnb_in, dwp_in, dwg_in, dnw_out, dnb_out, dwp_out, dwg_out
 
 
 def mps_fused_fp16_swiglu_forward(

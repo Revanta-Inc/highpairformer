@@ -381,6 +381,29 @@ def _swiglu_bwd_single(
     )
 
 
+def _vmap_slice_input(arr: Any | None, vlead: tuple[int, ...], nbatch: int, tail_ndim: int) -> Any | None:
+    """Flatten leading vmap axes ``vlead`` into ``nbatch`` if ``arr`` is batched along ``vlead``."""
+    vlen = len(vlead)
+    if arr is not None and arr.ndim >= vlen + tail_ndim and arr.shape[:vlen] == vlead:
+        return arr.reshape(nbatch, *arr.shape[vlen:]) if tail_ndim > 1 else arr.reshape(nbatch, -1)
+    return None
+
+
+def _valid_bwd_norm_avals(pairs: tuple[tuple[Any, Any], ...], c: int, nbatch: int) -> bool:
+    return all(
+        p_a is not None
+        and dp_a is not None
+        and dp_a.dtype == p_a.dtype
+        and dp_a.ndim >= 1
+        and dp_a.shape[-1] == c
+        and dp_a.size == nbatch * c
+        and p_a.ndim >= 1
+        and p_a.shape[-1] == c
+        and p_a.size in (c, nbatch * c)
+        for p_a, dp_a in pairs
+    )
+
+
 def _register_swiglu_bwd_handler(name: str, *, residual: bool, has_update: bool, comp_name: str, eps: float) -> None:
     def handler(*args: Any, out_shapes: tuple[tuple[int, ...], ...] | None = None) -> Any:
         if has_update:
@@ -406,13 +429,8 @@ def _register_swiglu_bwd_handler(name: str, *, residual: bool, has_update: bool,
         u_b = None if update is None else update.reshape(nbatch, *update.shape[vlen:])
         dout_b = dout.reshape(nbatch, *dout.shape[vlen:])
 
-        def _maybe_batched(arr: Any, tail_ndim: int) -> Any | None:
-            if arr.ndim >= vlen + tail_ndim and arr.shape[:vlen] == vlead:
-                return arr.reshape(nbatch, *arr.shape[vlen:]) if tail_ndim > 1 else arr.reshape(nbatch, -1)
-            return None
-
-        nw_b, nb_b = _maybe_batched(nw, 1), _maybe_batched(nb, 1)
-        w12_b, w3_b = _maybe_batched(w12, 2), _maybe_batched(w3, 2)
+        nw_b, nb_b = _vmap_slice_input(nw, vlead, nbatch, 1), _vmap_slice_input(nb, vlead, nbatch, 1)
+        w12_b, w3_b = _vmap_slice_input(w12, vlead, nbatch, 2), _vmap_slice_input(w3, vlead, nbatch, 2)
         slices = [
             _swiglu_bwd_single(
                 x_b[bi],
@@ -447,20 +465,64 @@ def mark_trimul(
     eps: float,
     fallback: Callable[..., Any],
 ) -> Any:
-    """Emit a named ``jit`` node for triangle multiplication that lowers to ``highpairformer.mlx``."""
+    """Emit named ``jit`` nodes for triangle multiplication (forward + custom_vjp backward) on MLX."""
     direction = "outgoing" if outgoing else "incoming"
     has_mask = mask is not None
-    name = f"hpf_mlx_trimul_{direction}_{int(has_mask)}_{_encode_eps(eps)}"
+    tag = f"{direction}_{int(has_mask)}_{_encode_eps(eps)}"
+    name = f"hpf_mlx_trimul_{tag}"
     res_name = f"{name}_res"
+    bwd_name = f"hpf_mlx_trimul_bwd_{tag}"
 
     if name not in _CUSTOM_HANDLERS:
         _register_trimul_handler(name, direction=direction, has_mask=has_mask, eps=float(eps), residual=False)
         _register_trimul_handler(res_name, direction=direction, has_mask=has_mask, eps=float(eps), residual=True)
+    if bwd_name not in _CUSTOM_HANDLERS:
+        _register_trimul_bwd_handler(bwd_name, outgoing=outgoing, has_mask=has_mask, eps=float(eps))
 
-    w_args = weights[:8]
-    if has_mask:
-        return _named_jit(name, fallback)(z, mask, *w_args)
-    return _named_jit(name, lambda za, *ws: fallback(za, None, *ws))(z, *w_args)
+    w_args = tuple(weights[:8])
+    args = (z, *w_args, mask) if has_mask else (z, *w_args)
+    if _has_jvp_tracer(args):
+        return _call_untraced(fallback, z, mask, *w_args)
+
+    from jax.custom_derivatives import SymbolicZero
+
+    def _call_ref(*xs: Any) -> Any:
+        if has_mask:
+            za, *ws, ma = xs
+            za, ma = jax.lax.optimization_barrier((za, ma))
+            return fallback(za, ma, *ws)
+        za, *ws = xs
+        return fallback(za, None, *ws)
+
+    def _bwd_fallback(*xs: Any) -> tuple[Any, ...]:
+        if has_mask:
+            za, *ws, douta, ma = xs
+            _, pb = jax.vjp(lambda z_, *w_: fallback(z_, ma, *w_), za, *ws)
+            return pb(douta)
+        za, *ws, douta = xs
+        _, pb = jax.vjp(lambda z_, *w_: fallback(z_, None, *w_), za, *ws)
+        return pb(douta)
+
+    @jax.custom_vjp
+    def _op(*xs: Any) -> Any:
+        return _named_jit(name, _call_ref)(*xs)
+
+    def _op_fwd(*xs: Any) -> tuple[Any, tuple[Any, ...]]:
+        vals = tuple(x.value for x in xs)
+        out = _named_jit(name, _call_ref)(*vals)
+        return out, vals
+
+    def _op_bwd(res: tuple[Any, ...], dout: Any) -> tuple[Any, ...]:
+        if isinstance(dout, SymbolicZero):
+            return (None,) * len(res)
+        if has_mask:
+            za, *ws, ma = res
+            grads = _named_jit(bwd_name, _bwd_fallback)(za, *ws, dout.astype(za.dtype), ma)
+            return (*grads, None)
+        return _named_jit(bwd_name, _bwd_fallback)(*res, dout.astype(res[0].dtype))
+
+    _op.defvjp(_op_fwd, _op_bwd, symbolic_zeros=True)
+    return _op(*args)
 
 
 def _register_trimul_handler(
@@ -470,7 +532,7 @@ def _register_trimul_handler(
         from highpairformer import mlx as hpf
 
         if has_mask:
-            z, mask, nw_in, nb_in, wp_in, wg_in, nw_out, nb_out, wp_out, wg_out = args
+            z, nw_in, nb_in, wp_in, wg_in, nw_out, nb_out, wp_out, wg_out, mask = args
         else:
             z, nw_in, nb_in, wp_in, wg_in, nw_out, nb_out, wp_out, wg_out = args
             mask = None
@@ -494,6 +556,76 @@ def _register_trimul_handler(
         )
 
     _register_custom(name, handler, nin=10 if has_mask else 9, nout=1)
+
+
+def _register_trimul_bwd_handler(name: str, *, outgoing: bool, has_mask: bool, eps: float) -> None:
+    def handler(*args: Any, out_shapes: tuple[tuple[int, ...], ...] | None = None) -> Any:
+        from highpairformer.mlx.trimul import _trimul_metal_backward
+
+        if has_mask:
+            z, nw_in, nb_in, wp_in, wg_in, nw_out, nb_out, wp_out, wg_out, dout, mask = args
+        else:
+            z, nw_in, nb_in, wp_in, wg_in, nw_out, nb_out, wp_out, wg_out, dout = args
+            mask = None
+        wp_out_shape = wp_out.shape if out_shapes is None else out_shapes[-2]
+        vlead = wp_out_shape[:-2]
+        if not vlead:
+            grads = _trimul_metal_backward(
+                z,
+                mask,
+                nw_in.reshape(-1),
+                nb_in.reshape(-1),
+                wp_in,
+                wg_in,
+                nw_out.reshape(-1),
+                nb_out.reshape(-1),
+                wp_out,
+                wg_out,
+                dout,
+                eps,
+                outgoing=outgoing,
+                residual=False,
+            )
+            if out_shapes is None:
+                return grads
+            return tuple(g.reshape(shape) for g, shape in zip(grads, out_shapes, strict=True))
+
+        # Vmapped backward: compute per-batch gradients when JAX expects leading batch axes on weight grads.
+        nbatch, vlen = math.prod(vlead), len(vlead)
+        z_b = z.reshape(nbatch, *z.shape[vlen:])
+        dout_b = dout.reshape(nbatch, *dout.shape[vlen:])
+
+        mask_b = _vmap_slice_input(mask, vlead, nbatch, 2)
+        nw_in_b, nb_in_b = _vmap_slice_input(nw_in, vlead, nbatch, 1), _vmap_slice_input(nb_in, vlead, nbatch, 1)
+        wp_in_b, wg_in_b = _vmap_slice_input(wp_in, vlead, nbatch, 2), _vmap_slice_input(wg_in, vlead, nbatch, 2)
+        nw_out_b, nb_out_b = _vmap_slice_input(nw_out, vlead, nbatch, 1), _vmap_slice_input(nb_out, vlead, nbatch, 1)
+        wp_out_b, wg_out_b = _vmap_slice_input(wp_out, vlead, nbatch, 2), _vmap_slice_input(wg_out, vlead, nbatch, 2)
+        slices = [
+            _trimul_metal_backward(
+                z_b[bi],
+                mask_b[bi] if mask_b is not None else mask,
+                (nw_in_b[bi] if nw_in_b is not None else nw_in).reshape(-1),
+                (nb_in_b[bi] if nb_in_b is not None else nb_in).reshape(-1),
+                wp_in_b[bi] if wp_in_b is not None else wp_in,
+                wg_in_b[bi] if wg_in_b is not None else wg_in,
+                (nw_out_b[bi] if nw_out_b is not None else nw_out).reshape(-1),
+                (nb_out_b[bi] if nb_out_b is not None else nb_out).reshape(-1),
+                wp_out_b[bi] if wp_out_b is not None else wp_out,
+                wg_out_b[bi] if wg_out_b is not None else wg_out,
+                dout_b[bi],
+                eps,
+                outgoing=outgoing,
+                residual=False,
+            )
+            for bi in range(nbatch)
+        ]
+        assert out_shapes is not None
+        return tuple(
+            mx.stack([s[i] for s in slices], axis=0).reshape(shape)
+            for i, shape in enumerate(out_shapes)
+        )
+
+    _register_custom(name, handler, nin=11 if has_mask else 10, nout=9)
 
 
 def _biased_attention_with_lse_jax(
@@ -1979,7 +2111,7 @@ def _eval_eqn(
         if matched is not None:
             if matched.startswith(("hpf_mlx_triattn_bwd_", "hpf_mlx_biased_attn_bwd_")):
                 result = _CUSTOM_HANDLERS[matched][2](*vals, db_shape=tuple(eqn.outvars[3].aval.shape))
-            elif matched.startswith("hpf_mlx_swiglu_bwd_"):
+            elif matched.startswith(("hpf_mlx_swiglu_bwd_", "hpf_mlx_trimul_bwd_")):
                 result = _CUSTOM_HANDLERS[matched][2](
                     *vals, out_shapes=tuple(tuple(v.aval.shape) for v in eqn.outvars)
                 )
@@ -2364,17 +2496,57 @@ def _matches_swiglu_bwd_custom(jname: str, eqn: Any) -> str | None:
     ):
         return None
     nbatch = math.prod(vlead) if vlead else 1
-    for p_aval, dp_aval in ((nw_aval, dnw_aval), (nb_aval, dnb_aval)):
-        if (
-            dp_aval.dtype != p_aval.dtype
-            or dp_aval.ndim < 1
-            or dp_aval.shape[-1] != c
-            or dp_aval.size != nbatch * c
-            or p_aval.ndim < 1
-            or p_aval.shape[-1] != c
-            or p_aval.size not in (c, nbatch * c)
-        ):
+    if not _valid_bwd_norm_avals(((nw_aval, dnw_aval), (nb_aval, dnb_aval)), c, nbatch):
+        return None
+    return jname
+
+
+def _matches_trimul_bwd_custom(jname: str, eqn: Any) -> str | None:
+    has_mask = len(eqn.invars) == 11
+    in_avals = [getattr(v, "aval", None) for v in eqn.invars]
+    out_avals = [getattr(v, "aval", None) for v in eqn.outvars]
+    if any(a is None for a in in_avals) or any(a is None for a in out_avals):
+        return None
+    z_aval = in_avals[0]
+    nw_in_a, nb_in_a, wp_in_a, wg_in_a, nw_out_a, nb_out_a, wp_out_a, wg_out_a = in_avals[1:9]
+    dout_aval = in_avals[9]
+    dz_a, dnw_in_a, dnb_in_a, dwp_in_a, dwg_in_a, dnw_out_a, dnb_out_a, dwp_out_a, dwg_out_a = out_avals
+    assert z_aval is not None and dout_aval is not None and dz_a is not None
+    assert wp_in_a is not None and wg_in_a is not None and wp_out_a is not None and wg_out_a is not None
+    assert dwp_in_a is not None and dwg_in_a is not None and dwp_out_a is not None and dwg_out_a is not None
+    supported = (jnp.float32, jnp.float16, jnp.bfloat16)
+    if (
+        z_aval.dtype not in supported
+        or dout_aval.shape != z_aval.shape
+        or dz_a.shape != z_aval.shape
+        or dz_a.dtype != z_aval.dtype
+        or dwp_out_a.ndim < 2
+    ):
+        return None
+    vlead = dwp_out_a.shape[:-2]
+    vlen = len(vlead)
+    if z_aval.ndim != vlen + 3 or z_aval.shape[:vlen] != vlead:
+        return None
+    n, n2, c = z_aval.shape[-3:]
+    if n != n2 or n <= 0 or not (0 < c <= 512):
+        return None
+    if has_mask:
+        mask_a = in_avals[10]
+        if mask_a is None or mask_a.shape not in ((n, n), (*vlead, n, n)):
             return None
+    for w_a, dw_a, tail in (
+        (wp_in_a, dwp_in_a, (2 * c, c)),
+        (wg_in_a, dwg_in_a, (2 * c, c)),
+        (wp_out_a, dwp_out_a, (c, c)),
+        (wg_out_a, dwg_out_a, (c, c)),
+    ):
+        if dw_a.shape != (*vlead, *tail) or dw_a.dtype != w_a.dtype or w_a.shape not in (tail, (*vlead, *tail)):
+            return None
+    nbatch = math.prod(vlead) if vlead else 1
+    if not _valid_bwd_norm_avals(
+        ((nw_in_a, dnw_in_a), (nb_in_a, dnb_in_a), (nw_out_a, dnw_out_a), (nb_out_a, dnb_out_a)), c, nbatch
+    ):
+        return None
     return jname
 
 
@@ -2415,20 +2587,25 @@ def _matches_custom(eqn: Any) -> str | None:
     # Guard against AD-transposed jit nodes that kept the primal function name:
     # linear transposes never contain the nonlinear forward primitive (logistic/exp).
     sub = eqn.params["jaxpr"].jaxpr
+    if jname.startswith("hpf_mlx_trimul_bwd_"):
+        return _matches_trimul_bwd_custom(jname, eqn)
     if jname.startswith("hpf_mlx_trimul_"):
         z_aval = getattr(eqn.invars[0], "aval", None)
-        wp_aval = getattr(eqn.invars[-2], "aval", None)
+        wp_aval = getattr(eqn.invars[7], "aval", None)
         if z_aval is None or wp_aval is None or getattr(z_aval, "ndim", -1) != 3 or getattr(wp_aval, "ndim", -1) != 2:
             return None
-        off = 2 if len(eqn.invars) == 10 else 1
         c_in, c_out = z_aval.shape[-1], wp_aval.shape[-1]
         if not (
-            _is_channel_vec(getattr(eqn.invars[off], "aval", None), c_in)
-            and _is_channel_vec(getattr(eqn.invars[off + 1], "aval", None), c_in)
-            and _is_channel_vec(getattr(eqn.invars[off + 4], "aval", None), c_out)
-            and _is_channel_vec(getattr(eqn.invars[off + 5], "aval", None), c_out)
+            _is_channel_vec(getattr(eqn.invars[1], "aval", None), c_in)
+            and _is_channel_vec(getattr(eqn.invars[2], "aval", None), c_in)
+            and _is_channel_vec(getattr(eqn.invars[5], "aval", None), c_out)
+            and _is_channel_vec(getattr(eqn.invars[6], "aval", None), c_out)
         ):
             return None
+        if len(eqn.invars) == 10:
+            mask_aval = getattr(eqn.invars[9], "aval", None)
+            if mask_aval is None or getattr(mask_aval, "shape", None) != z_aval.shape[:2]:
+                return None
         return jname if _subjaxpr_has_prim(sub, "logistic") else None
     if jname.startswith("hpf_mlx_swiglu_bwd_"):
         return _matches_swiglu_bwd_custom(jname, eqn)
@@ -2805,7 +2982,12 @@ def _build_jaxpr_plan(jaxpr: Jaxpr) -> _JaxprPlan:
     #   (b) y = trimul(z, ...); z_out = swiglu(z, y, .) -> y = trimul_res(z, ...); z_out = swiglu(y, ...)
     for idx, eqn in enumerate(eqns):
         jname = _matches_custom(eqn)
-        if jname is None or not jname.startswith("hpf_mlx_trimul_") or jname.endswith("_res"):
+        if (
+            jname is None
+            or not jname.startswith("hpf_mlx_trimul_")
+            or jname.startswith("hpf_mlx_trimul_bwd_")
+            or jname.endswith("_res")
+        ):
             continue
         res_name = f"{jname}_res"
         if res_name not in _CUSTOM_HANDLERS:

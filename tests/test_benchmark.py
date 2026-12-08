@@ -546,6 +546,7 @@ def test_benchmark_cli_backward_and_jax_training_ops(tmp_path: Path) -> None:
     assert {r["op"] for r in bwd_rows} == {
         "triangle_attention_bwd",
         "biased_attention_bwd",
+        "triangle_multiplicative_update_bwd",
         "swiglu_transition_bwd",
     }
     assert all("reference_median_ms" in r and r["median_ms"] > 0 for r in bwd_rows)
@@ -561,6 +562,7 @@ def test_benchmark_cli_backward_and_jax_training_ops(tmp_path: Path) -> None:
     assert {r["variant"] for r in jax_rows} == {
         "triattn_vg_bnshd",
         "swiglu_vg_c64",
+        "trimul_vg_outgoing_c64",
         "ckpt_scan_4l_c64",
     }
     assert all("reference_median_ms" in r and r["median_ms"] > 0 for r in jax_rows)
