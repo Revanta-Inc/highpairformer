@@ -1757,9 +1757,12 @@ def _scatter(
     *,
     kind: str,
     dimension_numbers: Any,
+    is_key: bool = False,
     **_: Any,
 ) -> Any:
     update_window = tuple(dimension_numbers.update_window_dims)
+    if is_key:
+        update_window = (*update_window, updates.ndim - 1)
     inserted = tuple(dimension_numbers.inserted_window_dims)
     scatter_map = tuple(dimension_numbers.scatter_dims_to_operand_dims)
     op_batch = tuple(dimension_numbers.operand_batching_dims)
@@ -1933,7 +1936,8 @@ def _triangular_solve(
 
 def _dynamic_update_slice(operand: Any, update: Any, *start_indices: Any) -> Any:
     starts = [
-        max(0, min(int(s.item()), operand.shape[ax] - update.shape[ax])) for ax, s in enumerate(start_indices)
+        max(0, min(int(s.item()) if isinstance(s, mx.array) else int(s), operand.shape[ax] - update.shape[ax]))
+        for ax, s in enumerate(start_indices)
     ]
     slices = tuple(slice(st, st + sz) for st, sz in zip(starts, update.shape, strict=True))
     out = mx.array(operand)
@@ -2077,7 +2081,7 @@ def _eval_eqn(
     if (reduce_op := _REDUCE_OPS.get(name)) is not None:
         return [reduce_op(vals[0], axis=p["axes"])]
     if (scatter_kind := _SCATTER_KINDS.get(name)) is not None:
-        return [_scatter(vals[0], vals[1], vals[2], kind=scatter_kind, **p)]
+        return [_scatter(vals[0], vals[1], vals[2], kind=scatter_kind, is_key=_is_key_var(eqn.invars[0]), **p)]
 
     if name == "cbrt":
         return [mx.sign(vals[0]) * mx.power(mx.abs(vals[0]), mx.array(1.0 / 3.0, dtype=vals[0].dtype))]
@@ -2124,6 +2128,8 @@ def _eval_eqn(
         return [_nextafter(vals[0], vals[1])]
     if name == "fmuladd":
         return [vals[0] * vals[1] + vals[2]]
+    if name == "clamp":
+        return [mx.clip(vals[1], vals[0], vals[2])]
     if name == "polynomial":
         x = vals[0]
         coeffs = vals[1:]
@@ -2134,6 +2140,8 @@ def _eval_eqn(
 
     if name == "select_n":
         cond = vals[0]
+        if _is_key_var(eqn.invars[1]) and cond.ndim > 0:
+            cond = cond[..., None]
         if len(vals) == 3:
             return [mx.where(cond, vals[2], vals[1])]
         out = vals[1]
@@ -2199,11 +2207,14 @@ def _eval_eqn(
     if name == "dynamic_slice":
         return [_dynamic_slice(vals[0], *vals[1:], slice_sizes=p["slice_sizes"])]
     if name == "dynamic_update_slice":
-        return [_dynamic_update_slice(vals[0], vals[1], *vals[2:])]
+        starts = (*vals[2:], 0) if _is_key_var(eqn.invars[0]) else vals[2:]
+        return [_dynamic_update_slice(vals[0], vals[1], *starts)]
     if name == "pad":
-        return [_pad(vals[0], vals[1], padding_config=p["padding_config"])]
+        cfg = (*p["padding_config"], (0, 0, 0)) if _is_key_var(eqn.invars[0]) else p["padding_config"]
+        return [_pad(vals[0], vals[1], padding_config=cfg)]
     if name == "tile":
-        return [mx.tile(vals[0], p["reps"])]
+        reps = (*p["reps"], 1) if _is_key_var(eqn.invars[0]) else p["reps"]
+        return [mx.tile(vals[0], reps)]
     if name == "rev":
         x = vals[0]
         for ax in p["dimensions"]:
@@ -2212,6 +2223,8 @@ def _eval_eqn(
             x = x[tuple(sl)]
         return [x]
     if name == "empty":
+        if _is_key_var(eqn.outvars[0]):
+            return [mx.zeros((*p["shape"], 2), dtype=mx.uint32)]
         return [mx.zeros(p["shape"], dtype=_to_mx_dtype(p["dtype"]))]
     if name == "iota":
         dt = _to_mx_dtype(p["dtype"])
@@ -2252,6 +2265,16 @@ def _eval_eqn(
     if name == "gather":
         return [_gather(vals[0], vals[1], is_key=_is_key_var(eqn.invars[0]), **p)]
 
+    if name == "random_seed":
+        seed = vals[0]
+        if seed.dtype in (mx.int64, mx.uint64):
+            u64 = seed.view(mx.uint64)
+            hi = mx.right_shift(u64, mx.array(32, dtype=mx.uint64)).astype(mx.uint32)
+            lo = u64.astype(mx.uint32)
+        else:
+            lo = seed.astype(mx.uint32)
+            hi = mx.zeros_like(lo)
+        return [mx.stack([hi, lo], axis=-1)]
     if name == "random_split":
         return [_prng_split(vals[0], p["shape"])]
     if name == "random_fold_in":

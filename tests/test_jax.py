@@ -2011,3 +2011,78 @@ def test_checkpoint_inside_scan_dispatches_metal_for_full_pairformer_block(
     np.testing.assert_allclose(float(val_m), float(val_r), atol=1e-1, rtol=5e-2)
     for gm, gr in zip(grads_m, grads_r, strict=True):
         np.testing.assert_allclose(np.asarray(gm, np.float32), np.asarray(gr, np.float32), atol=1.5e-1, rtol=5e-2)
+
+
+@requires_mlx_metal
+def test_prng_key_select_n_and_array_ops_under_vmap() -> None:
+    """PRNG key arrays have a trailing uint32[2] axis on MLX; select_n/cond/scatter/pad/tile must match JAX."""
+
+    def fn(keys: jax.Array, flags: jax.Array, idx: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+        def step(carry_key: jax.Array, flag: jax.Array) -> tuple[jax.Array, jax.Array]:
+            k1, k2 = jax.random.split(carry_key)
+            next_key = jax.lax.cond(flag, lambda _: k1, lambda _: k2, None)
+            val = jax.random.uniform(next_key, ())
+            return next_key, val
+
+        def single(k: jax.Array, f: jax.Array) -> tuple[jax.Array, jax.Array]:
+            return jax.lax.scan(step, k, f)
+
+        final_keys, vals = jax.vmap(single)(keys, flags)
+        # Exercise N-way select_n (switch), scatter-set, dynamic_update_slice, and tile on PRNG keys.
+        k_a, k_b, k_c = jax.random.split(jax.random.key(9), 3)
+        chosen = jax.vmap(lambda i: jax.lax.switch(i, (lambda: k_a, lambda: k_b, lambda: k_c)))(idx)
+        updated = final_keys.at[1].set(k_a)
+        tiled = jnp.tile(chosen, (2,))
+        out_chosen = jax.vmap(lambda k: jax.random.uniform(k, ()))(chosen)
+        out_extra = jax.vmap(lambda k: jax.random.uniform(k, ()))(updated) + jax.vmap(
+            lambda k: jax.random.uniform(k, ())
+        )(tiled[:3])
+        return vals, out_chosen, out_extra
+
+    keys = jax.random.split(jax.random.key(42), 3)
+    flags = jnp.array([[True, False, True], [False, True, True], [True, True, False]])
+    idx = jnp.array([0, 2, 1], dtype=jnp.int32)
+    got = cueq.jit(fn)(keys, flags, idx)
+    ref = jax.jit(fn)(keys, flags, idx)
+    for g, r in zip(got, ref, strict=True):
+        np.testing.assert_allclose(np.asarray(g), np.asarray(r), atol=1e-6, rtol=1e-6)
+
+
+@requires_mlx_metal
+def test_disable_jit_honored_by_jit_and_filter_jit() -> None:
+    """jax.disable_jit() must run cueq.jit, cueq.value_and_grad, and cueq.filter_jit eagerly without tracing."""
+    import mlx.core as mx
+
+    seen: list[np.ndarray] = []
+
+    def f(x: jax.Array) -> jax.Array:
+        seen.append(np.asarray(x))
+        return x * 2.0 + 1.0
+
+    x = jnp.array([1.0, 2.0, 3.0], dtype=jnp.float32)
+    with jax.disable_jit():
+        y1 = cueq.jit(f)(x)
+        y2 = cueq.jit(f)(mx.array([1.0, 2.0, 3.0], dtype=mx.float32))
+        val, g = cueq.value_and_grad(lambda a: jnp.sum((a * 2.0 + 1.0) ** 2))(x)
+        np.testing.assert_allclose(np.asarray(y1), [3.0, 5.0, 7.0])
+        np.testing.assert_allclose(np.asarray(y2), [3.0, 5.0, 7.0])
+        np.testing.assert_allclose(float(val), 83.0)
+        np.testing.assert_allclose(np.asarray(g), [12.0, 20.0, 28.0])
+    assert len(seen) == 2
+
+    try:
+        import equinox as eqx  # noqa: F401
+    except ImportError:
+        return
+
+    seen_eqx: list[np.ndarray] = []
+
+    @cueq.filter_jit
+    def g_eqx(a: jax.Array, scale: float) -> jax.Array:
+        seen_eqx.append(np.asarray(a))
+        return a * scale
+
+    with jax.disable_jit():
+        out = g_eqx(mx.array([2.0, 4.0], dtype=mx.float32), 3.0)
+        np.testing.assert_allclose(np.asarray(out), [6.0, 12.0])
+    assert len(seen_eqx) == 1

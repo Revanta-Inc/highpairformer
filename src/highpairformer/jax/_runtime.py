@@ -223,7 +223,12 @@ def filter_jit(fn: Callable[..., Any] | None = None, *, compiler_options: Any = 
         @functools.wraps(target)
         def wrapped(*args: Any, **kwargs: Any) -> Any:
             mlx = _mlx_backend()
-            if mlx is None or mlx.is_tracing() or _has_any_tracer((args, kwargs)):
+            if (
+                mlx is None
+                or mlx.is_tracing()
+                or bool(jax.config.jax_disable_jit)
+                or _has_any_tracer((args, kwargs))
+            ):
                 args, kwargs = _materialize_jax((args, kwargs))
                 return eqx_jitted(*args, **kwargs)
             dyn, static = eqx.partition((args, kwargs), is_dynamic)
@@ -260,14 +265,20 @@ def _dispatch_jit(target: Callable[..., Any]) -> Callable[..., Any]:
     @functools.wraps(target)
     def wrapped(*args: Any, **kwargs: Any) -> Any:
         mlx = _mlx_backend()
-        use_mlx = mlx is not None and not mlx.is_tracing() and not _has_any_tracer((args, kwargs))
+        use_mlx = (
+            mlx is not None
+            and not mlx.is_tracing()
+            and not bool(jax.config.jax_disable_jit)
+            and not _has_any_tracer((args, kwargs))
+        )
         if not use_mlx:
+            args, kwargs = _materialize_jax((args, kwargs))
+            if bool(jax.config.jax_disable_jit):
+                return target(*args, **kwargs)
             leaves = jax.tree.leaves((args, kwargs))
             if all(isinstance(leaf, (jax.Array, np.ndarray)) for leaf in leaves):
                 return plain_jitted(*args, **kwargs)
         dyn, static = _partition_arrays((args, kwargs))
-        if not use_mlx:
-            dyn = _materialize_jax(dyn)
         cache = compiled_cache if use_mlx else fallback_cache
         compile_fn = (lambda fn_: mlx.compile_stage(fn_, (dyn,))) if use_mlx else jax.jit
         return _run_cached(cache, target, _combine_arrays, compile_fn, dyn, static)
