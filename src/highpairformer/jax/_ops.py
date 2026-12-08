@@ -117,6 +117,8 @@ def supports_triangle_attention(
     """Whether the active highpairformer backend has a fused triangle-attention kernel for this call."""
     backend = _runtime.active_kernel_backend()
     if backend is not None:
+        if masked and inf != 1e9:
+            return False
         fn = getattr(backend, "supports_triangle_attention", None)
         return True if fn is None else bool(fn(dtype, head_dim))
     if _runtime._mlx_backend() is not None:
@@ -128,8 +130,13 @@ def supports_swiglu(dtype: Any, channels: int, w12: jax.Array, w3: jax.Array) ->
     """Whether the active highpairformer backend has a fused SwiGLU transition kernel for this call."""
     backend = _runtime.active_kernel_backend()
     if backend is not None:
+        if jax.config.jax_default_matmul_precision is not None:
+            return False
+        fn = getattr(backend, "supports_swiglu", None)
+        if callable(fn):
+            return bool(fn(dtype, channels, w12, w3))
         fn = getattr(backend, "swiglu_bf16_supported", None)
-        if fn is None or channels > 512:
+        if fn is None:
             return False
         return bool(fn(channels, w12, w3, matmul_dtype=dtype))
     if _runtime._mlx_backend() is not None:
@@ -356,7 +363,6 @@ def triangle_attention(
     if mask is not None:
         mask = jnp.broadcast_to(mask, (b, n, 1, 1, sk))
     scale_f = 1.0 / math.sqrt(d) if scale is None else float(scale)
-    prec = Precision.DEFAULT if precision is None else Precision(int(precision))
 
     if fallback is not True and not _runtime.is_mlx_tracing():
         backend = _runtime.active_kernel_backend()
@@ -372,6 +378,8 @@ def triangle_attention(
                 layout=layout,
                 fallback=fallback,
             )
+
+    prec = Precision.DEFAULT if precision is None else Precision(int(precision))
 
     if fallback is not True and _runtime.is_mlx_tracing() and _mlx_supports_triattn(q.dtype, d):
         from highpairformer.jax import _mlx
@@ -426,14 +434,19 @@ def biased_attention(
         raise ValueError(f"head width and key length must be positive, got d={d}, sk={sk}")
     batch = tuple(q.shape[:-3])
     sq, h = int(q.shape[-3]), int(q.shape[-2])
-    jnp.broadcast_shapes(bias.shape, (*batch, h, sq, sk))
+    target_bias_shape = (*batch, h, sq, sk)
+    if bias.ndim > len(target_bias_shape):
+        raise ValueError(f"cannot broadcast bias of shape {bias.shape} to {target_bias_shape}")
+    bias_padded = (1,) * (len(target_bias_shape) - bias.ndim) + tuple(int(s) for s in bias.shape)
+    if any(b_dim not in (1, t_dim) for b_dim, t_dim in zip(bias_padded, target_bias_shape, strict=True)):
+        raise ValueError(f"cannot broadcast bias of shape {bias.shape} to {target_bias_shape}")
     mask_b = None if mask is None else jnp.broadcast_to(mask, (*batch, 1, 1, sk))
     scale_f = 1.0 / math.sqrt(d) if scale is None else float(scale)
     if fallback is not True and not _runtime.is_mlx_tracing():
         backend = _runtime.active_kernel_backend()
         if backend is not None:
-            bias_b = jnp.broadcast_to(bias, (*batch, h, sq, sk))
             if hasattr(backend, "biased_attention"):
+                bias_b = jnp.broadcast_to(bias, target_bias_shape)
                 return backend.biased_attention(
                     q,
                     k,
@@ -447,11 +460,31 @@ def biased_attention(
                 size = math.prod(batch)
                 supports = getattr(backend, "supports_triangle_attention", None)
                 if size > 0 and sq > 0 and (fallback is False or supports is None or supports(q.dtype, d)):
-                    q5 = q.reshape(size, 1, sq, h, d)
-                    k5 = k.astype(q.dtype).reshape(size, 1, sk, h, d)
-                    v5 = v.astype(q.dtype).reshape(size, 1, sk, h, d)
-                    bias5 = bias_b.reshape(size, 1, h, sq, sk)
-                    mask5 = None if mask_b is None else mask_b.reshape(size, 1, 1, 1, sk)
+                    # Map batch axes where bias is broadcast (size 1) into triangle_attention's
+                    # shared row axis N so bias is never expanded across those rows in HBM.
+                    bias_batch = bias_padded[: len(batch)]
+                    unshared = tuple(i for i, b_dim in enumerate(bias_batch) if b_dim != 1)
+                    shared = tuple(i for i, b_dim in enumerate(bias_batch) if b_dim == 1)
+                    perm = (*unshared, *shared)
+                    needs_perm = perm != tuple(range(len(batch)))
+                    b_size = math.prod(batch[i] for i in unshared)
+                    n_size = math.prod(batch[i] for i in shared)
+                    if needs_perm:
+                        axes = (*perm, len(batch), len(batch) + 1, len(batch) + 2)
+                        q_p = jnp.transpose(q, axes)
+                        k_p = jnp.transpose(k.astype(q.dtype), axes)
+                        v_p = jnp.transpose(v.astype(q.dtype), axes)
+                        m_p = None if mask_b is None else jnp.transpose(mask_b, axes)
+                    else:
+                        q_p = q
+                        k_p = k.astype(q.dtype)
+                        v_p = v.astype(q.dtype)
+                        m_p = mask_b
+                    q5 = q_p.reshape(b_size, n_size, sq, h, d)
+                    k5 = k_p.reshape(b_size, n_size, sk, h, d)
+                    v5 = v_p.reshape(b_size, n_size, sk, h, d)
+                    bias5 = jnp.broadcast_to(bias, (*bias_batch, h, sq, sk)).reshape(b_size, 1, h, sq, sk)
+                    mask5 = None if m_p is None else m_p.reshape(b_size, n_size, 1, 1, sk)
                     out = backend.triangle_attention(
                         q5,
                         k5,
@@ -462,6 +495,10 @@ def biased_attention(
                         layout="BNSHD",
                         fallback=fallback,
                     )[0]
+                    if needs_perm:
+                        inv_perm = tuple(perm.index(i) for i in range(len(batch)))
+                        out = out.reshape(*(batch[i] for i in perm), sq, h, d)
+                        return jnp.transpose(out, (*inv_perm, len(batch), len(batch) + 1, len(batch) + 2))
                     return out.reshape(q.shape)
 
     if fallback is not True and _runtime.is_mlx_tracing() and q.ndim == 4 and d <= 128:
