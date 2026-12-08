@@ -977,3 +977,64 @@ def test_triattn_d32_specialized_backward_full_and_tail(
         np.testing.assert_allclose(
             np.asarray(a.astype(mx.float32)), np.asarray(b_.astype(mx.float32)), atol=tol, rtol=tol
         )
+
+
+@pytest.mark.parametrize("dtype,tol", [(mx.float32, 2e-3), (mx.bfloat16, 4e-2)])
+@pytest.mark.parametrize("layout", ["BNHSD", "BNSHD"])
+@pytest.mark.parametrize("sk", [128, 37])
+def test_triattn_d32_nsg8_forward_parity(dtype: mx.Dtype, tol: float, layout: str, sk: int) -> None:
+    rng = np.random.default_rng(421 + sk)
+    b, r, h, sq, d = 1, 2, 4, 128, 32
+    q_shape = (b, r, sq, h, d) if layout == "BNSHD" else (b, r, h, sq, d)
+    kv_shape = (b, r, sk, h, d) if layout == "BNSHD" else (b, r, h, sk, d)
+    q = mx.array(rng.standard_normal(q_shape).astype(np.float32) * 0.5).astype(dtype)
+    k = mx.array(rng.standard_normal(kv_shape).astype(np.float32) * 0.5).astype(dtype)
+    v = mx.array(rng.standard_normal(kv_shape).astype(np.float32) * 0.5).astype(dtype)
+    bias = mx.array(rng.standard_normal((b, 1, h, sq, sk)).astype(np.float32) * 0.3)
+    mask = mx.array((rng.random((b, r, 1, 1, sk)) > 0.25).astype(np.float32))
+    out_m, lse_m, amax_m = hp.triangle_attention(q, k, v, bias, mask=mask, layout=layout, fallback=False)
+    out_r, lse_r, amax_r = hp.triangle_attention(q, k, v, bias, mask=mask, layout=layout, fallback=True)
+    mx.eval(out_m, lse_m, amax_m, out_r, lse_r, amax_r)
+    np.testing.assert_allclose(
+        np.asarray(out_m.astype(mx.float32)), np.asarray(out_r.astype(mx.float32)), atol=tol, rtol=tol
+    )
+    np.testing.assert_allclose(np.asarray(lse_m), np.asarray(lse_r), atol=tol, rtol=tol)
+    np.testing.assert_allclose(np.asarray(amax_m), np.asarray(amax_r), atol=tol, rtol=tol)
+
+
+@pytest.mark.parametrize("dtype,tol", [(mx.float32, 2e-3), (mx.float16, 3e-2), (mx.bfloat16, 1e-1)])
+@pytest.mark.parametrize("layout", ["BNHSD", "BNSHD"])
+@pytest.mark.parametrize("sq,sk", [(64, 64), (23, 37)])
+def test_triattn_d64_specialized_backward_full_and_tail(
+    monkeypatch: pytest.MonkeyPatch, dtype: mx.Dtype, tol: float, layout: str, sq: int, sk: int
+) -> None:
+    from highpairformer.mlx import triattn
+
+    dq_calls = _count_calls(monkeypatch, triattn, "_attention_bwd_dq_d64_kernel")
+    dkdv_calls = _count_calls(monkeypatch, triattn, "_attention_bwd_dkdv_d64_kernel")
+    fwd_calls = _count_calls(monkeypatch, triattn, "_attention_d64_8q_kernel")
+    rng = np.random.default_rng(433 + sq + sk)
+    b, r, h, d = 1, 4, 4, 64
+    q_shape = (b, r, sq, h, d) if layout == "BNSHD" else (b, r, h, sq, d)
+    kv_shape = (b, r, sk, h, d) if layout == "BNSHD" else (b, r, h, sk, d)
+    q = mx.array(rng.standard_normal(q_shape).astype(np.float32) * 0.5).astype(dtype)
+    k = mx.array(rng.standard_normal(kv_shape).astype(np.float32) * 0.5).astype(dtype)
+    v = mx.array(rng.standard_normal(kv_shape).astype(np.float32) * 0.5).astype(dtype)
+    bias = mx.array(rng.standard_normal((b, 1, h, sq, sk)).astype(np.float32) * 0.3)
+    mask_np = (rng.random((b, r, 1, 1, sk)) > 0.25).astype(np.float32)
+    mask_np[0, 0] = 0.0  # Exercise fully masked row path.
+    mask = mx.array(mask_np)
+    w_out = mx.array(rng.standard_normal(q_shape).astype(np.float32) * 0.25)
+
+    def loss(qa, ka, va, ba, *, fb: bool) -> mx.array:
+        out, _, _ = hp.triangle_attention(qa, ka, va, ba, mask=mask, layout=layout, fallback=fb)
+        return mx.sum(out.astype(mx.float32) * w_out)
+
+    gm = mx.grad(lambda *a: loss(*a, fb=False), argnums=(0, 1, 2, 3))(q, k, v, bias)
+    assert fwd_calls[0] == 1 and dq_calls[0] == 1 and dkdv_calls[0] == 1
+    gr = mx.grad(lambda *a: loss(*a, fb=True), argnums=(0, 1, 2, 3))(q, k, v, bias)
+    mx.eval(*gm, *gr)
+    for a, b_ in zip(gm, gr, strict=True):
+        np.testing.assert_allclose(
+            np.asarray(a.astype(mx.float32)), np.asarray(b_.astype(mx.float32)), atol=tol, rtol=tol
+        )

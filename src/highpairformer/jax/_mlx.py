@@ -471,11 +471,14 @@ def mark_trimul(
     tag = f"{direction}_{int(has_mask)}_{_encode_eps(eps)}"
     name = f"hpf_mlx_trimul_{tag}"
     res_name = f"{name}_res"
+    fwd_name = f"hpf_mlx_trimul_fwd_{tag}"
     bwd_name = f"hpf_mlx_trimul_bwd_{tag}"
 
     if name not in _CUSTOM_HANDLERS:
         _register_trimul_handler(name, direction=direction, has_mask=has_mask, eps=float(eps), residual=False)
         _register_trimul_handler(res_name, direction=direction, has_mask=has_mask, eps=float(eps), residual=True)
+    if fwd_name not in _CUSTOM_HANDLERS:
+        _register_trimul_fwd_handler(fwd_name, outgoing=outgoing, has_mask=has_mask, eps=float(eps))
     if bwd_name not in _CUSTOM_HANDLERS:
         _register_trimul_bwd_handler(bwd_name, outgoing=outgoing, has_mask=has_mask, eps=float(eps))
 
@@ -486,6 +489,8 @@ def mark_trimul(
 
     from jax.custom_derivatives import SymbolicZero
 
+    eps_f = float(eps)
+
     def _call_ref(*xs: Any) -> Any:
         if has_mask:
             za, *ws, ma = xs
@@ -494,14 +499,124 @@ def mark_trimul(
         za, *ws = xs
         return fallback(za, None, *ws)
 
+    def _fwd_fallback(*xs: Any) -> tuple[Any, ...]:
+        if has_mask:
+            za, nw_in, nb_in, wp_in, wg_in, nw_out, nb_out, wp_out, wg_out, ma = xs
+            za, ma = jax.lax.optimization_barrier((za, ma))
+        else:
+            za, nw_in, nb_in, wp_in, wg_in, nw_out, nb_out, wp_out, wg_out = xs
+            ma = None
+        n, _, c = za.shape
+        rows = n * n
+        dt = za.dtype
+        zf = za.reshape(rows, c).astype(jnp.float32)
+        mean_in = jnp.mean(zf, axis=-1)
+        rstd_in = jax.lax.rsqrt(jnp.mean((zf - mean_in[:, None]) ** 2, axis=-1) + jnp.float32(eps_f))
+        xn = (
+            (zf - mean_in[:, None]) * rstd_in[:, None] * nw_in.reshape(c).astype(jnp.float32)
+            + nb_in.reshape(c).astype(jnp.float32)
+        ).astype(dt)
+        xn_f = xn.astype(jnp.float32)
+        p_in = jnp.einsum("mc,kc->mk", xn_f, wp_in.astype(jnp.float32))
+        g_in = jnp.einsum("mc,kc->mk", xn_f, wg_in.astype(jnp.float32))
+        ab = p_in * jax.nn.sigmoid(g_in)
+        if has_mask:
+            assert ma is not None
+            ab = ab * ma.reshape(rows, 1).astype(jnp.float32)
+        packed = jnp.swapaxes(ab.astype(dt), 0, 1).reshape(2 * c, n, n)
+        a, b = packed[:c], packed[c:]
+        spec = "cik,cjk->cij" if outgoing else "cki,ckj->cij"
+        mixed_f = jnp.einsum(spec, a, b, preferred_element_type=jnp.float32)
+        mixed = mixed_f.astype(jnp.float32 if dt == jnp.float16 else dt)
+        mf = jnp.swapaxes(mixed_f.reshape(c, rows), 0, 1)
+        mean_out = jnp.mean(mf, axis=-1)
+        rstd_out = jax.lax.rsqrt(jnp.mean((mf - mean_out[:, None]) ** 2, axis=-1) + jnp.float32(eps_f))
+        mn = (
+            (mf - mean_out[:, None]) * rstd_out[:, None] * nw_out.reshape(c).astype(jnp.float32)
+            + nb_out.reshape(c).astype(jnp.float32)
+        ).astype(dt)
+        p_out = jnp.einsum("mc,kc->mk", mn.astype(jnp.float32), wp_out.astype(jnp.float32))
+        g_out = jnp.einsum("mc,kc->mk", xn_f, wg_out.astype(jnp.float32)).astype(dt)
+        out = (p_out * jax.nn.sigmoid(g_out.astype(jnp.float32))).astype(dt).reshape(n, n, c)
+        return out, xn, mean_in, rstd_in, packed, mixed, mn, mean_out, rstd_out, g_out
+
     def _bwd_fallback(*xs: Any) -> tuple[Any, ...]:
         if has_mask:
-            za, *ws, douta, ma = xs
-            _, pb = jax.vjp(lambda z_, *w_: fallback(z_, ma, *w_), za, *ws)
-            return pb(douta)
-        za, *ws, douta = xs
-        _, pb = jax.vjp(lambda z_, *w_: fallback(z_, None, *w_), za, *ws)
-        return pb(douta)
+            (
+                za, nw_in, nb_in, wp_in, wg_in, nw_out, nb_out, wp_out, wg_out,
+                outa, xna, mean_ina, rstd_ina, packeda, mixeda, mna, mean_outa, rstd_outa, g_outa,
+                douta, ma,
+            ) = xs
+        else:
+            (
+                za, nw_in, nb_in, wp_in, wg_in, nw_out, nb_out, wp_out, wg_out,
+                outa, xna, mean_ina, rstd_ina, packeda, mixeda, mna, mean_outa, rstd_outa, g_outa,
+                douta,
+            ) = xs
+            ma = None
+        n, _, c = za.shape
+        rows = n * n
+        s_out = jax.nn.sigmoid(g_outa.astype(jnp.float32))
+        dout_f = douta.reshape(rows, c).astype(jnp.float32)
+        dp_out = dout_f * s_out
+        dg_out = dout_f * outa.reshape(rows, c).astype(jnp.float32) * (1.0 - s_out)
+        mn_f = mna.astype(jnp.float32)
+        xn_f = xna.astype(jnp.float32)
+        dwp_out = jnp.einsum("mk,mc->kc", dp_out, mn_f).astype(wp_out.dtype)
+        dwg_out = jnp.einsum("mk,mc->kc", dg_out, xn_f).astype(wg_out.dtype)
+        dmn = jnp.einsum("mk,kc->mc", dp_out, wp_out.astype(jnp.float32))
+        dxn_gate = jnp.einsum("mk,kc->mc", dg_out, wg_out.astype(jnp.float32))
+
+        mf = jnp.swapaxes(mixeda.reshape(c, rows), 0, 1).astype(jnp.float32)
+        xh2 = (mf - mean_outa[:, None]) * rstd_outa[:, None]
+        dnw_out = jnp.sum(dmn * xh2, axis=0).reshape(nw_out.shape).astype(nw_out.dtype)
+        dnb_out = jnp.sum(dmn, axis=0).reshape(nb_out.shape).astype(nb_out.dtype)
+        dyw2 = dmn * nw_out.reshape(c).astype(jnp.float32)
+        dmf = (
+            dyw2
+            - jnp.mean(dyw2, axis=-1, keepdims=True)
+            - xh2 * jnp.mean(dyw2 * xh2, axis=-1, keepdims=True)
+        ) * rstd_outa[:, None]
+        dm = jnp.swapaxes(dmf, 0, 1).reshape(c, n, n)
+
+        a = packeda[:c].astype(jnp.float32)
+        b = packeda[c:].astype(jnp.float32)
+        if outgoing:
+            da = jnp.einsum("cij,cjk->cik", dm, b)
+            db = jnp.einsum("cij,cik->cjk", dm, a)
+        else:
+            da = jnp.einsum("ckj,cij->cki", b, dm)
+            db = jnp.einsum("cki,cij->ckj", a, dm)
+        dab = jnp.swapaxes(jnp.concatenate([da, db], axis=0).reshape(2 * c, rows), 0, 1)
+
+        g_in = jnp.einsum("mc,kc->mk", xn_f, wg_in.astype(jnp.float32))
+        s_in = jax.nn.sigmoid(g_in)
+        ab_f = jnp.swapaxes(packeda.reshape(2 * c, rows), 0, 1).astype(jnp.float32)
+        m_f = ma.reshape(rows, 1).astype(jnp.float32) if has_mask and ma is not None else 1.0
+        dp_in = dab * s_in * m_f
+        dg_in = dab * ab_f * (1.0 - s_in)
+        dwp_in = jnp.einsum("mk,mc->kc", dp_in, xn_f).astype(wp_in.dtype)
+        dwg_in = jnp.einsum("mk,mc->kc", dg_in, xn_f).astype(wg_in.dtype)
+        dxn = (
+            jnp.einsum("mk,kc->mc", dp_in, wp_in.astype(jnp.float32))
+            + jnp.einsum("mk,kc->mc", dg_in, wg_in.astype(jnp.float32))
+            + dxn_gate
+        )
+
+        zf = za.reshape(rows, c).astype(jnp.float32)
+        xh1 = (zf - mean_ina[:, None]) * rstd_ina[:, None]
+        dnw_in = jnp.sum(dxn * xh1, axis=0).reshape(nw_in.shape).astype(nw_in.dtype)
+        dnb_in = jnp.sum(dxn, axis=0).reshape(nb_in.shape).astype(nb_in.dtype)
+        dyw1 = dxn * nw_in.reshape(c).astype(jnp.float32)
+        dz = (
+            (
+                dyw1
+                - jnp.mean(dyw1, axis=-1, keepdims=True)
+                - xh1 * jnp.mean(dyw1 * xh1, axis=-1, keepdims=True)
+            )
+            * rstd_ina[:, None]
+        ).reshape(za.shape).astype(za.dtype)
+        return dz, dnw_in, dnb_in, dwp_in, dwg_in, dnw_out, dnb_out, dwp_out, dwg_out
 
     @jax.custom_vjp
     def _op(*xs: Any) -> Any:
@@ -509,17 +624,18 @@ def mark_trimul(
 
     def _op_fwd(*xs: Any) -> tuple[Any, tuple[Any, ...]]:
         vals = tuple(x.value for x in xs)
-        out = _named_jit(name, _call_ref)(*vals)
-        return out, vals
+        states = _named_jit(fwd_name, _fwd_fallback)(*vals)
+        return states[0], (vals, states)
 
     def _op_bwd(res: tuple[Any, ...], dout: Any) -> tuple[Any, ...]:
+        vals, states = res
         if isinstance(dout, SymbolicZero):
-            return (None,) * len(res)
+            return (None,) * len(vals)
         if has_mask:
-            za, *ws, ma = res
-            grads = _named_jit(bwd_name, _bwd_fallback)(za, *ws, dout.astype(za.dtype), ma)
+            za, *ws, ma = vals
+            grads = _named_jit(bwd_name, _bwd_fallback)(za, *ws, *states, dout.astype(za.dtype), ma)
             return (*grads, None)
-        return _named_jit(bwd_name, _bwd_fallback)(*res, dout.astype(res[0].dtype))
+        return _named_jit(bwd_name, _bwd_fallback)(*vals, *states, dout.astype(vals[0].dtype))
 
     _op.defvjp(_op_fwd, _op_bwd, symbolic_zeros=True)
     return _op(*args)
@@ -558,14 +674,53 @@ def _register_trimul_handler(
     _register_custom(name, handler, nin=10 if has_mask else 9, nout=1)
 
 
+def _register_trimul_fwd_handler(name: str, *, outgoing: bool, has_mask: bool, eps: float) -> None:
+    def handler(*args: Any) -> Any:
+        from highpairformer.mlx.trimul import _trimul_metal_forward_with_states
+
+        if has_mask:
+            z, nw_in, nb_in, wp_in, wg_in, nw_out, nb_out, wp_out, wg_out, mask = args
+        else:
+            z, nw_in, nb_in, wp_in, wg_in, nw_out, nb_out, wp_out, wg_out = args
+            mask = None
+        if z.ndim != 3 or wp_in.ndim != 2 or wp_out.ndim != 2:
+            return None
+        nw_in, nb_in, nw_out, nb_out = (w.reshape(-1) for w in (nw_in, nb_in, nw_out, nb_out))
+        return _trimul_metal_forward_with_states(
+            z,
+            mask,
+            nw_in,
+            nb_in,
+            wp_in,
+            wg_in,
+            nw_out,
+            nb_out,
+            wp_out,
+            wg_out,
+            eps,
+            outgoing=outgoing,
+            residual=False,
+        )
+
+    _register_custom(name, handler, nin=10 if has_mask else 9, nout=10)
+
+
 def _register_trimul_bwd_handler(name: str, *, outgoing: bool, has_mask: bool, eps: float) -> None:
     def handler(*args: Any, out_shapes: tuple[tuple[int, ...], ...] | None = None) -> Any:
         from highpairformer.mlx.trimul import _trimul_metal_backward
 
         if has_mask:
-            z, nw_in, nb_in, wp_in, wg_in, nw_out, nb_out, wp_out, wg_out, dout, mask = args
+            (
+                z, nw_in, nb_in, wp_in, wg_in, nw_out, nb_out, wp_out, wg_out,
+                out, xn, mean_in, rstd_in, packed, mixed, mn, mean_out, rstd_out, g_out,
+                dout, mask,
+            ) = args
         else:
-            z, nw_in, nb_in, wp_in, wg_in, nw_out, nb_out, wp_out, wg_out, dout = args
+            (
+                z, nw_in, nb_in, wp_in, wg_in, nw_out, nb_out, wp_out, wg_out,
+                out, xn, mean_in, rstd_in, packed, mixed, mn, mean_out, rstd_out, g_out,
+                dout,
+            ) = args
             mask = None
         wp_out_shape = wp_out.shape if out_shapes is None else out_shapes[-2]
         vlead = wp_out_shape[:-2]
@@ -585,6 +740,8 @@ def _register_trimul_bwd_handler(name: str, *, outgoing: bool, has_mask: bool, e
                 eps,
                 outgoing=outgoing,
                 residual=False,
+                out_no_res=out,
+                saved=(xn, mean_in, rstd_in, packed, mixed, mn, mean_out, rstd_out, g_out),
             )
             if out_shapes is None:
                 return grads
@@ -594,6 +751,11 @@ def _register_trimul_bwd_handler(name: str, *, outgoing: bool, has_mask: bool, e
         nbatch, vlen = math.prod(vlead), len(vlead)
         z_b = z.reshape(nbatch, *z.shape[vlen:])
         dout_b = dout.reshape(nbatch, *dout.shape[vlen:])
+        out_b = out.reshape(nbatch, *out.shape[vlen:])
+        saved_b = tuple(
+            t.reshape(nbatch, *t.shape[vlen:])
+            for t in (xn, mean_in, rstd_in, packed, mixed, mn, mean_out, rstd_out, g_out)
+        )
 
         mask_b = _vmap_slice_input(mask, vlead, nbatch, 2)
         nw_in_b, nb_in_b = _vmap_slice_input(nw_in, vlead, nbatch, 1), _vmap_slice_input(nb_in, vlead, nbatch, 1)
@@ -616,6 +778,18 @@ def _register_trimul_bwd_handler(name: str, *, outgoing: bool, has_mask: bool, e
                 eps,
                 outgoing=outgoing,
                 residual=False,
+                out_no_res=out_b[bi],
+                saved=(
+                    saved_b[0][bi],
+                    saved_b[1][bi],
+                    saved_b[2][bi],
+                    saved_b[3][bi],
+                    saved_b[4][bi],
+                    saved_b[5][bi],
+                    saved_b[6][bi],
+                    saved_b[7][bi],
+                    saved_b[8][bi],
+                ),
             )
             for bi in range(nbatch)
         ]
@@ -625,7 +799,7 @@ def _register_trimul_bwd_handler(name: str, *, outgoing: bool, has_mask: bool, e
             for i, shape in enumerate(out_shapes)
         )
 
-    _register_custom(name, handler, nin=11 if has_mask else 10, nout=9)
+    _register_custom(name, handler, nin=21 if has_mask else 20, nout=9)
 
 
 def _biased_attention_with_lse_jax(
@@ -2122,6 +2296,12 @@ def _eval_eqn(
                 and f"{matched}_out_only" in _CUSTOM_HANDLERS
             ):
                 result = _CUSTOM_HANDLERS[f"{matched}_out_only"][2](*vals)
+            elif (
+                matched.startswith("hpf_mlx_trimul_fwd_")
+                and len(eqn.outvars) == 1
+                and (out_only_name := matched.replace("hpf_mlx_trimul_fwd_", "hpf_mlx_trimul_", 1)) in _CUSTOM_HANDLERS
+            ):
+                result = _CUSTOM_HANDLERS[out_only_name][2](*vals)
             else:
                 result = _CUSTOM_HANDLERS[matched][2](*vals)
             if result is not None:
@@ -2502,18 +2682,22 @@ def _matches_swiglu_bwd_custom(jname: str, eqn: Any) -> str | None:
 
 
 def _matches_trimul_bwd_custom(jname: str, eqn: Any) -> str | None:
-    has_mask = len(eqn.invars) == 11
+    has_mask = len(eqn.invars) == 21
     in_avals = [getattr(v, "aval", None) for v in eqn.invars]
     out_avals = [getattr(v, "aval", None) for v in eqn.outvars]
     if any(a is None for a in in_avals) or any(a is None for a in out_avals):
         return None
     z_aval = in_avals[0]
     nw_in_a, nb_in_a, wp_in_a, wg_in_a, nw_out_a, nb_out_a, wp_out_a, wg_out_a = in_avals[1:9]
-    dout_aval = in_avals[9]
+    out_a, xn_a, mean_in_a, rstd_in_a, packed_a, mixed_a, mn_a, mean_out_a, rstd_out_a, g_out_a = in_avals[9:19]
+    dout_aval = in_avals[19]
     dz_a, dnw_in_a, dnb_in_a, dwp_in_a, dwg_in_a, dnw_out_a, dnb_out_a, dwp_out_a, dwg_out_a = out_avals
     assert z_aval is not None and dout_aval is not None and dz_a is not None
     assert wp_in_a is not None and wg_in_a is not None and wp_out_a is not None and wg_out_a is not None
     assert dwp_in_a is not None and dwg_in_a is not None and dwp_out_a is not None and dwg_out_a is not None
+    assert out_a is not None and xn_a is not None and mean_in_a is not None and rstd_in_a is not None
+    assert packed_a is not None and mixed_a is not None and mn_a is not None
+    assert mean_out_a is not None and rstd_out_a is not None and g_out_a is not None
     supported = (jnp.float32, jnp.float16, jnp.bfloat16)
     if (
         z_aval.dtype not in supported
@@ -2530,8 +2714,22 @@ def _matches_trimul_bwd_custom(jname: str, eqn: Any) -> str | None:
     n, n2, c = z_aval.shape[-3:]
     if n != n2 or n <= 0 or not (0 < c <= 512):
         return None
+    rows = n * n
+    if (
+        out_a.shape != z_aval.shape
+        or xn_a.shape != (*vlead, rows, c)
+        or mean_in_a.shape != (*vlead, rows)
+        or rstd_in_a.shape != (*vlead, rows)
+        or packed_a.shape != (*vlead, 2 * c, n, n)
+        or mixed_a.shape != (*vlead, c, n, n)
+        or mn_a.shape != (*vlead, rows, c)
+        or mean_out_a.shape != (*vlead, rows)
+        or rstd_out_a.shape != (*vlead, rows)
+        or g_out_a.shape != (*vlead, rows, c)
+    ):
+        return None
     if has_mask:
-        mask_a = in_avals[10]
+        mask_a = in_avals[20]
         if mask_a is None or mask_a.shape not in ((n, n), (*vlead, n, n)):
             return None
     for w_a, dw_a, tail in (
@@ -2580,8 +2778,11 @@ def _matches_custom(eqn: Any) -> str | None:
         and not jname.startswith("hpf_mlx_triattn_bwd_")
         and not jname.endswith("_out_only")
     )
+    is_trimul_fwd = jname.startswith("hpf_mlx_trimul_fwd_")
     if len(eqn.invars) != nin or (
-        len(eqn.outvars) not in (1, 2, 3) if is_triattn_fwd else len(eqn.outvars) != nout
+        len(eqn.outvars) not in (1, 2, 3)
+        if is_triattn_fwd
+        else (len(eqn.outvars) not in (1, 10) if is_trimul_fwd else len(eqn.outvars) != nout)
     ):
         return None
     # Guard against AD-transposed jit nodes that kept the primal function name:
@@ -2595,6 +2796,10 @@ def _matches_custom(eqn: Any) -> str | None:
         if z_aval is None or wp_aval is None or getattr(z_aval, "ndim", -1) != 3 or getattr(wp_aval, "ndim", -1) != 2:
             return None
         c_in, c_out = z_aval.shape[-1], wp_aval.shape[-1]
+        if is_trimul_fwd and len(eqn.outvars) == 10 and (
+            z_aval.shape[0] != z_aval.shape[1] or c_in != c_out or not (0 < c_in <= 512)
+        ):
+            return None
         if not (
             _is_channel_vec(getattr(eqn.invars[1], "aval", None), c_in)
             and _is_channel_vec(getattr(eqn.invars[2], "aval", None), c_in)
@@ -2987,9 +3192,11 @@ def _build_jaxpr_plan(jaxpr: Jaxpr) -> _JaxprPlan:
             or not jname.startswith("hpf_mlx_trimul_")
             or jname.startswith("hpf_mlx_trimul_bwd_")
             or jname.endswith("_res")
+            or len(eqn.outvars) != 1
         ):
             continue
-        res_name = f"{jname}_res"
+        base_name = jname.replace("hpf_mlx_trimul_fwd_", "hpf_mlx_trimul_", 1)
+        res_name = f"{base_name}_res"
         if res_name not in _CUSTOM_HANDLERS:
             continue
         z_var = eqn.invars[0]

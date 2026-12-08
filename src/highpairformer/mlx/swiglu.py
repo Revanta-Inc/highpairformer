@@ -150,7 +150,7 @@ def _splitk_tmm(a: mx.array, b: mx.array, dtype: mx.Dtype) -> mx.array:
     rows, out_m = a.shape
     out_n = b.shape[1]
     if rows >= 16384 and dtype in (mx.float16, mx.bfloat16):
-        for splits in (32, 16, 8):
+        for splits in (16, 8, 32):
             if rows % splits == 0 and splits * out_m * out_n * 4 <= (16 << 20):
                 partials = a.reshape(splits, rows // splits, out_m).swapaxes(1, 2) @ b.reshape(
                     splits, rows // splits, out_n

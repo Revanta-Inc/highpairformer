@@ -18,10 +18,13 @@ from highpairformer.kernels.metal._shaders import (
     ATTENTION_BWD_DELTA,
     ATTENTION_BWD_DKDV,
     ATTENTION_BWD_DKDV_D32,
+    ATTENTION_BWD_DKDV_D64,
     ATTENTION_BWD_DQ,
     ATTENTION_BWD_DQ_D32,
+    ATTENTION_BWD_DQ_D64,
     ATTENTION_D32_16Q,
     ATTENTION_D32_16Q_HEADER,
+    ATTENTION_D64_8Q,
 )
 from highpairformer.mlx import _metal, _tensorops
 from highpairformer.mlx._metal import SIMD_HEADER, Unavailable, metal_kernel, use_metal, with_transforms
@@ -48,6 +51,17 @@ def _attention_d32_16q_kernel(*, stats: bool = True) -> Callable:
         output_names=["out", "lse", "amax"] if stats else ["out"],
         header=("" if stats else "#define HPF_OUTPUT_ONLY 1\n") + SIMD_HEADER + ATTENTION_D32_16Q_HEADER,
         source=ATTENTION_D32_16Q,
+    )
+
+
+@cache
+def _attention_d64_8q_kernel(*, stats: bool = True) -> Callable:
+    return metal_kernel(
+        name="hpf_triangle_attention_d64_8q" if stats else "hpf_biased_attention_d64_8q",
+        input_names=["q", "k", "v", "bias", "keep", "scale"],
+        output_names=["out", "lse", "amax"] if stats else ["out"],
+        header=("" if stats else "#define HPF_OUTPUT_ONLY 1\n") + SIMD_HEADER,
+        source=ATTENTION_D64_8Q,
     )
 
 
@@ -107,6 +121,17 @@ def _attention_bwd_dkdv_kernel() -> Callable:
 
 
 @cache
+def _attention_bwd_dq_d64_kernel() -> Callable:
+    return metal_kernel(
+        name="hpf_attention_bwd_dq_d64",
+        input_names=["q", "k", "v", "bias", "lse", "delta", "dout", "keep", "any_mask", "scale"],
+        output_names=["dq"],
+        header=SIMD_HEADER,
+        source=ATTENTION_BWD_DQ_D64,
+    )
+
+
+@cache
 def _attention_bwd_dkdv_d32_kernel() -> Callable:
     return metal_kernel(
         name="hpf_attention_bwd_dkdv_d32",
@@ -114,6 +139,17 @@ def _attention_bwd_dkdv_d32_kernel() -> Callable:
         output_names=["dk", "dv", "db"],
         header=SIMD_HEADER,
         source=ATTENTION_BWD_DKDV_D32,
+    )
+
+
+@cache
+def _attention_bwd_dkdv_d64_kernel() -> Callable:
+    return metal_kernel(
+        name="hpf_attention_bwd_dkdv_d64",
+        input_names=["q", "k", "v", "bias", "lse", "delta", "dout", "keep", "any_mask", "scale", "groups"],
+        output_names=["dk", "dv", "db"],
+        header=SIMD_HEADER,
+        source=ATTENTION_BWD_DKDV_D64,
     )
 
 
@@ -193,7 +229,7 @@ def _simd_backward(
     any_mask = mx.any(keep, axis=-1) if has_mask else mx.array([[True]])
 
     if d32:
-        dq_full_tiles = sq % 64 == 0 and sk % 16 == 0
+        dq_full_tiles = sq % 64 == 0 and sk % 32 == 0
         dq = _attention_bwd_dq_d32_kernel()(
             inputs=[q, k, v, bias, lse32, delta, dout_t, keep, any_mask, scale],
             template=[
@@ -223,6 +259,39 @@ def _simd_backward(
                 ("FullTiles", dkdv_full_tiles),
             ],
             grid=(128 * ((sk + 63) // 64), batch * groups, heads),
+            threadgroup=(128, 1, 1),
+            output_shapes=[k.shape, v.shape, (batch, groups, heads, sq, sk)],
+            output_dtypes=[k.dtype, v.dtype, mx.float32],
+        )
+    elif width == 64:
+        dq_full_tiles = sq % 32 == 0 and sk % 16 == 0
+        dq = _attention_bwd_dq_d64_kernel()(
+            inputs=[q, k, v, bias, lse32, delta, dout_t, keep, any_mask, scale],
+            template=[
+                ("T", q.dtype),
+                ("SequenceMajor", sequence_major),
+                ("HasMask", has_mask),
+                ("AdditiveMask", additive_mask),
+                ("FullTiles", dq_full_tiles),
+            ],
+            grid=(128 * ((sq + 31) // 32), batch * rows, heads),
+            threadgroup=(128, 1, 1),
+            output_shapes=[q.shape],
+            output_dtypes=[q.dtype],
+        )[0]
+
+        groups = attention_bwd_groups(batch, rows, heads, sq, sk)
+        dkdv_full_tiles = sq % 16 == 0 and sk % 32 == 0
+        dk, dv, db_partial = _attention_bwd_dkdv_d64_kernel()(
+            inputs=[q, k, v, bias, lse32, delta, dout_t, keep, any_mask, scale, mx.array(groups, mx.uint32)],
+            template=[
+                ("T", q.dtype),
+                ("SequenceMajor", sequence_major),
+                ("HasMask", has_mask),
+                ("AdditiveMask", additive_mask),
+                ("FullTiles", dkdv_full_tiles),
+            ],
+            grid=(128 * ((sk + 31) // 32), batch * groups, heads),
             threadgroup=(128, 1, 1),
             output_shapes=[k.shape, v.shape, (batch, groups, heads, sq, sk)],
             output_dtypes=[k.dtype, v.dtype, mx.float32],
@@ -307,7 +376,10 @@ def _simd_forward(
     if tile is None and q.shape[-1] == 32:
         caps = _metal.gpu_capabilities()
         widen_bf16 = q.dtype == mx.bfloat16 and not caps.dynamic_caching
-        full_tiles = sq % 64 == 0 and sk % 16 == 0
+        nsg = 8 if (q.dtype != mx.float16 and sq >= 128 and sq % 128 == 0) else 4
+        bq = nsg * 16
+        threads = nsg * 32
+        full_tiles = sq % bq == 0 and sk % 16 == 0
         shape = (batch, rows, heads, sq, 1)
         return _attention_d32_16q_kernel(stats=stats)(
             inputs=[q, k, v, bias, keep, scale],
@@ -317,8 +389,28 @@ def _simd_forward(
                 ("HasMask", has_mask),
                 ("WidenBF16", widen_bf16),
                 ("FullTiles", full_tiles),
+                ("NSG", nsg),
             ],
-            grid=(128 * ((sq + 63) // 64), batch * rows, heads),
+            grid=(threads * ((sq + bq - 1) // bq), batch * rows, heads),
+            threadgroup=(threads, 1, 1),
+            output_shapes=[q.shape, shape, shape] if stats else [q.shape],
+            output_dtypes=[q.dtype, mx.float32, mx.float32] if stats else [q.dtype],
+        )
+    if tile is None and q.shape[-1] == 64:
+        caps = _metal.gpu_capabilities()
+        widen_bf16 = q.dtype == mx.bfloat16 and not caps.dynamic_caching
+        full_tiles = sq % 32 == 0 and sk % 16 == 0
+        shape = (batch, rows, heads, sq, 1)
+        return _attention_d64_8q_kernel(stats=stats)(
+            inputs=[q, k, v, bias, keep, scale],
+            template=[
+                ("T", q.dtype),
+                ("SequenceMajor", sequence_major),
+                ("HasMask", has_mask),
+                ("WidenBF16", widen_bf16),
+                ("FullTiles", full_tiles),
+            ],
+            grid=(128 * ((sq + 31) // 32), batch * rows, heads),
             threadgroup=(128, 1, 1),
             output_shapes=[q.shape, shape, shape] if stats else [q.shape],
             output_dtypes=[q.dtype, mx.float32, mx.float32] if stats else [q.dtype],
