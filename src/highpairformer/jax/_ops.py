@@ -29,6 +29,7 @@ __all__ = [
     "swiglu_transition",
     "triangle_attention",
     "triangle_multiplicative_update",
+    "weighted_rigid_align",
     "windowed_biased_attention",
 ]
 
@@ -872,6 +873,9 @@ def _weighted_rigid_align_reference(
     eye3 = jnp.broadcast_to(jnp.eye(3, dtype=jnp.float32), rot.shape)
     rot = jnp.where(degenerate[..., None, None], eye3, rot)
     if stop_alignment_gradient:
+        # Stop gradients through the fitted rotation and destination centroid while keeping
+        # gradient flow through the source centering (sc), giving a translation-invariant
+        # gradient w.r.t. src matching AlphaFold3/Boltz/mufold weighted_rigid_align.
         rot = jax.lax.stop_gradient(rot)
         dc = jax.lax.stop_gradient(dc)
     return (jnp.einsum("...ni,...ji->...nj", s0, rot, preferred_element_type=jnp.float32) + dc).astype(out_dtype)
