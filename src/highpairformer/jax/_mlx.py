@@ -1592,6 +1592,8 @@ _CUSTOM_AD_CALL_PRIMS = ("custom_jvp_call", "custom_vjp_call")
 _CUSTOM_DISPATCH_PRIMS = ("jit", *_CUSTOM_AD_CALL_PRIMS)
 _WRAPPER_PRIMS = (*_CUSTOM_AD_CALL_PRIMS, "remat2", "eval_jaxpr", "closed_call", "linear_call", "hpf_linear_call")
 _HEAVY_CUSTOM_PREFIXES = ("hpf_mlx_trimul_", "hpf_mlx_triattn_", "hpf_mlx_swiglu_")
+# A heavy custom op's outputs this large are evaluated eagerly so the lazy graph does not hold them.
+_FLUSH_BYTES = 16 << 20
 if mx is not None:
     _NP_TO_MX = {
         np.dtype(np.bool_): mx.bool_,
@@ -3970,8 +3972,16 @@ def _get_scan_plan(
 
 
 def _is_heavy_pair_custom(jname: str, eqn: Any) -> bool:
-    if jname.startswith(("hpf_mlx_trimul_", "hpf_mlx_triattn_")):
+    if jname.startswith("hpf_mlx_trimul_"):
         return True
+    if jname.startswith("hpf_mlx_triattn_"):
+        # mx.compile cannot flush outputs mid-graph, so only those the eager path would flush keep a scan uncompiled:
+        # the diffusion transformer's token attention is far smaller and must not keep its denoising loop uncompiled.
+        return any(
+            (aval := getattr(var, "aval", None)) is None
+            or math.prod(aval.shape) * jnp.dtype(aval.dtype).itemsize >= _FLUSH_BYTES
+            for var in eqn.outvars
+        )
     if jname.startswith("hpf_mlx_swiglu_"):
         x_aval = getattr(eqn.invars[0], "aval", None)
         if x_aval is None:
@@ -4222,7 +4232,7 @@ def _eval_jaxpr(
             for dead in release_after[idx]:
                 env.pop(dead, None)
         if heavy_custom and not in_compile:
-            large_outs = [v for v in out_vals if isinstance(v, mx.array) and v.nbytes >= (16 << 20)]
+            large_outs = [v for v in out_vals if isinstance(v, mx.array) and v.nbytes >= _FLUSH_BYTES]
             if large_outs:
                 mx.eval(*large_outs)
         if local_frontier is not None and any(isinstance(v, mx.array) for v in out_vals):

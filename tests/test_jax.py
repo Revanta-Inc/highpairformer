@@ -689,6 +689,26 @@ def test_dynamic_slice_compilable_in_scan_with_clamping() -> None:
 
 
 @requires_mlx_metal
+@pytest.mark.parametrize("rows,n,compilable", [(1, 76, True), (256, 256, False)])
+def test_triangle_attention_keeps_a_scan_uncompiled_only_when_its_output_is_flushed(
+    rows: int, n: int, compilable: bool
+) -> None:
+    # A diffusion transformer's token attention (one row) used to keep its whole denoising loop uncompiled.
+    q = jnp.zeros((1, rows, n, 4, 32), jnp.bfloat16)
+    bias = jnp.zeros((1, 1, 4, n, n), jnp.float32)
+
+    def run(x: jax.Array, b: jax.Array) -> jax.Array:
+        def step(carry: jax.Array, _: None) -> tuple[jax.Array, None]:
+            return cueq.triangle_attention(carry, carry, carry, b, layout="BNSHD")[0], None
+
+        return jax.lax.scan(step, x, None, length=3)[0]
+
+    exe = _mlx.compile_stage(run, (q, bias))
+    (scan,) = [e for e in exe._closed.jaxpr.eqns if e.primitive.name == "scan"]
+    assert (_mlx._compilable_scan_cost(scan.params["jaxpr"].jaxpr) is not None) == compilable
+
+
+@requires_mlx_metal
 def test_nested_uncompiled_outer_jaxpr_releases_dead_buffers_before_scan() -> None:
     """Dead tensors from an uncompiled outer Jaxpr must not stay pinned while an inner scan executes."""
     import mlx.core as mx
