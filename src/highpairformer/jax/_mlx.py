@@ -32,6 +32,7 @@ __all__ = [
     "MlxStageExecutable",
     "available",
     "compile_stage",
+    "evict_cached_arrays",
     "is_tracing",
     "mark_attention",
     "mark_factored_swiglu_gather",
@@ -42,6 +43,7 @@ __all__ = [
     "mark_windowed_attention",
     "mx_to_jax",
     "supports_swiglu",
+    "supports_swiglu_transition",
     "to_jax_aval",
     "tracing",
 ]
@@ -406,6 +408,9 @@ def supports_swiglu(dtype: Any, channels: int, w12: Any, w3: Any) -> bool:
         and w3.shape == (channels, hidden)
         and w12.shape == (2 * hidden, channels)
     )
+
+
+supports_swiglu_transition = supports_swiglu
 
 
 def _encode_eps(eps: float) -> str:
@@ -1700,6 +1705,22 @@ if mx is not None:
 _ARRAY_CACHE: dict[int, tuple[weakref.ref[Any], Any]] = {}
 
 
+def evict_cached_arrays(tree: Any) -> int:
+    """Evict cached MLX array mirrors for leaves in ``tree`` and return total bytes evicted."""
+    evicted = 0
+    seen: set[int] = set()
+    for leaf in jax.tree.leaves(tree):
+        key = id(leaf)
+        entry = _ARRAY_CACHE.get(key)
+        if entry is not None and entry[0]() is leaf:
+            _ARRAY_CACHE.pop(key, None)
+            arr = entry[1]
+            if id(arr) not in seen:
+                seen.add(id(arr))
+                evicted += int(getattr(arr, "nbytes", 0))
+    return evicted
+
+
 def _to_mx_dtype(dtype: Any) -> Any:
     if dtype == jax.float0:
         return mx.bool_
@@ -1748,7 +1769,13 @@ def _to_mx(value: Any, *, cache: bool = True) -> Any:
             return entry[1]
         arr = _np_to_mx(np.asarray(value))
         try:
-            ref = weakref.ref(value, lambda _, k=key: _ARRAY_CACHE.pop(k, None))
+
+            def _evict_key(ref: Any, k: int = key) -> None:
+                cur = _ARRAY_CACHE.get(k)
+                if cur is not None and cur[0] is ref:
+                    _ARRAY_CACHE.pop(k, None)
+
+            ref = weakref.ref(value, _evict_key)
             _ARRAY_CACHE[key] = (ref, arr)
         except TypeError:
             pass

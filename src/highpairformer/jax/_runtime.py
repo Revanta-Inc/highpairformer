@@ -23,10 +23,15 @@ __all__ = [
     "active_backend",
     "active_kernel_backend",
     "available",
+    "device_mem_info",
+    "evict_cached_arrays",
+    "evict_stage_graphs",
     "filter_jit",
     "grad",
     "is_mlx_array",
     "is_mlx_tracing",
+    "is_stage_array",
+    "is_stage_tracing",
     "jit",
     "to_abstract",
     "value_and_grad",
@@ -38,6 +43,11 @@ def is_mlx_array(x: Any) -> bool:
     mod = sys.modules.get("mlx.core")
     arr_type = getattr(mod, "array", None)
     return arr_type is not None and isinstance(x, arr_type)
+
+
+def is_stage_array(x: Any) -> bool:
+    """Whether ``x`` is a backend-resident stage array (e.g. ``mlx.core.array``)."""
+    return is_mlx_array(x)
 
 
 def _map_mlx_leaves(tree: Any, attr: str) -> Any:
@@ -132,6 +142,29 @@ def is_mlx_tracing() -> bool:
     return bool(mlx is not None and mlx.is_tracing())
 
 
+def is_stage_tracing() -> bool:
+    """Whether a stage is currently being traced into a Jaxpr for stage-backend execution."""
+    return is_mlx_tracing()
+
+
+def evict_cached_arrays(tree: Any) -> int:
+    """Evict cached backend mirrors for leaves in ``tree`` and return total device bytes evicted."""
+    mlx = sys.modules.get("highpairformer.jax._mlx")
+    if mlx is not None:
+        return int(mlx.evict_cached_arrays(tree))
+    return 0
+
+
+def evict_stage_graphs() -> None:
+    """Release captured backend stage graphs while preserving cached weights (no-op when unused)."""
+    return None
+
+
+def device_mem_info() -> tuple[int, int] | None:
+    """Return ``(free_bytes, total_bytes)`` for the active accelerator device, or ``None`` if unavailable."""
+    return None
+
+
 def _has_any_tracer(tree: Any) -> bool:
     return any(isinstance(leaf, jax.core.Tracer) for leaf in jax.tree.leaves(tree))
 
@@ -210,7 +243,7 @@ def filter_jit(fn: Callable[..., Any] | None = None, *, compiler_options: Any = 
     import equinox as eqx
 
     def is_dynamic(leaf: Any) -> bool:
-        return eqx.is_array(leaf) or is_mlx_array(leaf)
+        return eqx.is_array(leaf) or is_stage_array(leaf)
 
     def decorate(target: Callable[..., Any]) -> Callable[..., Any]:
         eqx_jitted = (
@@ -223,12 +256,7 @@ def filter_jit(fn: Callable[..., Any] | None = None, *, compiler_options: Any = 
         @functools.wraps(target)
         def wrapped(*args: Any, **kwargs: Any) -> Any:
             mlx = _mlx_backend()
-            if (
-                mlx is None
-                or mlx.is_tracing()
-                or bool(jax.config.jax_disable_jit)
-                or _has_any_tracer((args, kwargs))
-            ):
+            if mlx is None or mlx.is_tracing() or bool(jax.config.jax_disable_jit) or _has_any_tracer((args, kwargs)):
                 args, kwargs = _materialize_jax((args, kwargs))
                 return eqx_jitted(*args, **kwargs)
             dyn, static = eqx.partition((args, kwargs), is_dynamic)
@@ -242,7 +270,7 @@ def filter_jit(fn: Callable[..., Any] | None = None, *, compiler_options: Any = 
 
 
 def _is_array_leaf(x: Any) -> bool:
-    return isinstance(x, (jax.Array, np.ndarray, jax.ShapeDtypeStruct)) or is_mlx_array(x)
+    return isinstance(x, (jax.Array, np.ndarray, jax.ShapeDtypeStruct)) or is_stage_array(x)
 
 
 def _partition_arrays(tree: Any) -> tuple[Any, Any]:

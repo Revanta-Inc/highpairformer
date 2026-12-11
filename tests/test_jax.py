@@ -2604,3 +2604,79 @@ def test_jax_weighted_rigid_align_dispatch_vmap_and_grad(monkeypatch: pytest.Mon
         dtype=np.float32,
     )
     np.testing.assert_allclose(got_sw, ref_sw, atol=2e-2, rtol=2e-2)
+
+
+def test_canonical_predicates_stage_helpers_and_unbiased_attention(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert hpf_jax.supports_triangle_multiplicative_update is hpf_jax.supports_trimul
+    assert hpf_jax.supports_swiglu_transition is hpf_jax.supports_swiglu
+
+    # CPU-only context (no kernel backend, no MLX): all predicates return False and helpers are safe no-ops.
+    monkeypatch.setattr(_runtime, "active_kernel_backend", lambda: None)
+    monkeypatch.setattr(_runtime, "_mlx_backend", lambda: None)
+    x = jnp.zeros((8, 8, 64), jnp.bfloat16)
+    w12 = jnp.zeros((256, 64), jnp.bfloat16)
+    w3 = jnp.zeros((64, 128), jnp.bfloat16)
+    assert not hpf_jax.supports_triangle_multiplicative_update(x)
+    assert not hpf_jax.supports_biased_attention(jnp.bfloat16, 32)
+    assert not hpf_jax.supports_unbiased_attention()
+    assert not hpf_jax.supports_swiglu_transition(jnp.bfloat16, 64, w12, w3)
+    assert not hpf_jax.supports_windowed_biased_attention()
+    assert not hpf_jax.supports_factored_swiglu_gather()
+    assert not hpf_jax.is_stage_array(x)
+    assert not hpf_jax.is_stage_tracing()
+    assert hpf_jax.evict_stage_graphs() is None
+    assert hpf_jax.device_mem_info() is None
+
+    # Plugin kernel backend dispatch respects canonical predicate names.
+    fake_backend = types.SimpleNamespace(
+        supports_triangle_multiplicative_update=lambda arr, **_kw: arr.shape[-1] == 64,
+        supports_biased_attention=lambda dt, d: dt == jnp.bfloat16 and d == 32,
+        supports_unbiased_attention=lambda: True,
+        supports_windowed_biased_attention=lambda dt, d: dt == jnp.bfloat16 and d == 32,
+        supports_factored_swiglu_gather=lambda: True,
+    )
+    monkeypatch.setattr(_runtime, "active_kernel_backend", lambda: fake_backend)
+    assert hpf_jax.supports_triangle_multiplicative_update(x)
+    assert hpf_jax.supports_biased_attention(jnp.bfloat16, 32)
+    assert not hpf_jax.supports_biased_attention(jnp.bfloat16, 32, has_bias=False)
+    assert hpf_jax.supports_unbiased_attention()
+    assert hpf_jax.supports_windowed_biased_attention(jnp.bfloat16, 32)
+    assert not hpf_jax.supports_windowed_biased_attention(jnp.bfloat16, 64)
+    assert hpf_jax.supports_factored_swiglu_gather()
+
+    # biased_attention(..., bias=None) matches an explicit zero bias.
+    monkeypatch.setattr(_runtime, "active_kernel_backend", lambda: None)
+    rng = np.random.default_rng(909)
+    q = jnp.asarray(rng.standard_normal((2, 8, 4, 16)).astype(np.float32))
+    k = jnp.asarray(rng.standard_normal((2, 8, 4, 16)).astype(np.float32))
+    v = jnp.asarray(rng.standard_normal((2, 8, 4, 16)).astype(np.float32))
+    mask = jnp.asarray(rng.random((2, 1, 1, 8)) > 0.25)
+    got = hpf_jax.biased_attention(q, k, v, None, mask=mask)
+    ref = hpf_jax.biased_attention(q, k, v, jnp.zeros((2, 4, 8, 8), jnp.float32), mask=mask, fallback=True)
+    np.testing.assert_allclose(np.asarray(got), np.asarray(ref), atol=1e-5, rtol=1e-5)
+
+
+@requires_mlx_metal
+def test_mlx_stage_helpers_and_evict_cached_arrays() -> None:
+    import mlx.core as mx
+
+    assert hpf_jax.supports_biased_attention(jnp.bfloat16, 32)
+    assert not hpf_jax.supports_biased_attention(jnp.bfloat16, 32, has_bias=False)
+    assert not hpf_jax.supports_unbiased_attention()
+    assert hpf_jax.supports_windowed_biased_attention(jnp.bfloat16, 32)
+    assert hpf_jax.supports_factored_swiglu_gather()
+
+    arr_mx = mx.zeros((4,), dtype=mx.float32)
+    assert hpf_jax.is_stage_array(arr_mx)
+    assert not hpf_jax.is_stage_tracing()
+    with _mlx.tracing():
+        assert hpf_jax.is_stage_tracing()
+
+    w = jnp.ones((32, 32), dtype=jnp.float32)
+    _mlx._ARRAY_CACHE.clear()
+    _ = hpf_jax.jit(lambda a, x: a @ x)(w, jnp.ones((32, 4), dtype=jnp.float32))
+    assert id(w) in _mlx._ARRAY_CACHE
+    freed = hpf_jax.evict_cached_arrays({"w": w})
+    assert freed == w.nbytes
+    assert id(w) not in _mlx._ARRAY_CACHE
+    assert hpf_jax.evict_cached_arrays({"w": w}) == 0
