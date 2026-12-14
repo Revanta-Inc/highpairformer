@@ -161,8 +161,10 @@ def _splitk_tmm(a: mx.array, b: mx.array, dtype: mx.Dtype) -> mx.array:
 
 
 def _uses_up_gate_16bit(comp: mx.Dtype, rows: int, channels: int, hidden: int) -> bool:
+    # Without native 16-bit tiles (BF16 on GPUs lacking dynamic caching) the fused kernel stages FP32
+    # tiles and loses to Steel GEMM + gate at wide channels (~10% at C=512), so it needs native tiles.
     return (
-        comp in (mx.float16, mx.bfloat16)
+        (comp == mx.float16 or (comp == mx.bfloat16 and _metal.gpu_capabilities().dynamic_caching))
         and channels % 32 == 0
         and hidden % 32 == 0
         and rows * 2 * hidden * comp.size >= (64 << 20)
@@ -189,8 +191,7 @@ def _swiglu_metal_backward(
     dout_c = dout.astype(comp)
     dg = dout_c @ w3
     if _uses_up_gate_16bit(comp, rows, channels, hidden):
-        native_tile = comp == mx.float16 or _metal.gpu_capabilities().dynamic_caching
-        dab, g = _run_up_gate_bwd_16bit(xn, w12, dg, comp, native_tile, save_g=True)
+        dab, g = _run_up_gate_bwd_16bit(xn, w12, dg, comp, native_tile=True, save_g=True)
     else:
         ab = xn @ w12.T
         dab, g = _run_gate_bwd(ab, dg, save_g=True)
@@ -316,8 +317,7 @@ def _metal_swiglu_generic(has_update: bool, residual: bool, comp: mx.Dtype, stre
             normalized = norm(*args) if update is None else norm(*args, update.reshape(1, rows, channels))
         norm_2d = normalized.reshape(rows, channels)
         if _uses_up_gate_16bit(comp, rows, channels, hidden):
-            native_tile = comp == mx.float16 or _metal.gpu_capabilities().dynamic_caching
-            gated = _run_up_gate_16bit(norm_2d, w12_c, comp, native_tile)
+            gated = _run_up_gate_16bit(norm_2d, w12_c, comp, native_tile=True)
         else:
             gated = _gate()(norm_2d @ w12_c.T)
         if residual and update is None and stream_dtype == comp:
