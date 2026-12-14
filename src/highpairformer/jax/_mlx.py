@@ -2003,6 +2003,10 @@ def _dot_general(lhs: Any, rhs: Any, *, dimension_numbers: Any, preferred_elemen
 
     # Fused 16-bit -> FP32 GEMM when preferred_element_type=float32 on large fp16/bf16 operands
     # with enough output tiles to saturate the GPU (avoids serial-K regressions on small dW).
+    # Without native 16-bit tiles (BF16 on GPUs lacking dynamic caching) the kernel stages FP32 tiles
+    # and runs ~2x slower than the FP32 upcast + Steel GEMM below, so those GPUs take the upcast.
+    from highpairformer.mlx import _metal
+
     out_tiles = b_size * ((m_size + 63) // 64) * ((n_size + 63) // 64)
     if (
         target_dtype == mx.float32
@@ -2018,15 +2022,13 @@ def _dot_general(lhs: Any, rhs: Any, *, dimension_numbers: Any, preferred_elemen
         and m_size < (1 << 31)
         and n_size < (1 << 29)
         and _mlx_on_gpu()
+        and (lhs.dtype == mx.float16 or _metal.gpu_capabilities().dynamic_caching)
     ):
-        from highpairformer.mlx import _metal
-
         a_3d = lhs.reshape(b_size, m_size, k_size)
         b_3d = rhs.reshape(b_size, n_size, k_size) if trans_b else rhs.reshape(b_size, k_size, n_size)
-        native_tile = lhs.dtype == mx.float16 or _metal.gpu_capabilities().dynamic_caching
         out = _gemm_16_to_fp32_kernel()(
             inputs=[a_3d, b_3d],
-            template=[("T", lhs.dtype), ("TransB", trans_b), ("NativeTile", native_tile)],
+            template=[("T", lhs.dtype), ("TransB", trans_b), ("NativeTile", True)],
             grid=(128 * ((n_size + 63) // 64), (m_size + 63) // 64, b_size),
             threadgroup=(128, 1, 1),
             output_shapes=[(b_size, m_size, n_size)],
