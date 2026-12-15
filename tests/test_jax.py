@@ -2690,3 +2690,36 @@ def test_trimul_workspace_bytes_counts_the_updates_pair_sized_buffers_and_plans_
     assert 3 * ws < (hpf_jax.trimul_workspace_bytes(192, c, jnp.bfloat16) or 0) <= 4 * ws
     plan = jax.jit(lambda x: x * hpf_jax.trimul_workspace_bytes(x.shape[0], x.shape[-1], x.dtype))
     assert plan(jnp.ones((96, 2, c), jnp.float32))[0, 0, 0] == hpf_jax.trimul_workspace_bytes(96, c, jnp.float32)
+
+
+def _host_residual_case() -> tuple[tuple[jax.Array, jax.Array], jax.Array, jax.Array]:
+    x = jnp.arange(10 * 3 * 2, dtype=jnp.float32).reshape(10, 3, 2) / 7
+    return (x, -x[..., :1]), x, x.sum()
+
+
+def _host_residual(pair: tuple[jax.Array, jax.Array], x: jax.Array, scale: jax.Array) -> jax.Array:
+    return hpf_jax.host_residual(
+        pair, lambda a, s: jnp.tanh(a) * s, lambda p, y, _i0, _size: p[0] + p[1] * y, x, scale, chunk_size=4
+    )
+
+
+def test_host_residual_matches_the_device_residual_and_moves_its_input_to_host() -> None:
+    pair, x, scale = _host_residual_case()
+    want = pair[0] + pair[1] * (jnp.tanh(x) * scale)
+    np.testing.assert_allclose(jax.jit(_host_residual)(pair, x, scale), want, rtol=1e-6)
+    assert jax.jit(_host_residual)((x[:0], x[:0, :, :1]), x[:0], scale).shape == (0, 3, 2)
+
+    jaxpr = jax.make_jaxpr(lambda p, s: _host_residual(p, p[0] + 1, s))(pair, scale).jaxpr
+    names = [e.primitive.name for e in jaxpr.eqns]
+    barrier = names.index("optimization_barrier")
+    # The pair goes to host before the barrier, and nothing after it reads the device copy.
+    assert any("Host" in str(e.params.get("devices")) for e in jaxpr.eqns[:barrier] if e.primitive.name == "device_put")
+    assert all(v not in e.invars for v in jaxpr.invars[:2] for e in jaxpr.eqns[barrier:])
+
+
+def test_host_residual_moves_nothing_on_unified_memory(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_runtime, "is_mlx_tracing", lambda: True)
+    pair, x, scale = _host_residual_case()
+    jaxpr = jax.make_jaxpr(lambda *a: _host_residual(*a))(pair, x, scale).jaxpr  # not the cached trace
+    assert not any(e.primitive.name == "device_put" for e in jaxpr.eqns)
+    np.testing.assert_allclose(_host_residual(pair, x, scale), pair[0] + pair[1] * (jnp.tanh(x) * scale), rtol=1e-6)
