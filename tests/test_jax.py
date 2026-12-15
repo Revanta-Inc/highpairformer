@@ -2680,3 +2680,13 @@ def test_mlx_stage_helpers_and_evict_cached_arrays() -> None:
     assert freed == w.nbytes
     assert id(w) not in _mlx._ARRAY_CACHE
     assert hpf_jax.evict_cached_arrays({"w": w}) == 0
+
+
+def test_trimul_workspace_bytes_counts_the_updates_pair_sized_buffers_and_plans_inside_a_trace() -> None:
+    c = 32
+    ws = hpf_jax.trimul_workspace_bytes(96, c, jnp.bfloat16) or 0
+    # At least the output pair, and pair-sized buffers dominate: doubling n nearly quadruples it.
+    assert ws >= 96 * 96 * c * 2
+    assert 3 * ws < (hpf_jax.trimul_workspace_bytes(192, c, jnp.bfloat16) or 0) <= 4 * ws
+    plan = jax.jit(lambda x: x * hpf_jax.trimul_workspace_bytes(x.shape[0], x.shape[-1], x.dtype))
+    assert plan(jnp.ones((96, 2, c), jnp.float32))[0, 0, 0] == hpf_jax.trimul_workspace_bytes(96, c, jnp.float32)

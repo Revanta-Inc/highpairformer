@@ -37,6 +37,7 @@ from highpairformer.jax._runtime import (
     is_stage_tracing,
     jit,
     to_abstract,
+    trimul_workspace_bytes,
     value_and_grad,
 )
 
@@ -69,6 +70,7 @@ __all__ = [
     "to_abstract",
     "triangle_attention",
     "triangle_multiplicative_update",
+    "trimul_workspace_bytes",
     "value_and_grad",
     "weighted_rigid_align",
     "windowed_biased_attention",
