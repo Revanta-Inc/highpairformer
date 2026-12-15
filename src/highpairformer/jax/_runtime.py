@@ -34,6 +34,7 @@ __all__ = [
     "is_stage_tracing",
     "jit",
     "to_abstract",
+    "trimul_workspace_bytes",
     "value_and_grad",
 ]
 
@@ -163,6 +164,34 @@ def evict_stage_graphs() -> None:
 def device_mem_info() -> tuple[int, int] | None:
     """Return ``(free_bytes, total_bytes)`` for the active accelerator device, or ``None`` if unavailable."""
     return None
+
+
+@functools.cache
+def trimul_workspace_bytes(n: int, c: int, dtype: Any) -> int | None:
+    """Device bytes the forward ``triangle_multiplicative_update`` needs besides the ``[n, n, c]`` pair it updates.
+
+    XLA's own buffer assignment for the compiled update (scratch plus output), so it holds for whichever kernel the
+    active backend dispatches, cuEquivariance included. It depends only on the shape, so callers can plan memory at
+    trace time. ``None`` if the backend reports no memory analysis.
+    """
+    from highpairformer.jax._ops import triangle_multiplicative_update
+
+    def update(x: jax.Array, norm: jax.Array, w_in: jax.Array, w_out: jax.Array) -> jax.Array:
+        return triangle_multiplicative_update(
+            x,
+            norm_in_weight=norm,
+            norm_in_bias=norm,
+            p_in_weight=w_in,
+            g_in_weight=w_in,
+            norm_out_weight=norm,
+            norm_out_bias=norm,
+            p_out_weight=w_out,
+            g_out_weight=w_out,
+        )
+
+    shapes = [(n, n, c), (c,), (2 * c, c), (c, c)]
+    stats = jax.jit(update).lower(*(jax.ShapeDtypeStruct(s, dtype) for s in shapes)).compile().memory_analysis()
+    return None if stats is None else int(stats.temp_size_in_bytes + stats.output_size_in_bytes)
 
 
 def _has_any_tracer(tree: Any) -> bool:
