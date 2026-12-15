@@ -166,7 +166,6 @@ def device_mem_info() -> tuple[int, int] | None:
     return None
 
 
-@functools.cache
 def trimul_workspace_bytes(n: int, c: int, dtype: Any) -> int | None:
     """Device bytes the forward ``triangle_multiplicative_update`` needs besides the ``[n, n, c]`` pair it updates.
 
@@ -174,6 +173,11 @@ def trimul_workspace_bytes(n: int, c: int, dtype: Any) -> int | None:
     active backend dispatches, cuEquivariance included. It depends only on the shape, so callers can plan memory at
     trace time. ``None`` if the backend reports no memory analysis.
     """
+    return _xla_trimul_workspace_bytes(n, c, np.dtype(dtype).name)
+
+
+@functools.cache
+def _xla_trimul_workspace_bytes(n: int, c: int, dtype: str) -> int | None:
     from highpairformer.jax._ops import triangle_multiplicative_update
 
     def update(x: jax.Array, norm: jax.Array, w_in: jax.Array, w_out: jax.Array) -> jax.Array:
