@@ -5,6 +5,7 @@ Drop-in replacement for ``cuequivariance_jax`` triangle ops plus ``jit``,
 """
 
 from highpairformer._precision import Precision
+from highpairformer.jax._host import host_residual
 from highpairformer.jax._ops import (
     biased_attention,
     factored_swiglu_gather,
@@ -53,6 +54,7 @@ __all__ = [
     "filter_jit",
     "gpu_capabilities",
     "grad",
+    "host_residual",
     "is_mlx_array",
     "is_stage_array",
     "is_stage_tracing",
