@@ -121,6 +121,8 @@ def supports_biased_attention(
     has_bias: bool = True,
 ) -> bool:
     """Whether the active highpairformer backend has a fused biased-attention kernel for this call."""
+    if jax.config.jax_default_matmul_precision is not None:
+        return False
     backend = _runtime.active_kernel_backend()
     if backend is not None:
         if not has_bias:
@@ -435,7 +437,7 @@ def _biased_attention_reference(
     *,
     scale: float,
 ) -> jax.Array:
-    # q, k, v: [..., S, H, D]; bias: [..., H, Sq, Sk] or None; mask: [..., 1, 1, Sk]
+    # q, k, v: [..., S, H, D]; bias: broadcastable to [..., H, Sq, Sk] or None; mask: broadcastable to [..., H, Sq, Sk]
     if mask is not None:
         if bias is not None:
             q, k, v, bias, mask, neg_inf = jax.lax.optimization_barrier(
@@ -454,11 +456,100 @@ def _biased_attention_reference(
     return jnp.einsum("...hqk,...khd->...qhd", weights, v.astype(jnp.float32)).astype(q.dtype)
 
 
-def biased_attention(
+def _pad_and_validate_broadcast(arr: jax.Array, target: tuple[int, ...], name: str) -> tuple[int, ...]:
+    if arr.ndim > len(target):
+        raise ValueError(f"cannot broadcast {name} of shape {arr.shape} to {target}")
+    padded = (1,) * (len(target) - arr.ndim) + tuple(int(s) for s in arr.shape)
+    if any(dim not in (1, t_dim) for dim, t_dim in zip(padded, target, strict=True)):
+        raise ValueError(f"cannot broadcast {name} of shape {arr.shape} to {target}")
+    return padded
+
+
+def _cast_cudnn_bias(bias: jax.Array, dtype: Any) -> jax.Array:
+    if jnp.dtype(dtype) == jnp.float16 and jnp.dtype(bias.dtype) != jnp.float16:
+        # Avoid overflowing finite masking sentinels like -1e6/-1e9 to -inf in float16.
+        max_f16 = float(jnp.finfo(jnp.float16).max)
+        bias = jnp.where(jnp.isfinite(bias), jnp.clip(bias, -max_f16, max_f16), bias)
+    return bias.astype(dtype)
+
+
+def _try_cudnn_sdpa(
     q: jax.Array,
     k: jax.Array,
     v: jax.Array,
     bias: jax.Array | None,
+    bias_padded: tuple[int, ...],
+    mask: jax.Array | None,
+    *,
+    batch: tuple[int, ...],
+    sq: int,
+    sk: int,
+    h: int,
+    d: int,
+    scale: float,
+) -> jax.Array | None:
+    if (
+        mask is not None
+        or jax.default_backend() != "gpu"
+        or jnp.dtype(q.dtype) not in (jnp.float16, jnp.bfloat16)
+        or d % 8 != 0
+        or d > 128
+    ):
+        return None
+    q_flat = q.reshape(-1, sq, h, d)
+    k_flat = k.astype(q.dtype).reshape(-1, sk, h, d)
+    v_flat = v.astype(q.dtype).reshape(-1, sk, h, d)
+    bias_flat = None
+    if bias is not None:
+        if all(dim == 1 for dim in bias_padded[: len(batch)]):
+            bias_flat = _cast_cudnn_bias(jnp.broadcast_to(bias, (1, *bias_padded[-3:])), q.dtype)
+        else:
+            bias_flat = _cast_cudnn_bias(
+                jnp.broadcast_to(bias, (*batch, *bias_padded[-3:])).reshape(-1, *bias_padded[-3:]), q.dtype
+            )
+    fused_args: tuple[jax.Array, ...] = (q_flat, k_flat, v_flat)
+    fused_bias = bias_flat
+    if bias_flat is not None and (sq % 2 or sk % 2):
+        # cuDNN's biased backward requires even Q/K lengths even though forward accepts odd lengths.
+        fused_args = tuple(
+            jnp.pad(a, ((0, 0), (0, pad), (0, 0), (0, 0)))
+            for a, pad in zip(fused_args, (sq % 2, sk % 2, sk % 2), strict=True)
+        )
+        fused_bias = jnp.broadcast_to(bias_flat, (*bias_flat.shape[:-2], sq, sk))
+        fused_bias = jnp.pad(fused_bias, ((0, 0), (0, 0), (0, sq % 2), (0, 0)))
+        fused_bias = jnp.pad(fused_bias, ((0, 0), (0, 0), (0, 0), (0, sk % 2)), constant_values=-jnp.inf)
+    candidates = [fused_bias]
+    if fused_bias is not None and fused_bias.shape[0] != q_flat.shape[0]:
+        candidates.append(jnp.broadcast_to(fused_bias, (q_flat.shape[0], *fused_bias.shape[1:])))
+    for candidate in candidates:
+        try:
+            out = jax.nn.dot_product_attention(*fused_args, bias=candidate, scale=scale, implementation="cudnn")
+            return out[:, :sq].reshape(q.shape)
+        except (ValueError, NotImplementedError, TypeError, RuntimeError):
+            continue
+    return None
+
+
+def prepare_attention_bias(
+    bias: jax.Array,
+    mask: jax.Array | None = None,
+    *,
+    neg_inf: float = -1e6,
+) -> jax.Array:
+    """Apply an optional validity ``mask`` with ``neg_inf`` and cast ``bias`` to the backend-preferred dtype."""
+    out = bias.astype(jnp.float32)
+    if mask is not None:
+        if mask.ndim == bias.ndim - 2 and mask.shape[-1] == bias.shape[-1] and mask.shape[:-1] == bias.shape[:-3]:
+            mask = mask[..., None, None, :]
+        out = jnp.where(mask != 0, out, jnp.float32(neg_inf))
+    return out.astype(_runtime.preferred_bias_dtype(bias.dtype))
+
+
+def biased_attention(
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    bias: jax.Array | None = None,
     mask: jax.Array | None = None,
     *,
     scale: float | None = None,
@@ -471,32 +562,29 @@ def biased_attention(
         raise ValueError(f"head width and key length must be positive, got d={d}, sk={sk}")
     batch = tuple(q.shape[:-3])
     sq, h = int(q.shape[-3]), int(q.shape[-2])
-    target_bias_shape = (*batch, h, sq, sk)
-    if bias is not None:
-        if bias.ndim > len(target_bias_shape):
-            raise ValueError(f"cannot broadcast bias of shape {bias.shape} to {target_bias_shape}")
-        bias_padded = (1,) * (len(target_bias_shape) - bias.ndim) + tuple(int(s) for s in bias.shape)
-        if any(b_dim not in (1, t_dim) for b_dim, t_dim in zip(bias_padded, target_bias_shape, strict=True)):
-            raise ValueError(f"cannot broadcast bias of shape {bias.shape} to {target_bias_shape}")
-    else:
-        bias_padded = ()
-    mask_b = None if mask is None else jnp.broadcast_to(mask, (*batch, 1, 1, sk))
+    target_shape = (*batch, h, sq, sk)
+    bias_padded = () if bias is None else _pad_and_validate_broadcast(bias, target_shape, "bias")
+    mask_padded = () if mask is None else _pad_and_validate_broadcast(mask, target_shape, "mask")
+    is_key_mask = mask is None or (mask_padded[-3] == 1 and mask_padded[-2] == 1)
+    mask_key = None if (mask is None or not is_key_mask) else jnp.broadcast_to(mask, (*batch, 1, 1, sk))
     scale_f = 1.0 / math.sqrt(d) if scale is None else float(scale)
-    if fallback is not True and not _runtime.is_stage_tracing() and bias is not None:
+    allow_fused = fallback is not True and jax.config.jax_default_matmul_precision is None
+
+    if allow_fused and not _runtime.is_stage_tracing() and is_key_mask:
         backend = _runtime.active_kernel_backend()
         if backend is not None:
-            if hasattr(backend, "biased_attention"):
-                bias_b = jnp.broadcast_to(bias, target_bias_shape)
+            if hasattr(backend, "biased_attention") and (bias is not None or supports_unbiased_attention()):
+                bias_arg = None if bias is None else jnp.broadcast_to(bias, target_shape)
                 return backend.biased_attention(
                     q,
                     k,
                     v,
-                    bias_b,
-                    mask=mask_b,
+                    bias_arg,
+                    mask=mask_key,
                     scale=scale_f,
                     fallback=fallback,
                 )
-            if hasattr(backend, "triangle_attention"):
+            if bias is not None and hasattr(backend, "triangle_attention"):
                 size = math.prod(batch)
                 supports = getattr(backend, "supports_triangle_attention", None)
                 if size > 0 and sq > 0 and (fallback is False or supports is None or supports(q.dtype, d)):
@@ -514,12 +602,12 @@ def biased_attention(
                         q_p = jnp.transpose(q, axes)
                         k_p = jnp.transpose(k.astype(q.dtype), axes)
                         v_p = jnp.transpose(v.astype(q.dtype), axes)
-                        m_p = None if mask_b is None else jnp.transpose(mask_b, axes)
+                        m_p = None if mask_key is None else jnp.transpose(mask_key, axes)
                     else:
                         q_p = q
                         k_p = k.astype(q.dtype)
                         v_p = v.astype(q.dtype)
-                        m_p = mask_b
+                        m_p = mask_key
                     q5 = q_p.reshape(b_size, n_size, sq, h, d)
                     k5 = k_p.reshape(b_size, n_size, sk, h, d)
                     v5 = v_p.reshape(b_size, n_size, sk, h, d)
@@ -541,22 +629,65 @@ def biased_attention(
                         return jnp.transpose(out, (*inv_perm, len(batch), len(batch) + 1, len(batch) + 2))
                     return out.reshape(q.shape)
 
-    if fallback is not True and _runtime.is_mlx_tracing() and q.ndim == 4 and d <= 128 and bias is not None:
+    if (
+        allow_fused
+        and _runtime.is_mlx_tracing()
+        and q.ndim in (3, 4)
+        and d <= 128
+        and bias is not None
+        and is_key_mask
+    ):
         from highpairformer.jax import _mlx
 
         # Pass `bias` without pre-expanding over batch so mlx.biased_attention can share
         # broadcast bias slices across batch rows without materializing a contiguous copy.
+        if q.ndim == 3:
+            bias_4d = bias.reshape((1,) * (4 - bias.ndim) + bias.shape)
+            mask_4d = None if mask_key is None else mask_key[None]
+            return _mlx.mark_attention(
+                q[None],
+                k[None],
+                v[None],
+                bias_4d,
+                mask_4d,
+                scale=scale_f,
+                fallback=lambda qa, ka, va, ba, ma: _biased_attention_reference(qa, ka, va, ba, ma, scale=scale_f),
+            )[0]
         return _mlx.mark_attention(
             q,
             k,
             v,
             bias,
-            mask_b,
+            mask_key,
             scale=scale_f,
             fallback=lambda qa, ka, va, ba, ma: _biased_attention_reference(qa, ka, va, ba, ma, scale=scale_f),
         )
-    bias_b = None if bias is None else jnp.broadcast_to(bias, (*batch, h, sq, sk))
-    return _biased_attention_reference(q, k, v, bias_b, mask_b, scale=scale_f)
+
+    if allow_fused and not _runtime.is_stage_tracing():
+        cudnn_out = _try_cudnn_sdpa(
+            q,
+            k,
+            v,
+            bias,
+            bias_padded,
+            mask,
+            batch=batch,
+            sq=sq,
+            sk=sk,
+            h=h,
+            d=d,
+            scale=scale_f,
+        )
+        if cudnn_out is not None:
+            return cudnn_out
+
+    bias_b = None if bias is None else jnp.broadcast_to(bias, target_shape)
+    mask_ref = (
+        mask_key
+        if is_key_mask
+        else (None if mask is None else jnp.broadcast_to(mask, (*batch, *mask_padded[-3:])))
+    )
+    return _biased_attention_reference(q, k, v, bias_b, mask_ref, scale=scale_f)
 
 
 def _swiglu_reference(
