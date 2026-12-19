@@ -20,11 +20,13 @@ import jax
 import jax.numpy as jnp
 
 from highpairformer._precision import Precision
+from highpairformer.jax import _runtime
 
 __all__ = [
     "available",
     "load_cueq",
     "supports_triangle_attention",
+    "supports_triangle_multiplicative_update",
     "supports_trimul",
     "triangle_attention",
     "triangle_multiplicative_update",
@@ -32,18 +34,6 @@ __all__ = [
 
 # CUDA libraries that cuequivariance's native ops link against without RPATH (cuBLASLt before cuBLAS).
 _CUEQ_DEPENDENCIES = ("libnvrtc.so.[0-9]*", "libcublasLt.so.[0-9]*", "libcublas.so.[0-9]*")
-
-
-def _is_differentiating() -> bool:
-    from jax._src import core
-    from jax._src.interpreters import ad
-
-    trace = core.trace_ctx.trace
-    while trace is not None:
-        if isinstance(trace, (ad.JVPTrace, ad.LinearizeTrace)):
-            return True
-        trace = getattr(trace, "parent_trace", None)
-    return False
 
 
 def _preload_cuda_libraries() -> None:
@@ -140,6 +130,9 @@ def supports_trimul(
     )
 
 
+supports_triangle_multiplicative_update = supports_trimul
+
+
 def supports_triangle_attention(dtype: Any, head_dim: int) -> bool:
     """Whether cuEquivariance supports fused triangle attention for ``(dtype, head_dim)``."""
     dt = jnp.dtype(dtype)
@@ -228,7 +221,7 @@ def triangle_multiplicative_update(
         and p_out_weight.shape == (c_z, c_z)
         and g_out_weight.shape == (c_z, c_z)
         and p_in_weight.dtype == g_in_weight.dtype == p_out_weight.dtype == g_out_weight.dtype == x.dtype
-        and not _is_differentiating()
+        and not _runtime.is_differentiating()
         and (lnt := _layer_norm_transpose()) is not None
     ):
         nw_in = jnp.ones((c_z,), x.dtype) if norm_in_weight is None else norm_in_weight
@@ -317,7 +310,7 @@ def triangle_attention(
     sk = int(k_h.shape[-2])
     if (
         q_h.dtype in (jnp.bfloat16, jnp.float16)
-        and not _is_differentiating()
+        and not _runtime.is_differentiating()
         and (pad := (-sk) % 8)
     ):
         k_h = jnp.pad(k_h, ((0, 0), (0, 0), (0, 0), (0, pad), (0, 0)))

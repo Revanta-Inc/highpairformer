@@ -31,8 +31,11 @@ except ImportError:  # pragma: no cover - non-macOS or mlx extra not installed
 __all__ = [
     "MlxStageExecutable",
     "available",
+    "cast_array",
     "compile_stage",
+    "concat_arrays",
     "evict_cached_arrays",
+    "is_array",
     "is_tracing",
     "mark_attention",
     "mark_factored_swiglu_gather",
@@ -44,7 +47,9 @@ __all__ = [
     "mx_to_jax",
     "supports_swiglu",
     "supports_swiglu_transition",
+    "tensorferry_backend",
     "to_jax_aval",
+    "to_numpy",
     "tracing",
 ]
 
@@ -1697,8 +1702,9 @@ if mx is not None:
         "reduce_prod": mx.prod,
         "reduce_max": mx.max,
         "reduce_min": mx.min,
-        "reduce_or": mx.any,
-        "reduce_and": mx.all,
+        "reduce_or": lambda x, axis: _reduce_bitwise(x, axis, "or"),
+        "reduce_and": lambda x, axis: _reduce_bitwise(x, axis, "and"),
+        "reduce_xor": lambda x, axis: _reduce_bitwise(x, axis, "xor"),
     }
 
 # Cache id(jax_array) -> (weakref, mx.array) so model weights transfer once.
@@ -1734,6 +1740,44 @@ def _from_mx_dtype(dtype: Any) -> np.dtype:
     if dtype in _MX_TO_NP:
         return _MX_TO_NP[dtype]
     raise TypeError(f"unsupported MLX dtype for JAX: {dtype!r}")
+
+
+def is_array(x: Any) -> bool:
+    """Whether ``x`` is an ``mlx.core.array``."""
+    return mx is not None and isinstance(x, mx.array)
+
+
+def to_numpy(leaf: Any) -> np.ndarray:
+    """Convert an ``mx.array`` to host NumPy, preserving bfloat16."""
+    return _mx_to_np(leaf)
+
+
+def cast_array(x: Any, dtype: Any) -> Any:
+    """Cast an ``mx.array`` to ``dtype`` (no-op if already matching)."""
+    want = _to_mx_dtype(dtype)
+    if x.dtype == want:
+        return x
+    f64 = getattr(mx, "float64", None)
+    if f64 is not None and (x.dtype == f64 or want == f64):
+        with mx.stream(mx.cpu):
+            return x.astype(want)
+    return x.astype(want)
+
+
+def concat_arrays(xs: Sequence[Any], axis: int = 0) -> Any:
+    """Concatenate arrays on MLX and evaluate the result immediately."""
+    out = mx.concatenate([_to_mx(x, cache=False) for x in xs], axis=axis)
+    mx.eval(out)
+    return out
+
+
+def tensorferry_backend() -> Any | None:
+    """Return ``tensorferry.mlx.MlxBackend()`` when ``tensorferry`` is installed."""
+    try:
+        from tensorferry.mlx import MlxBackend
+    except ImportError:
+        return None
+    return MlxBackend()
 
 
 def to_jax_aval(leaf: Any) -> Any:
@@ -2151,6 +2195,35 @@ def _batch_arange(dim_sz: int, idx_dim: int, idx_shape: tuple[int, ...]) -> Any:
     return mx.broadcast_to(mx.arange(dim_sz, dtype=mx.int32).reshape(tuple(bshape)), idx_shape)
 
 
+def _reduce_bitwise(x: Any, axes: tuple[int, ...], op: str) -> Any:
+    """Bitwise/boolean reduction for ``reduce_and``, ``reduce_or``, and ``reduce_xor``."""
+    if x.dtype == mx.bool_:
+        if op == "and":
+            return mx.all(x, axis=axes)
+        if op == "or":
+            return mx.any(x, axis=axes)
+        return (mx.sum(x.astype(mx.uint32), axis=axes) & mx.array(1, dtype=mx.uint32)).astype(mx.bool_)
+    if not axes:
+        return x
+    axes_norm = tuple(sorted(a + x.ndim if a < 0 else a for a in axes))
+    keep_axes = tuple(i for i in range(x.ndim) if i not in axes_norm)
+    keep_shape = tuple(x.shape[i] for i in keep_axes)
+    if keep_axes + axes_norm != tuple(range(x.ndim)):
+        x = mx.transpose(x, keep_axes + axes_norm)
+    k = math.prod(x.shape[len(keep_axes) :])
+    if k == 0:
+        ident = mx.bitwise_invert(mx.array(0, dtype=x.dtype)) if op == "and" else mx.array(0, dtype=x.dtype)
+        return mx.broadcast_to(ident, keep_shape)
+    cur = x.reshape(*keep_shape, k)
+    fn = {"and": mx.bitwise_and, "or": mx.bitwise_or, "xor": mx.bitwise_xor}[op]
+    while cur.shape[-1] > 1:
+        n = cur.shape[-1]
+        half = n // 2
+        combined = fn(cur[..., :half], cur[..., half : 2 * half])
+        cur = mx.concatenate([combined, cur[..., 2 * half :]], axis=-1) if n % 2 else combined
+    return cur[..., 0]
+
+
 def _gather(
     operand: Any,
     start_indices: Any,
@@ -2167,13 +2240,16 @@ def _gather(
     start_map = tuple(dimension_numbers.start_index_map)
     op_batch = tuple(dimension_numbers.operand_batching_dims)
     idx_batch = tuple(dimension_numbers.start_indices_batching_dims)
+    mode_name = getattr(mode, "name", "")
+    clip_oob = mode_name == "CLIP"
     if is_key:
         slice_sizes = (*slice_sizes, operand.shape[-1])
         offset_dims = (*offset_dims, len(offset_dims) + max(start_indices.ndim - 1, 0))
 
     # Fast path: single-axis take.
     if (
-        not op_batch
+        mode_name != "FILL_OR_DROP"
+        and not op_batch
         and not idx_batch
         and len(start_map) == 1
         and len(collapsed) == 1
@@ -2183,6 +2259,8 @@ def _gather(
     ):
         axis = start_map[0]
         idx = start_indices[..., 0]
+        if clip_oob and operand.shape[axis] > 0:
+            idx = mx.clip(idx, 0, operand.shape[axis] - 1)
         idx_shape = idx.shape
         out = mx.take(operand, idx.reshape(-1), axis=axis)
         reshaped = out.reshape(operand.shape[:axis] + idx_shape + operand.shape[axis + 1 :])
@@ -2198,10 +2276,15 @@ def _gather(
     out_ndim = len(offset_dims) + n_idx
     batch_out_dims = [d for d in range(out_ndim) if d not in offset_dims]
     indexed_set = set(start_map) | set(op_batch)
-    if all(slice_sizes[d] == (1 if d in indexed_set else operand.shape[d]) for d in range(operand.ndim)):
+    if mode_name != "FILL_OR_DROP" and all(
+        slice_sizes[d] == (1 if d in indexed_set else operand.shape[d]) for d in range(operand.ndim)
+    ):
         indices: list[Any] = [slice(None)] * operand.ndim
         for k, op_dim in enumerate(start_map):
-            indices[op_dim] = start_indices[..., k]
+            ix = start_indices[..., k]
+            if clip_oob and operand.shape[op_dim] > 0:
+                ix = mx.clip(ix, 0, operand.shape[op_dim] - 1)
+            indices[op_dim] = ix
         for op_dim, idx_dim in zip(op_batch, idx_batch, strict=True):
             indices[op_dim] = _batch_arange(operand.shape[op_dim], idx_dim, idx_shape)
         # Move fancy-indexed axes to the front so MLX places idx_shape at the leading axes.
@@ -2245,6 +2328,22 @@ def _gather(
     return out
 
 
+def _apply_scatter(target: Any, key_idx: Any, upd: Any, kind: str) -> Any:
+    if kind == "add":
+        return target.at[key_idx].add(upd)
+    if kind == "set":
+        res = mx.array(target)
+        res[key_idx] = upd
+        return res
+    if kind == "max":
+        return target.at[key_idx].maximum(upd)
+    if kind == "min":
+        return target.at[key_idx].minimum(upd)
+    if kind == "mul":
+        return target.at[key_idx].multiply(upd)
+    raise NotImplementedError(f"scatter kind={kind}")
+
+
 def _scatter(
     operand: Any,
     scatter_indices: Any,
@@ -2252,6 +2351,7 @@ def _scatter(
     *,
     kind: str,
     dimension_numbers: Any,
+    mode: Any = None,
     is_key: bool = False,
     **_: Any,
 ) -> Any:
@@ -2262,6 +2362,7 @@ def _scatter(
     scatter_map = tuple(dimension_numbers.scatter_dims_to_operand_dims)
     op_batch = tuple(dimension_numbers.operand_batching_dims)
     idx_batch = tuple(dimension_numbers.scatter_indices_batching_dims)
+    clip_oob = getattr(mode, "name", "") == "CLIP"
 
     if set(scatter_map) == set(inserted) and len(op_batch) == len(idx_batch):
         # Transpose operand so scatter_map + op_batch dims come first, followed by window dims.
@@ -2277,33 +2378,64 @@ def _scatter(
 
         idx_shape = scatter_indices.shape[:-1]
         n_flat = math.prod(idx_shape)
-        idx_list = [scatter_indices[..., k].reshape(n_flat) for k in range(len(scatter_map))]
+        idx_list = []
+        for k, op_dim in enumerate(scatter_map):
+            ix = scatter_indices[..., k].reshape(n_flat)
+            if clip_oob and operand.shape[op_dim] > 0:
+                ix = mx.clip(ix, 0, operand.shape[op_dim] - 1)
+            idx_list.append(ix)
         for op_dim, idx_dim in zip(op_batch, idx_batch, strict=True):
             idx_list.append(_batch_arange(operand.shape[op_dim], idx_dim, idx_shape).reshape(n_flat))
         window_shape = tuple(operand.shape[d] for d in window_op_dims)
         upd_flat = upd_f.reshape(n_flat, *window_shape)
         key_idx: Any = idx_list[0] if len(idx_list) == 1 else tuple(idx_list)
 
-        if kind == "add":
-            res_f = operand_f.at[key_idx].add(upd_flat)
-        elif kind == "set":
-            res_f = mx.array(operand_f)
-            res_f[key_idx] = upd_flat
-        elif kind == "max":
-            res_f = operand_f.at[key_idx].maximum(upd_flat)
-        elif kind == "min":
-            res_f = operand_f.at[key_idx].minimum(upd_flat)
-        elif kind == "mul":
-            res_f = operand_f.at[key_idx].multiply(upd_flat)
-        else:
-            raise NotImplementedError(f"scatter kind={kind}")
-
+        res_f = _apply_scatter(operand_f, key_idx, upd_flat, kind)
         if perm_to_front != tuple(range(operand.ndim)):
             inv = [0] * operand.ndim
             for new_i, old_i in enumerate(perm_to_front):
                 inv[old_i] = new_i
             return mx.transpose(res_f, tuple(inv))
         return res_f
+
+    # General windowed scatter (e.g. vmapped dynamic_update_slice with inserted_window_dims=()).
+    operand_window_dims = [d for d in range(operand.ndim) if d not in inserted and d not in op_batch]
+    update_batch_dims = [d for d in range(updates.ndim) if d not in update_window]
+    if len(operand_window_dims) == len(update_window):
+        idx_shape = scatter_indices.shape[:-1]
+        batch_bshape = [1] * updates.ndim
+        for axis, size in zip(update_batch_dims, idx_shape, strict=True):
+            batch_bshape[axis] = size
+        flat_index = mx.array(0, dtype=mx.int64)
+        valid = mx.array(True)
+        for dim, extent in enumerate(operand.shape):
+            coord = mx.array(0, dtype=mx.int64)
+            win_size = 1
+            if dim in operand_window_dims:
+                u_axis = update_window[operand_window_dims.index(dim)]
+                win_size = updates.shape[u_axis]
+            if dim in scatter_map:
+                start = scatter_indices[..., scatter_map.index(dim)].reshape(tuple(batch_bshape)).astype(mx.int64)
+                limit = extent - win_size
+                valid = valid & (start >= 0) & (start <= limit)
+                coord = mx.clip(start, 0, max(limit, 0)) if clip_oob else start
+            if dim in op_batch:
+                u_axis = update_batch_dims[idx_batch[op_batch.index(dim)]]
+                shape = [1] * updates.ndim
+                shape[u_axis] = extent
+                coord = coord + mx.arange(extent, dtype=mx.int64).reshape(tuple(shape))
+            elif dim in operand_window_dims:
+                u_axis = update_window[operand_window_dims.index(dim)]
+                shape = [1] * updates.ndim
+                shape[u_axis] = win_size
+                coord = coord + mx.arange(win_size, dtype=mx.int64).reshape(tuple(shape))
+            flat_index = flat_index * extent + coord
+        flat_idx = mx.broadcast_to(flat_index, updates.shape).reshape(-1)
+        if not clip_oob:
+            valid_flat = mx.broadcast_to(valid, updates.shape).reshape(-1)
+            flat_idx = mx.where(valid_flat, flat_idx, mx.array(operand.size, dtype=mx.int64))
+        res_flat = _apply_scatter(operand.reshape(-1), flat_idx, updates.reshape(-1), kind)
+        return res_flat.reshape(operand.shape)
 
     raise NotImplementedError(f"unsupported scatter: kind={kind}, dnums={dimension_numbers}")
 
@@ -2989,10 +3121,12 @@ def _subjaxpr_has_prim(jaxpr: Jaxpr, prim_name: str) -> bool:
         n = e.primitive.name
         if n == prim_name:
             return True
-        if n in _CUSTOM_DISPATCH_PRIMS:
+        if n in _CUSTOM_DISPATCH_PRIMS or n in _WRAPPER_PRIMS:
             callee, _ = _unwrap_subjaxpr(e)
             if callee is not None and _subjaxpr_has_prim(callee, prim_name):
                 return True
+        elif n == "scan" and _subjaxpr_has_prim(e.params["jaxpr"].jaxpr, prim_name):
+            return True
     return False
 
 
@@ -3003,7 +3137,7 @@ def _is_primal_builtin(jit_name: str, eqn: Any) -> bool:
     if jit_name == "relu":
         return _subjaxpr_has_prim(sub, "max")
     if jit_name == "softplus":
-        return _subjaxpr_has_prim(sub, "log1p") or _subjaxpr_has_prim(sub, "exp")
+        return _subjaxpr_has_prim(sub, "log1p") or _subjaxpr_has_prim(sub, "exp") or _subjaxpr_has_prim(sub, "log")
     return False
 
 
@@ -3441,7 +3575,7 @@ def _matches_custom(eqn: Any) -> str | None:
             or not _valid_weighted_rigid_align_shapes(src_aval, dst_aval, w_aval)
         ):
             return None
-        return jname if _subjaxpr_has_prim(sub, "eigh") else None
+        return jname if (_subjaxpr_has_prim(sub, "eigh") or _subjaxpr_has_prim(sub, "scan")) else None
     return jname
 
 
