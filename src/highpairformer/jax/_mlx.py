@@ -39,7 +39,9 @@ __all__ = [
     "is_tracing",
     "mark_attention",
     "mark_factored_swiglu_gather",
+    "mark_outer_product_mean",
     "mark_swiglu",
+    "mark_token_atom_mean",
     "mark_triattn",
     "mark_trimul",
     "mark_weighted_rigid_align",
@@ -1173,7 +1175,7 @@ def mark_windowed_attention(
     gate: Any | None = None,
     fallback: Callable[..., Any],
 ) -> Any:
-    """Emit a named ``jit`` node for in-place sliding-window biased attention on MLX."""
+    """Emit named ``jit`` nodes for in-place sliding-window biased attention (fwd + O(N*W) Metal bwd) on MLX."""
     has_mask = mask is not None
     has_q_bias = q_bias is not None
     has_gate = gate is not None
@@ -1183,6 +1185,8 @@ def mark_windowed_attention(
         f"{_encode_eps(scale_f)}"
     )
     name = f"hpf_mlx_win_attn_{tag}"
+    fwd_name = f"hpf_mlx_win_attn_fwd_{tag}"
+    bwd_name = f"hpf_mlx_win_attn_bwd_{tag}"
     if name not in _CUSTOM_HANDLERS:
         _register_windowed_attention_handler(
             name,
@@ -1192,26 +1196,76 @@ def mark_windowed_attention(
             has_mask=has_mask,
             has_q_bias=has_q_bias,
             has_gate=has_gate,
+            save_lse=False,
+        )
+    if fwd_name not in _CUSTOM_HANDLERS:
+        _register_windowed_attention_handler(
+            fwd_name,
+            window_queries=window_queries,
+            window_keys=window_keys,
+            scale=scale_f,
+            has_mask=has_mask,
+            has_q_bias=has_q_bias,
+            has_gate=has_gate,
+            save_lse=True,
+        )
+    if bwd_name not in _CUSTOM_HANDLERS:
+        _register_windowed_attention_bwd_handler(
+            bwd_name,
+            window_queries=window_queries,
+            window_keys=window_keys,
+            scale=scale_f,
+            has_mask=has_mask,
+            has_q_bias=has_q_bias,
+            has_gate=has_gate,
         )
 
+    # Differentiable inputs first so `_call_fused_ad` covers q, k, v, bias, [q_bias], [gate].
     args: list[Any] = [q, k, v, bias]
-    if has_mask:
-        args.append(mask)
     if has_q_bias:
         args.append(q_bias)
     if has_gate:
         args.append(gate)
+    diff_count = len(args)
+    if has_mask:
+        args.append(mask)
 
     def _call_ref(*xs: Any) -> Any:
-        idx = 4
-        m = xs[idx] if has_mask else None
-        idx += int(has_mask)
-        qb = xs[idx] if has_q_bias else None
-        idx += int(has_q_bias)
-        g = xs[idx] if has_gate else None
-        return fallback(xs[0], xs[1], xs[2], xs[3], m, q_bias=qb, gate=g)
+        qa, ka, va, ba, m, qb, g = _unpack_win_attn_args(
+            xs, has_mask=has_mask, has_q_bias=has_q_bias, has_gate=has_gate
+        )
+        return fallback(qa, ka, va, ba, m, q_bias=qb, gate=g)
 
-    return _named_jit(name, _call_ref)(*args)
+    def _fwd_fallback(*xs: Any) -> tuple[Any, Any]:
+        qa, ka, va, ba, m, qb, g = _unpack_win_attn_args(
+            xs, has_mask=has_mask, has_q_bias=has_q_bias, has_gate=has_gate
+        )
+        return fallback(qa, ka, va, ba, m, q_bias=qb, gate=g, return_lse=True)
+
+    def _bwd_fallback(*xs: Any) -> tuple[Any, ...]:
+        n_prim = len(args)
+        primals = xs[:n_prim]
+        douta = xs[n_prim + 2]
+        diff_primals = primals[:diff_count]
+        nondiff = primals[diff_count:]
+        _, pb = jax.vjp(lambda *d: _call_ref(*d, *nondiff), *diff_primals)
+        return pb(douta)
+
+    fwd = _named_jit(fwd_name, _fwd_fallback)
+    bwd = _named_jit(bwd_name, _bwd_fallback)
+
+    def _bwd(vals: tuple[Any, ...], extra: tuple[Any, ...], dout: Any) -> tuple[Any, ...]:
+        oa, lsea = extra
+        return bwd(*vals, oa, lsea, dout.astype(vals[0].dtype))
+
+    return _call_fused_ad(
+        _named_jit(name, _call_ref),
+        _call_ref,
+        lambda *xs: ((ol := fwd(*xs))[0], ol),
+        _bwd,
+        tuple(args),
+        diff_count=diff_count,
+    )
 
 
 def _valid_windowed_attn_shapes(
@@ -1306,6 +1360,19 @@ def _valid_weighted_rigid_align_shapes(src: Any, dst: Any, weights: Any) -> bool
     )
 
 
+def _unpack_win_attn_args(
+    args: Sequence[Any], *, has_mask: bool, has_q_bias: bool, has_gate: bool
+) -> tuple[Any, Any, Any, Any, Any | None, Any | None, Any | None]:
+    q, k, v, bias = args[:4]
+    idx = 4
+    q_bias = args[idx] if has_q_bias else None
+    idx += int(has_q_bias)
+    gate = args[idx] if has_gate else None
+    idx += int(has_gate)
+    mask = args[idx] if has_mask else None
+    return q, k, v, bias, mask, q_bias, gate
+
+
 def _register_windowed_attention_handler(
     name: str,
     *,
@@ -1315,26 +1382,25 @@ def _register_windowed_attention_handler(
     has_mask: bool,
     has_q_bias: bool,
     has_gate: bool,
+    save_lse: bool = False,
 ) -> None:
     nin = 4 + int(has_mask) + int(has_q_bias) + int(has_gate)
 
     def handler(*args: Any) -> Any:
         from highpairformer import mlx as hpf
+        from highpairformer.mlx.window_attention import windowed_biased_attention_with_lse
 
-        q, k, v, bias = args[:4]
-        idx = 4
-        mask = args[idx] if has_mask else None
-        idx += int(has_mask)
-        q_bias = args[idx] if has_q_bias else None
-        idx += int(has_q_bias)
-        gate = args[idx] if has_gate else None
+        q, k, v, bias, mask, q_bias, gate = _unpack_win_attn_args(
+            args, has_mask=has_mask, has_q_bias=has_q_bias, has_gate=has_gate
+        )
         if not _valid_windowed_attn_shapes(
             q, k, v, bias, mask, q_bias, gate, window_queries=window_queries, window_keys=window_keys
         ):
             return None
         if gate is not None and gate.shape != q.shape:
             gate = mx.broadcast_to(gate, q.shape)
-        return hpf.windowed_biased_attention(
+        fn = windowed_biased_attention_with_lse if save_lse else hpf.windowed_biased_attention
+        return fn(
             q,
             k,
             v,
@@ -1347,7 +1413,68 @@ def _register_windowed_attention_handler(
             gate=gate,
         )
 
-    _register_custom(name, handler, nin=nin, nout=1)
+    _register_custom(name, handler, nin=nin, nout=2 if save_lse else 1)
+
+
+def _register_windowed_attention_bwd_handler(
+    name: str,
+    *,
+    window_queries: int,
+    window_keys: int,
+    scale: float,
+    has_mask: bool,
+    has_q_bias: bool,
+    has_gate: bool,
+) -> None:
+    n_prim = 4 + int(has_mask) + int(has_q_bias) + int(has_gate)
+    nout = 4 + int(has_q_bias) + int(has_gate)
+
+    def handler(*args: Any, out_shapes: tuple[tuple[int, ...], ...] | None = None) -> Any:
+        from highpairformer.mlx.window_attention import windowed_biased_attention_backward
+
+        q, k, v, bias, mask, q_bias, gate = _unpack_win_attn_args(
+            args[:n_prim], has_mask=has_mask, has_q_bias=has_q_bias, has_gate=has_gate
+        )
+        out, lse, dout = args[n_prim], args[n_prim + 1], args[n_prim + 2]
+        if not _valid_windowed_attn_shapes(
+            q, k, v, bias, mask, q_bias, gate, window_queries=window_queries, window_keys=window_keys
+        ):
+            return None
+        gate_in = mx.broadcast_to(gate, q.shape) if (gate is not None and gate.shape != q.shape) else gate
+        db_sh = out_shapes[3] if out_shapes is not None else None
+        idx = 4
+        dqb_sh = out_shapes[idx] if (out_shapes is not None and has_q_bias) else None
+        idx += int(has_q_bias)
+        dg_sh = out_shapes[idx] if (out_shapes is not None and has_gate) else None
+        bwd = windowed_biased_attention_backward(
+            q,
+            k,
+            v,
+            bias,
+            mask,
+            out,
+            lse,
+            dout,
+            window_queries=window_queries,
+            window_keys=window_keys,
+            scale=scale,
+            q_bias=q_bias,
+            gate=gate_in,
+            dbias_shape=db_sh,
+            dq_bias_shape=dqb_sh,
+            dgate_shape=dg_sh,
+        )
+        if bwd is None:
+            return None
+        dq, dk, dv, dbias, dqb, dg = bwd
+        res: list[Any] = [dq, dk, dv, dbias]
+        if has_q_bias:
+            res.append(dqb)
+        if has_gate:
+            res.append(dg)
+        return tuple(res)
+
+    _register_custom(name, handler, nin=n_prim + 3, nout=nout)
 
 
 def mark_factored_swiglu_gather(
@@ -1417,6 +1544,95 @@ def _register_weighted_rigid_align_handler(name: str, *, min_weight: float) -> N
         return hpf.weighted_rigid_align(src, dst, weights, min_weight=min_weight)
 
     _register_custom(name, handler, nin=3, nout=1)
+
+
+def mark_token_atom_mean(
+    q: Any,
+    index: Any,
+    mask: Any,
+    *,
+    eps: float = 1e-6,
+    fallback: Callable[..., Any],
+) -> Any:
+    """Emit a named ``jit`` node for single-pass Metal masked gather-mean on MLX."""
+    eps_f = float(eps)
+    name = f"hpf_mlx_token_atom_mean_{_encode_eps(eps_f)}"
+    if name not in _CUSTOM_HANDLERS:
+
+        def handler(*args: Any, _eps: float = eps_f) -> Any:
+            from highpairformer.mlx import folding_ops
+
+            qa, idxa, mska = args
+            if qa.ndim < 2 or idxa.ndim != 2 or mska.shape != idxa.shape:
+                return None
+            return folding_ops.token_atom_mean(qa, idxa, mska, eps=_eps)
+
+        _register_custom(name, handler, nin=3, nout=1)
+    return _named_jit(name, fallback)(q, index, mask)
+
+
+def mark_outer_product_mean(
+    a: Any,
+    b: Any,
+    denom: Any,
+    proj_weight: Any | None,
+    proj_bias: Any | None,
+    *,
+    bias_div_num: bool,
+    add_to: Any | None,
+    scale: Any | None,
+    chunk_size: int | None,
+    fallback: Callable[..., Any],
+) -> Any:
+    """Emit a named ``jit`` node for chunked-GEMM + Metal epilogue OPM on MLX (no scan/DUS)."""
+    has_w = proj_weight is not None
+    has_b = proj_bias is not None
+    has_add = add_to is not None
+    has_sc = scale is not None
+    cs = 0 if chunk_size is None else int(chunk_size)
+    name = f"hpf_mlx_opm_{int(has_w)}_{int(has_b)}_{int(bias_div_num)}_{int(has_add)}_{int(has_sc)}_{cs}"
+    opt_flags = (has_w, has_b, has_add, has_sc)
+    if name not in _CUSTOM_HANDLERS:
+
+        def handler(*args: Any, _flags: tuple[bool, ...] = opt_flags, _bdn: bool = bias_div_num, _cs: int = cs) -> Any:
+            from highpairformer.mlx import folding_ops
+
+            aa, ba, da = args[0], args[1], args[2]
+            if aa.ndim != 3 or ba.ndim != 3 or da.ndim != 2:
+                return None
+            it = iter(args[3:])
+            pw = next(it) if _flags[0] else None
+            pb = next(it) if _flags[1] else None
+            ad = next(it) if _flags[2] else None
+            sc = next(it) if _flags[3] else None
+            return folding_ops.outer_product_mean(
+                aa,
+                ba,
+                da,
+                pw,
+                pb,
+                bias_div_num=_bdn,
+                add_to=ad,
+                scale=sc,
+                chunk_size=_cs if _cs > 0 else None,
+            )
+
+        _register_custom(name, handler, nin=3 + sum(opt_flags), nout=1)
+
+    packed: list[Any] = [a, b, denom]
+    for flag, val in zip(opt_flags, (proj_weight, proj_bias, add_to, scale), strict=True):
+        if flag:
+            packed.append(val)
+
+    def _ref(*xs: Any) -> Any:
+        it = iter(xs[3:])
+        pw = next(it) if has_w else None
+        pb = next(it) if has_b else None
+        ad = next(it) if has_add else None
+        sc = next(it) if has_sc else None
+        return fallback(xs[0], xs[1], xs[2], pw, pb, ad, sc)
+
+    return _named_jit(name, _ref)(*packed)
 
 
 def mark_triattn(
@@ -2959,9 +3175,13 @@ def _eval_eqn(
     if name in _CUSTOM_DISPATCH_PRIMS:
         matched = _matches_custom(eqn)
         if matched is not None:
-            if matched.startswith(("hpf_mlx_triattn_bwd_", "hpf_mlx_biased_attn_bwd_")):
+            from highpairformer.jax import _mlx_fusion
+
+            if _mlx_fusion.is_fusion_name(matched):
+                result = _mlx_fusion.run_fusion(matched, vals)
+            elif matched.startswith(("hpf_mlx_triattn_bwd_", "hpf_mlx_biased_attn_bwd_")):
                 result = _CUSTOM_HANDLERS[matched][2](*vals, db_shape=tuple(eqn.outvars[3].aval.shape))
-            elif matched.startswith(("hpf_mlx_swiglu_bwd_", "hpf_mlx_trimul_bwd_")):
+            elif matched.startswith(("hpf_mlx_swiglu_bwd_", "hpf_mlx_trimul_bwd_", "hpf_mlx_win_attn_bwd_")):
                 result = _CUSTOM_HANDLERS[matched][2](
                     *vals, out_shapes=tuple(tuple(v.aval.shape) for v in eqn.outvars)
                 )
@@ -2974,7 +3194,7 @@ def _eval_eqn(
                 result = _CUSTOM_HANDLERS[f"{matched}_out_only"][2](*vals)
             elif (
                 len(eqn.outvars) == 1
-                and matched.startswith(("hpf_mlx_trimul_fwd_", "hpf_mlx_biased_attn_fwd_"))
+                and matched.startswith(("hpf_mlx_trimul_fwd_", "hpf_mlx_biased_attn_fwd_", "hpf_mlx_win_attn_fwd_"))
                 and (out_only_name := matched.replace("_fwd_", "_", 1)) in _CUSTOM_HANDLERS
             ):
                 result = _CUSTOM_HANDLERS[out_only_name][2](*vals)
@@ -3449,7 +3669,9 @@ def _matches_custom(eqn: Any) -> str | None:
     jname = eqn.params.get("name", "")
     entry = _CUSTOM_HANDLERS.get(jname)
     if entry is None:
-        return None
+        from highpairformer.jax import _mlx_fusion
+
+        return _mlx_fusion.match_fusion_eqn(eqn)
     nin, nout, _ = entry
     if len(eqn.invars) != nin:
         return None
@@ -3463,7 +3685,7 @@ def _matches_custom(eqn: Any) -> str | None:
         (1, 2, 3)
         if is_triattn_fwd
         else (1, nout)
-        if is_trimul_fwd or jname.startswith("hpf_mlx_biased_attn_fwd_")
+        if is_trimul_fwd or jname.startswith(("hpf_mlx_biased_attn_fwd_", "hpf_mlx_win_attn_fwd_"))
         else (nout,)
     )
     if len(eqn.outvars) not in valid_nouts:
@@ -3526,22 +3748,27 @@ def _matches_custom(eqn: Any) -> str | None:
     if jname.startswith("hpf_mlx_biased_attn_") or jname.startswith("hpf_mlx_triattn_"):
         return _matches_attention_custom(jname, eqn, sub)
     if jname.startswith("hpf_mlx_win_attn_"):
-        parts = jname.split("_")
-        if len(parts) < 10:
+        is_bwd = jname.startswith("hpf_mlx_win_attn_bwd_")
+        is_fwd = jname.startswith("hpf_mlx_win_attn_fwd_")
+        tail = (
+            jname.removeprefix("hpf_mlx_win_attn_bwd_")
+            .removeprefix("hpf_mlx_win_attn_fwd_")
+            .removeprefix("hpf_mlx_win_attn_")
+        )
+        parts = tail.split("_")
+        if len(parts) < 6:
             return None
-        wq, wk = int(parts[4]), int(parts[5])
-        has_mask, has_q_bias, has_gate = parts[6] == "1", parts[7] == "1", parts[8] == "1"
-        q_aval, k_aval, v_aval, bias_aval = (getattr(v, "aval", None) for v in eqn.invars[:4])
-        idx = 4
-        mask_aval = getattr(eqn.invars[idx], "aval", None) if has_mask else None
-        idx += int(has_mask)
-        qb_aval = getattr(eqn.invars[idx], "aval", None) if has_q_bias else None
-        idx += int(has_q_bias)
-        gate_aval = getattr(eqn.invars[idx], "aval", None) if has_gate else None
-        out_aval = getattr(eqn.outvars[0], "aval", None)
+        wq, wk = int(parts[0]), int(parts[1])
+        has_mask, has_q_bias, has_gate = parts[2] == "1", parts[3] == "1", parts[4] == "1"
+        n_prim = 4 + int(has_mask) + int(has_q_bias) + int(has_gate)
+        q_aval, k_aval, v_aval, bias_aval, mask_aval, qb_aval, gate_aval = _unpack_win_attn_args(
+            [getattr(v, "aval", None) for v in eqn.invars[:n_prim]],
+            has_mask=has_mask,
+            has_q_bias=has_q_bias,
+            has_gate=has_gate,
+        )
         if (
             q_aval is None
-            or out_aval != q_aval
             or q_aval.dtype not in (jnp.float16, jnp.bfloat16, jnp.float32)
             or (has_mask and mask_aval is None)
             or (has_q_bias and qb_aval is None)
@@ -3551,6 +3778,60 @@ def _matches_custom(eqn: Any) -> str | None:
             )
         ):
             return None
+        if is_bwd:
+            out_in, lse_in, dout_in = (getattr(eqn.invars[n_prim + i], "aval", None) for i in range(3))
+            out_avals = tuple(getattr(v, "aval", None) for v in eqn.outvars)
+            if (
+                out_in != q_aval
+                or dout_in != q_aval
+                or lse_in is None
+                or lse_in.shape != q_aval.shape[:-1]
+                or lse_in.dtype != jnp.float32
+                or any(a is None for a in out_avals)
+                or out_avals[:3] != (q_aval, k_aval, v_aval)
+            ):
+                return None
+            db_a = out_avals[3]
+            batch = q_aval.shape[:-3]
+            nw, h_dim = q_aval.shape[-3] // wq, q_aval.shape[-2]
+            if (
+                db_a is None
+                or bias_aval is None
+                or db_a.dtype != bias_aval.dtype
+                or not _can_broadcast_to(bias_aval.shape, db_a.shape)
+                or not _can_broadcast_to(db_a.shape, (*batch, nw, h_dim, wq, wk))
+            ):
+                return None
+            o_idx = 4
+            if has_q_bias:
+                dqb_a = out_avals[o_idx]
+                o_idx += 1
+                if (
+                    dqb_a is None
+                    or qb_aval is None
+                    or dqb_a.dtype != qb_aval.dtype
+                    or not _can_broadcast_to(qb_aval.shape, dqb_a.shape)
+                    or not _can_broadcast_to(dqb_a.shape, (*batch, h_dim, 32))
+                ):
+                    return None
+            if has_gate:
+                dg_a = out_avals[o_idx]
+                if (
+                    dg_a is None
+                    or gate_aval is None
+                    or dg_a.dtype != gate_aval.dtype
+                    or not _can_broadcast_to(gate_aval.shape, dg_a.shape)
+                    or not _can_broadcast_to(dg_a.shape, q_aval.shape)
+                ):
+                    return None
+            return jname
+        out_aval = getattr(eqn.outvars[0], "aval", None)
+        if out_aval != q_aval:
+            return None
+        if is_fwd and len(eqn.outvars) == 2:
+            lse_out = getattr(eqn.outvars[1], "aval", None)
+            if lse_out is None or lse_out.shape != q_aval.shape[:-1] or lse_out.dtype != jnp.float32:
+                return None
         return jname if _subjaxpr_has_prim(sub, "exp") else None
     if jname.startswith("hpf_mlx_factored_swiglu_gather_"):
         odt_name = jname.removeprefix("hpf_mlx_factored_swiglu_gather_").split("_", 1)[0]
@@ -3576,6 +3857,68 @@ def _matches_custom(eqn: Any) -> str | None:
         ):
             return None
         return jname if (_subjaxpr_has_prim(sub, "eigh") or _subjaxpr_has_prim(sub, "scan")) else None
+    if jname.startswith("hpf_mlx_token_atom_mean_"):
+        from highpairformer.jax import _mlx_fusion
+
+        if _mlx_fusion._is_ad_eqn(eqn):
+            return None
+        q_a, idx_a, msk_a = (getattr(v, "aval", None) for v in eqn.invars)
+        out_a = getattr(eqn.outvars[0], "aval", None)
+        if (
+            q_a is None
+            or idx_a is None
+            or msk_a is None
+            or out_a is None
+            or q_a.ndim < 2
+            or idx_a.ndim != 2
+            or msk_a.shape != idx_a.shape
+            or out_a.shape != (*q_a.shape[:-2], idx_a.shape[0], q_a.shape[-1])
+            or out_a.dtype != q_a.dtype
+        ):
+            return None
+        return jname
+    if jname.startswith("hpf_mlx_opm_"):
+        from highpairformer.jax import _mlx_fusion
+
+        if _mlx_fusion._is_ad_eqn(eqn):
+            return None
+        parts = jname.removeprefix("hpf_mlx_opm_").split("_")
+        if len(parts) < 6:
+            return None
+        has_w, has_b, has_add, has_sc = parts[0] == "1", parts[1] == "1", parts[3] == "1", parts[4] == "1"
+        a_a, b_a, d_a = (getattr(v, "aval", None) for v in eqn.invars[:3])
+        out_a = getattr(eqn.outvars[0], "aval", None)
+        if (
+            a_a is None
+            or b_a is None
+            or d_a is None
+            or out_a is None
+            or a_a.ndim != 3
+            or b_a.ndim != 3
+            or d_a.ndim != 2
+            or a_a.shape[0] != b_a.shape[0]
+            or d_a.shape != (a_a.shape[1], b_a.shape[1])
+        ):
+            return None
+        it = iter(getattr(v, "aval", None) for v in eqn.invars[3:])
+        pw_a = next(it) if has_w else None
+        pb_a = next(it) if has_b else None
+        ad_a = next(it) if has_add else None
+        sc_a = next(it) if has_sc else None
+        cd = a_a.shape[2] * b_a.shape[2]
+        c_out = pw_a.shape[0] if (pw_a is not None and pw_a.ndim == 2) else cd
+        if has_w and (pw_a is None or pw_a.ndim != 2 or pw_a.shape[1] != cd):
+            return None
+        if has_b and (pb_a is None or pb_a.shape != (c_out,)):
+            return None
+        if has_add and (ad_a is None or ad_a.shape != (a_a.shape[1], b_a.shape[1], c_out)):
+            return None
+        if has_sc and (sc_a is None or math.prod(sc_a.shape) != 1):
+            return None
+        want_dt = ad_a.dtype if ad_a is not None else a_a.dtype
+        if out_a.shape != (a_a.shape[1], b_a.shape[1], c_out) or out_a.dtype != want_dt:
+            return None
+        return jname
     return jname
 
 
@@ -4157,6 +4500,14 @@ def _is_heavy_pair_custom(jname: str, eqn: Any) -> bool:
             rows = math.prod(x_aval.shape[:-1])
             hidden = int(w3_aval.shape[-1])
             return rows * hidden * jnp.dtype(x_aval.dtype).itemsize >= (128 << 20)
+    if jname.startswith("hpf_mlx_opm_"):
+        a_aval = getattr(eqn.invars[0], "aval", None)
+        b_aval = getattr(eqn.invars[1], "aval", None)
+        if a_aval is not None and b_aval is not None and a_aval.ndim >= 3 and b_aval.ndim >= 3:
+            return (
+                int(a_aval.shape[1]) * int(b_aval.shape[1]) * int(a_aval.shape[2]) * int(b_aval.shape[2]) * 4
+                >= (128 << 20)
+            )
     return False
 
 

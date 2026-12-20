@@ -7,6 +7,7 @@ if TYPE_CHECKING:
     from highpairformer.mlx._metal import Unavailable, available, gpu_capabilities
     from highpairformer.mlx._normalize import adaptive_layer_norm
     from highpairformer.mlx.attention import biased_attention
+    from highpairformer.mlx.folding_ops import outer_product_mean, token_atom_mean
     from highpairformer.mlx.kabsch import weighted_rigid_align
     from highpairformer.mlx.swiglu import factored_swiglu_gather, swiglu_transition
     from highpairformer.mlx.triattn import triangle_attention
@@ -20,7 +21,9 @@ __all__ = [
     "biased_attention",
     "factored_swiglu_gather",
     "gpu_capabilities",
+    "outer_product_mean",
     "swiglu_transition",
+    "token_atom_mean",
     "triangle_attention",
     "triangle_multiplicative_update",
     "weighted_rigid_align",
@@ -34,7 +37,9 @@ _MODULES = {
     "biased_attention": "attention",
     "factored_swiglu_gather": "swiglu",
     "gpu_capabilities": "_metal",
+    "outer_product_mean": "folding_ops",
     "swiglu_transition": "swiglu",
+    "token_atom_mean": "folding_ops",
     "triangle_attention": "triattn",
     "triangle_multiplicative_update": "trimul",
     "weighted_rigid_align": "kabsch",
