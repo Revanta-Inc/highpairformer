@@ -93,7 +93,8 @@ def _windowed_attention_reference(
     scale: float,
     q_bias: jax.Array | None = None,
     gate: jax.Array | None = None,
-) -> jax.Array:
+    return_lse: bool = False,
+) -> Any:
     *batch, n_atoms, heads, width = q.shape
     nw = n_atoms // window_queries
     pad_left = (window_keys - window_queries) // 2
@@ -121,12 +122,21 @@ def _windowed_attention_reference(
     logits = logits + bias.astype(jnp.float32)
     logits = jnp.where(valid[..., None, None, :], logits, -1e9)
     any_valid = jnp.any(valid, axis=-1)[..., None, None, None]
-    weights = jnp.where(any_valid, jax.nn.softmax(logits, axis=-1), 0.0)
+    if return_lse:
+        max_l = jnp.max(logits, axis=-1, keepdims=True)
+        exp_l = jnp.exp(logits - max_l)
+        denom = jnp.sum(exp_l, axis=-1, keepdims=True)
+        weights = jnp.where(any_valid, exp_l / denom, 0.0)
+        lse = jnp.where(any_valid, max_l + jnp.log(denom), -jnp.inf)[..., 0]
+        lse = jnp.swapaxes(lse, -2, -1).reshape(*batch, n_atoms, heads).astype(jnp.float32)
+    else:
+        weights = jnp.where(any_valid, jax.nn.softmax(logits, axis=-1), 0.0)
     out = jnp.einsum("...whqk,...wkhd->...wqhd", weights, vw, preferred_element_type=jnp.float32)
     out = out.reshape(*batch, n_atoms, heads, width)
     if gate is not None:
         out = out * jax.nn.sigmoid(gate.astype(jnp.float32))
-    return out.astype(q.dtype)
+    out = out.astype(q.dtype)
+    return (out, lse) if return_lse else out
 
 
 def supports_windowed_biased_attention(dtype: Any = jnp.bfloat16, head_dim: int = 32) -> bool:
@@ -576,6 +586,34 @@ def outer_product_mean(
                 fallback=fallback,
             )
 
+    if allow_fused and _runtime.is_mlx_tracing():
+        from highpairformer.jax import _mlx
+
+        if a.ndim == 3 and b.ndim == 3 and denom.ndim == 2:
+            return _mlx.mark_outer_product_mean(
+                a,
+                b,
+                denom,
+                proj_weight,
+                proj_bias,
+                bias_div_num=bias_div_num,
+                add_to=add_to,
+                scale=scale,
+                chunk_size=chunk_size,
+                fallback=lambda aa, ba, da, pw, pb, ad, sc: outer_product_mean(
+                    aa,
+                    ba,
+                    da,
+                    proj_weight=pw,
+                    proj_bias=pb,
+                    bias_div_num=bias_div_num,
+                    add_to=ad,
+                    scale=sc,
+                    chunk_size=chunk_size,
+                    fallback=True,
+                ),
+            )
+
     if proj_weight is None:
         z = jnp.einsum("sic,sjd->ijcd", a, b, preferred_element_type=jnp.float32)
         out = (z.reshape(*z.shape[:2], -1) / denom[..., None].astype(jnp.float32)).astype(a.dtype)
@@ -706,6 +744,17 @@ def token_atom_mean(
         backend = _runtime.active_kernel_backend()
         if backend is not None and hasattr(backend, "token_atom_mean"):
             return backend.token_atom_mean(q, index, mask, eps=eps, fallback=fallback)
+    if fallback is not True and not _runtime.is_differentiating() and _runtime.is_mlx_tracing():
+        from highpairformer.jax import _mlx
+
+        if q.ndim >= 2 and index.ndim == 2 and mask.shape == index.shape:
+            return _mlx.mark_token_atom_mean(
+                q,
+                index,
+                mask,
+                eps=eps,
+                fallback=lambda qa, idxa, mska: token_atom_mean(qa, idxa, mska, eps=eps, fallback=True),
+            )
     m = mask.astype(jnp.float32)
     gathered = jnp.take(q.astype(jnp.float32), index, axis=-2)
     summed = jnp.sum(gathered * m[..., None], axis=-2)

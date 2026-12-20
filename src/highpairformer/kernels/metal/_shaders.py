@@ -4063,11 +4063,20 @@ WINDOWED_ATTENTION_D32_16Q = """
     const uint ql_pair[2] = {ql0, ql1};
     const uint qg_pair[2] = {qg0, qg1};
     const float tot_pair[2] = {tot0, tot1};
+    const float max_pair[2] = {max0, max1};
     #pragma clang loop unroll(full)
     for (uint qm = 0; qm < 2; ++qm) {
         if (ql_pair[qm] < wq) {
             float inv = tot_pair[qm] > 0.0f ? (1.0f / tot_pair[qm]) : 0.0f;
             ulong base = qkv_base + ulong(qg_pair[qm]) * stride;
+#ifdef HPF_SAVE_LSE
+            if (col == 0u) {
+                ulong lse_idx = (row * n_atoms + ulong(qg_pair[qm])) * heads + head;
+                lse[lse_idx] = (tot_pair[qm] > 0.0f)
+                    ? (max_pair[qm] * 0.6931471805599453f + metal::log(tot_pair[qm]))
+                    : (-INFINITY);
+            }
+#endif
             #pragma clang loop unroll(full)
             for (uint d = 0; d < 4; ++d) {
                 ulong off = base + d * 8u + col;

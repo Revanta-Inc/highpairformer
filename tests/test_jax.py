@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import itertools
 import sys
 import types
@@ -3341,3 +3342,344 @@ def test_mlx_gather_clip_oob_and_bitwise_reduces() -> None:
         ref = fn(bvals)
         assert got.dtype == jnp.bool_
         np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))
+
+
+@requires_mlx_metal
+def test_mlx_folding_ops_dispatch_and_grad(monkeypatch: pytest.MonkeyPatch) -> None:
+    from highpairformer.mlx import folding_ops
+
+    opm_calls = _count_calls(monkeypatch, folding_ops, "outer_product_mean")
+    tam_calls = _count_calls(monkeypatch, folding_ops, "token_atom_mean")
+
+    rng = np.random.default_rng(923)
+    f16 = lambda sh, s=0.3: jnp.asarray((rng.standard_normal(sh) * s).astype(np.float32), jnp.bfloat16)  # noqa: E731
+    f32 = lambda sh, s=0.3: jnp.asarray((rng.standard_normal(sh) * s).astype(np.float32), jnp.float32)  # noqa: E731
+
+    # 1. outer_product_mean (with bias, scale, add_to, chunk_size) + vmap fallback guard
+    a, b = f16((12, 16, 16)), f16((12, 16, 16))
+    denom = jnp.asarray(rng.uniform(1.0, 4.0, (16, 16)).astype(np.float32))
+    wp, bp, z0 = f16((64, 256)), f32((64,)), f16((16, 16, 64))
+    got_opm = hpf_jax.jit(
+        lambda aa, ba, da, w, bi, z: hpf_jax.outer_product_mean(
+            aa, ba, da, proj_weight=w, proj_bias=bi, bias_div_num=True, add_to=z, scale=jnp.float32(0.5), chunk_size=6
+        )
+    )(a, b, denom, wp, bp, z0)
+    ref_opm = hpf_jax.outer_product_mean(
+        a,
+        b,
+        denom,
+        proj_weight=wp,
+        proj_bias=bp,
+        bias_div_num=True,
+        add_to=z0,
+        scale=jnp.float32(0.5),
+        chunk_size=6,
+        fallback=True,
+    )
+    assert opm_calls[0] == 1
+    np.testing.assert_allclose(np.asarray(got_opm, np.float32), np.asarray(ref_opm, np.float32), atol=4e-2, rtol=4e-2)
+
+    # Vmapped 4D outer_product_mean falls back cleanly instead of crashing on 3D unpack.
+    a_v, b_v, d_v = f32((2, 6, 8, 4)), f32((2, 6, 8, 4)), jnp.ones((2, 8, 8), jnp.float32)
+    wp_v = f32((8, 16))
+    got_opm_v = hpf_jax.jit(
+        lambda aa, ba, da, w: jax.vmap(lambda ai, bi, di: hpf_jax.outer_product_mean(ai, bi, di, proj_weight=w))(
+            aa, ba, da
+        )
+    )(a_v, b_v, d_v, wp_v)
+    ref_opm_v = jax.vmap(lambda ai, bi, di: hpf_jax.outer_product_mean(ai, bi, di, proj_weight=wp_v, fallback=True))(
+        a_v, b_v, d_v
+    )
+    assert opm_calls[0] == 1
+    np.testing.assert_allclose(np.asarray(got_opm_v), np.asarray(ref_opm_v), atol=1e-4, rtol=1e-4)
+
+    # 2. token_atom_mean + grad guard (purely linear -> tests AD transpose safety)
+    qm = f32((2, 32, 64))
+    idxm = jnp.asarray(rng.integers(0, 32, size=(10, 8), dtype=np.int32))
+    mskm = jnp.asarray((rng.random((10, 8)) > 0.25).astype(np.float32))
+    got_tam = hpf_jax.jit(lambda q, i, m: hpf_jax.token_atom_mean(q, i, m, eps=1e-6))(qm, idxm, mskm)
+    ref_tam = hpf_jax.token_atom_mean(qm, idxm, mskm, eps=1e-6, fallback=True)
+    assert tam_calls[0] == 1
+    np.testing.assert_allclose(np.asarray(got_tam), np.asarray(ref_tam), atol=1e-5, rtol=1e-5)
+
+    g_tam = hpf_jax.jit(jax.grad(lambda q: jnp.sum(hpf_jax.token_atom_mean(q, idxm, mskm) ** 2)))(qm)
+    g_tam_ref = jax.grad(lambda q: jnp.sum(hpf_jax.token_atom_mean(q, idxm, mskm, fallback=True) ** 2))(qm)
+    np.testing.assert_allclose(np.asarray(g_tam), np.asarray(g_tam_ref), atol=1e-4, rtol=1e-4)
+
+    # 3. Windowed biased attention Metal backward (plain + vmap with unbatched bias/q_bias/gate)
+    from highpairformer.mlx import window_attention
+
+    win_fwd_calls = _count_calls(monkeypatch, window_attention, "windowed_biased_attention_with_lse")
+    win_bwd_calls = _count_calls(monkeypatch, window_attention, "windowed_biased_attention_backward")
+    qw, kw, vw = f32((2, 64, 4, 32)), f32((2, 64, 4, 32)), f32((2, 64, 4, 32))
+    bw = f32((2, 4, 32, 128), 0.2)
+    mw = jnp.arange(64) < 50
+    qbw = f32((4, 32), 0.2)
+    gw = f32((2, 64, 4, 32))
+
+    def _wloss(qa, ka, va, ba, qba, ga, *, fb: bool | None = None):
+        y = hpf_jax.windowed_biased_attention(
+            qa, ka, va, ba, mw, window_queries=32, window_keys=128, q_bias=qba, gate=ga, fallback=fb
+        )
+        return jnp.sum(y**2)
+
+    val_m, grads_m = hpf_jax.jit(jax.value_and_grad(_wloss, argnums=(0, 1, 2, 3, 4, 5)))(qw, kw, vw, bw, qbw, gw)
+    val_r, grads_r = jax.value_and_grad(lambda *xs: _wloss(*xs, fb=True), argnums=(0, 1, 2, 3, 4, 5))(
+        qw, kw, vw, bw, qbw, gw
+    )
+    assert win_fwd_calls[0] == 1 and win_bwd_calls[0] == 1
+    np.testing.assert_allclose(float(val_m), float(val_r), atol=2e-4, rtol=2e-4)
+    for gm, gr in zip(grads_m, grads_r, strict=True):
+        np.testing.assert_allclose(np.asarray(gm), np.asarray(gr), atol=2e-4, rtol=2e-4)
+
+    # Vmapped value_and_grad with unbatched bias, q_bias, and gate preserves vmapped gradient shapes.
+    vm_vg = jax.vmap(
+        jax.value_and_grad(_wloss, argnums=(0, 1, 2, 3, 4, 5)), in_axes=(0, 0, 0, None, None, None)
+    )
+    vm_vg_r = jax.vmap(
+        jax.value_and_grad(lambda *xs: _wloss(*xs, fb=True), argnums=(0, 1, 2, 3, 4, 5)),
+        in_axes=(0, 0, 0, None, None, None),
+    )
+    vv_m, vg_m = hpf_jax.jit(vm_vg)(qw, kw, vw, bw, qbw, gw[0])
+    vv_r, vg_r = vm_vg_r(qw, kw, vw, bw, qbw, gw[0])
+    assert win_fwd_calls[0] == 2 and win_bwd_calls[0] == 2
+    np.testing.assert_allclose(np.asarray(vv_m), np.asarray(vv_r), atol=2e-4, rtol=2e-4)
+    for gm, gr in zip(vg_m, vg_r, strict=True):
+        assert gm.shape == gr.shape
+        np.testing.assert_allclose(np.asarray(gm), np.asarray(gr), atol=2e-4, rtol=2e-4)
+
+
+@requires_mlx_metal
+def test_mlx_fusion_boundary_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    from highpairformer.mlx import folding_ops
+
+    counts = {
+        name: _count_calls(monkeypatch, folding_ops, name)
+        for name in (
+            "dt_pre_attn",
+            "dt_post_attn_ffn",
+            "rmsnorm_rope_3d_qkvg",
+            "swa_atom_pre",
+            "swa_atom_post",
+            "indexed_atom_pre",
+            "indexed_atom_post",
+            "indexed_token_pre",
+            "indexed_token_post",
+            "indexed_readout",
+        )
+    }
+
+    rng = np.random.default_rng(929)
+    bf = lambda sh, s=0.3: jnp.asarray((rng.standard_normal(sh) * s).astype(np.float32), jnp.bfloat16)  # noqa: E731
+    f32 = lambda sh, s=0.3: jnp.asarray((rng.standard_normal(sh) * s).astype(np.float32), jnp.float32)  # noqa: E731
+
+    def _ln(x, eps=1e-5):
+        xf = x.astype(jnp.float32)
+        m = jnp.mean(xf, axis=-1, keepdims=True)
+        d = xf - m
+        return d * jax.lax.rsqrt(jnp.mean(d * d, axis=-1, keepdims=True) + eps)
+
+    def _rms(x, eps=1.1920928955078125e-7):
+        xf = x.astype(jnp.float32)
+        return xf * jax.lax.rsqrt(jnp.mean(xf * xf, axis=-1, keepdims=True) + eps)
+
+    def _chk(got, ref, tol=4e-2):
+        for g, r in zip(jax.tree.leaves(got), jax.tree.leaves(ref), strict=True):
+            np.testing.assert_allclose(np.asarray(g, np.float32), np.asarray(r, np.float32), atol=tol, rtol=tol)
+
+    # 1. hpf_dt_pre_attn & hpf_dt_post_attn_ffn_0
+    @functools.partial(jax.jit, inline=False)
+    def hpf_dt_pre_attn(a, sc, sh_, w, qb):
+        ad = (_ln(a) * jax.nn.sigmoid(sc.astype(jnp.float32)) + sh_.astype(jnp.float32)).astype(w.dtype)
+        p = (ad @ w.T).reshape(*a.shape[:-1], 4, a.shape[-1])
+        g = jax.nn.sigmoid(p[..., 3, :].astype(jnp.float32)).astype(w.dtype)
+        return p[..., 0, :] + qb, p[..., 1, :], p[..., 2, :], g
+
+    @functools.partial(jax.jit, inline=False)
+    def hpf_dt_post_attn_ffn_0(attn, g, a, g1, sc2, sh2, g2, wo, wup, wdn):
+        mid = a.astype(jnp.float32) + jax.nn.sigmoid(g1.astype(jnp.float32)) * (
+            ((attn * g).astype(wo.dtype) @ wo.T).astype(jnp.float32)
+        )
+        ad2 = (_ln(mid) * jax.nn.sigmoid(sc2.astype(jnp.float32)) + sh2.astype(jnp.float32)).astype(wup.dtype)
+        u1, u2 = jnp.split(ad2 @ wup.T, 2, axis=-1)
+        ffn = (jax.nn.silu(u1.astype(jnp.float32)) * u2.astype(jnp.float32)).astype(wdn.dtype) @ wdn.T
+        return (mid + jax.nn.sigmoid(g2.astype(jnp.float32)) * ffn.astype(jnp.float32)).astype(a.dtype)
+
+    s, n, c, h = 2, 16, 128, 256
+    a, sc, sh_ = bf((s, n, c)), bf((1, n, c)), bf((1, n, c))
+    w_qkvg, qb = bf((4 * c, c)), bf((c,))
+    _chk(hpf_jax.jit(hpf_dt_pre_attn)(a, sc, sh_, w_qkvg, qb), hpf_dt_pre_attn(a, sc, sh_, w_qkvg, qb))
+    assert counts["dt_pre_attn"][0] == 1
+
+    # Respects explicit matmul precision guard (does not dispatch fused Metal)
+    with jax.default_matmul_precision("highest"):
+        hpf_jax.jit(hpf_dt_pre_attn)(a, sc, sh_, w_qkvg, qb)
+    assert counts["dt_pre_attn"][0] == 1
+
+    # AD falls back safely without crashing
+    def _dt_loss(aa):
+        return jnp.sum(hpf_dt_pre_attn(aa, sc, sh_, w_qkvg, qb)[0].astype(jnp.float32) ** 2)
+
+    g_dt = hpf_jax.jit(jax.grad(_dt_loss))(a.astype(jnp.float32))
+    g_dt_ref = jax.grad(_dt_loss)(a.astype(jnp.float32))
+    np.testing.assert_allclose(np.asarray(g_dt), np.asarray(g_dt_ref), atol=5e-2, rtol=5e-2)
+
+    dt_post_args = (
+        bf((s, n, c)),
+        bf((s, n, c)),
+        a,
+        bf((1, n, c)),
+        sc,
+        sh_,
+        bf((1, n, c)),
+        bf((c, c), 0.1),
+        bf((2 * h, c), 0.1),
+        bf((c, h), 0.1),
+    )
+    _chk(hpf_jax.jit(hpf_dt_post_attn_ffn_0)(*dt_post_args), hpf_dt_post_attn_ffn_0(*dt_post_args))
+    assert counts["dt_post_attn_ffn"][0] == 1
+
+    # 2. hpf_rmsnorm_rope_3d_qkvg, hpf_swa_atom_{pre,post}
+    na = 32
+    cos_r, sin_r = f32((na, 16), 0.7), f32((na, 16), 0.7)
+
+    def _rope(x):
+        xf = _rms(x).astype(x.dtype).astype(jnp.float32)
+        x1, x2 = xf[..., :16], xf[..., 16:]
+        c_, s_ = cos_r[None, :, None, :], sin_r[None, :, None, :]
+        return jnp.concatenate([x1 * c_ - x2 * s_, x2 * c_ + x1 * s_], axis=-1).astype(x.dtype)
+
+    @functools.partial(jax.jit, inline=False)
+    def hpf_rmsnorm_rope_3d_qkvg(qkvg, cr, sr):
+        return _rope(qkvg[..., 0, :, :]), _rope(qkvg[..., 1, :, :]), qkvg[..., 2, :, :], qkvg[..., 3, :, :]
+
+    qkvg = bf((s, na, 4, 4, 32))
+    _chk(hpf_jax.jit(hpf_rmsnorm_rope_3d_qkvg)(qkvg, cos_r, sin_r), hpf_rmsnorm_rope_3d_qkvg(qkvg, cos_r, sin_r))
+    assert counts["rmsnorm_rope_3d_qkvg"][0] == 1
+
+    @functools.partial(jax.jit, inline=False)
+    def hpf_swa_atom_pre(aa, mod, w, cr, sr):
+        sh0, sc0 = mod[..., :128].astype(jnp.float32), mod[..., 128:256].astype(jnp.float32)
+        ad = (_rms(aa) * (1.0 + sc0) + sh0).astype(w.dtype)
+        p = (ad @ w.T).reshape(*aa.shape[:-1], 4, 4, 32)
+        return _rope(p[..., 0, :, :]), _rope(p[..., 1, :, :]), p[..., 2, :, :], p[..., 3, :, :]
+
+    @functools.partial(jax.jit, inline=False)
+    def hpf_swa_atom_post(attn, aa, mod, msk, wo, wup, wdn):
+        af = jnp.where(msk[None, :, None] != 0, attn.reshape(*aa.shape), 0.0)
+        mid = aa.astype(jnp.float32) + mod[..., 256:384].astype(jnp.float32) * (af @ wo.T).astype(jnp.float32)
+        sh2, sc2 = mod[..., 384:512].astype(jnp.float32), mod[..., 512:640].astype(jnp.float32)
+        ad2 = (_rms(mid) * (1.0 + sc2) + sh2).astype(wup.dtype)
+        u1, u2 = jnp.split(ad2 @ wup.T, 2, axis=-1)
+        ffn = (jax.nn.silu(u1.astype(jnp.float32)) * u2.astype(jnp.float32)).astype(wdn.dtype) @ wdn.T
+        return (mid + mod[..., 640:768].astype(jnp.float32) * ffn.astype(jnp.float32)).astype(aa.dtype)
+
+    a_swa, mod_swa, w_swa = bf((s, na, 128)), bf((1, na, 768)), bf((512, 128))
+    msk_swa = jnp.asarray((rng.random((na,)) > 0.2).astype(np.float32))
+    _chk(
+        hpf_jax.jit(hpf_swa_atom_pre)(a_swa, mod_swa, w_swa, cos_r, sin_r),
+        hpf_swa_atom_pre(a_swa, mod_swa, w_swa, cos_r, sin_r),
+    )
+    swa_post_args = (
+        bf((s, na, 4, 32)),
+        a_swa,
+        mod_swa,
+        msk_swa,
+        bf((128, 128), 0.1),
+        bf((512, 128), 0.1),
+        bf((128, 256), 0.1),
+    )
+    _chk(hpf_jax.jit(hpf_swa_atom_post)(*swa_post_args), hpf_swa_atom_post(*swa_post_args))
+    assert counts["swa_atom_pre"][0] == 1 and counts["swa_atom_post"][0] == 1
+
+    # 3. BioEmu-2 indexed boundaries (atom pre/post, token pre/post, readout)
+    nt = 8
+    ids = jnp.asarray(rng.integers(0, nt, size=(na,), dtype=np.int32))
+    mod_tok = bf((s, nt, 768))
+    lns = jnp.float32(1.0)
+
+    @functools.partial(jax.jit, inline=False)
+    def hpf_indexed_atom_pre(aa, mt, id_, w, ln_s):
+        mg = mt[:, id_, :].astype(jnp.float32)
+        ad = ((_ln(aa) * (1.0 + mg[..., :128]) + mg[..., 128:256]) * ln_s).astype(w.dtype)
+        p = (ad @ w.T).reshape(*aa.shape[:-1], 4, 4, 32)
+        return p[..., 0, :, :], p[..., 1, :, :], p[..., 2, :, :], p[..., 3, :, :]
+
+    @functools.partial(jax.jit, inline=False)
+    def hpf_indexed_atom_post(attn, aa, mt, id_, wo, wup, wdn, ln_s):
+        mg = mt[:, id_, :].astype(jnp.float32)
+        mid = aa.astype(jnp.float32) + mg[..., 256:384] * (attn.reshape(*aa.shape) @ wo.T).astype(jnp.float32)
+        ad2 = ((_ln(mid) * (1.0 + mg[..., 384:512]) + mg[..., 512:640]) * ln_s).astype(wup.dtype)
+        u1, u2 = jnp.split(ad2 @ wup.T, 2, axis=-1)
+        ffn = (jax.nn.silu(u1.astype(jnp.float32)) * u2.astype(jnp.float32)).astype(wdn.dtype) @ wdn.T
+        return (mid + mg[..., 640:768] * ffn.astype(jnp.float32)).astype(aa.dtype)
+
+    @functools.partial(jax.jit, inline=False)
+    def hpf_indexed_token_pre(aa, mt, msk, w, qb_, ln_s):
+        m0, m1 = mt[..., :768].astype(jnp.float32), mt[..., 768:1536].astype(jnp.float32)
+        ad = ((_ln(aa) * (1.0 + m0) + m1) * ln_s).astype(w.dtype)
+        p = (ad @ w.T).reshape(*aa.shape[:-1], 4, 768)
+        m3 = msk[None, :, None] != 0
+        k_ = jnp.where(m3, p[..., 1, :], 0.0)
+        v_ = jnp.where(m3, p[..., 2, :], 0.0)
+        return (
+            (p[..., 0, :] + qb_).reshape(*aa.shape[:-1], 16, 48),
+            k_.reshape(*aa.shape[:-1], 16, 48),
+            v_.reshape(*aa.shape[:-1], 16, 48),
+            jax.nn.sigmoid(p[..., 3, :].astype(jnp.float32)).astype(w.dtype),
+        )
+
+    @functools.partial(jax.jit, inline=False)
+    def hpf_indexed_token_post(attn, g, aa, mt, wo, wup, wdn, ln_s):
+        attn_g = (attn * g).astype(wo.dtype)
+        mid = aa.astype(jnp.float32) + mt[..., 1536:2304].astype(jnp.float32) * (attn_g @ wo.T).astype(jnp.float32)
+        m3, m4 = mt[..., 2304:3072].astype(jnp.float32), mt[..., 3072:3840].astype(jnp.float32)
+        ad2 = ((_ln(mid) * (1.0 + m3) + m4) * ln_s).astype(wup.dtype)
+        u1, u2 = jnp.split(ad2 @ wup.T, 2, axis=-1)
+        ffn = (jax.nn.silu(u1.astype(jnp.float32)) * u2.astype(jnp.float32)).astype(wdn.dtype) @ wdn.T
+        return (mid + mt[..., 3840:4608].astype(jnp.float32) * ffn.astype(jnp.float32)).astype(aa.dtype)
+
+    @functools.partial(jax.jit, inline=False)
+    def hpf_indexed_readout(h_, ah_, id_, pad_, nw, w):
+        x = h_.astype(jnp.float32) + jnp.where(pad_[None, :, None] != 0, ah_[:, id_, :].astype(jnp.float32), 0.0)
+        return (_ln(x) * nw) @ w.astype(jnp.float32).T
+
+    _chk(
+        hpf_jax.jit(hpf_indexed_atom_pre)(a_swa, mod_tok, ids, w_swa, lns),
+        hpf_indexed_atom_pre(a_swa, mod_tok, ids, w_swa, lns),
+    )
+    iap_args = (
+        bf((s, na, 4, 32)),
+        a_swa,
+        mod_tok,
+        ids,
+        bf((128, 128), 0.1),
+        bf((1024, 128), 0.1),
+        bf((128, 512), 0.1),
+        lns,
+    )
+    _chk(hpf_jax.jit(hpf_indexed_atom_post)(*iap_args), hpf_indexed_atom_post(*iap_args))
+
+    a_tok = bf((s, nt, 768))
+    mod_t768 = bf((s, nt, 4608))
+    m_tok = jnp.asarray((rng.random((nt,)) > 0.1).astype(np.float32))
+    itp_pre = (a_tok, mod_t768, m_tok, bf((3072, 768), 0.05), bf((768,), 0.05), lns)
+    _chk(hpf_jax.jit(hpf_indexed_token_pre)(*itp_pre), hpf_indexed_token_pre(*itp_pre))
+    itp_post = (
+        bf((s, nt, 768)),
+        bf((s, nt, 768)),
+        a_tok,
+        mod_t768,
+        bf((768, 768), 0.05),
+        bf((6144, 768), 0.05),
+        bf((768, 3072), 0.05),
+        lns,
+    )
+    _chk(hpf_jax.jit(hpf_indexed_token_post)(*itp_post), hpf_indexed_token_post(*itp_post))
+
+    ro_args = (bf((s, na, 384)), bf((s, nt, 384)), ids, msk_swa, f32((384,)), bf((3, 384), 0.05))
+    _chk(hpf_jax.jit(hpf_indexed_readout)(*ro_args), hpf_indexed_readout(*ro_args))
+
+    for k, v in counts.items():
+        expected = 2 if k == "rmsnorm_rope_3d_qkvg" else 1  # swa_atom_pre also calls rmsnorm_rope_3d_qkvg
+        assert v[0] == expected, f"{k} expected {expected} Metal dispatch(es), got {v[0]}"

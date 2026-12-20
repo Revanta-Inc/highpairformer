@@ -1194,3 +1194,266 @@ def test_weighted_rigid_align_mlx_transforms_and_mixed_dtype():
     out_d = hp.weighted_rigid_align(src_f32, dst_f32, w, min_weight=1e-8, fallback=True)
     mx.eval(out_v, out_d)
     np.testing.assert_allclose(np.asarray(out_v), np.asarray(out_d), atol=5e-5, rtol=5e-5)
+
+
+@pytest.mark.parametrize(("dtype", "tol"), [(mx.float32, 2e-4), (mx.bfloat16, 4e-2)])
+def test_folding_ops_metal_parity(dtype, tol):
+    if not hp.available():
+        pytest.skip("Metal GPU unavailable")
+    from highpairformer.mlx import folding_ops
+
+    rng = np.random.default_rng(911)
+    arr = lambda sh, s=0.3: mx.array((rng.standard_normal(sh) * s).astype(np.float32)).astype(dtype)  # noqa: E731
+    f32 = lambda sh, s=0.3: mx.array((rng.standard_normal(sh) * s).astype(np.float32))  # noqa: E731
+
+    def _ln(x, eps=1e-5):
+        xf = x.astype(mx.float32)
+        m = mx.mean(xf, axis=-1, keepdims=True)
+        d = xf - m
+        return d * mx.rsqrt(mx.mean(d * d, axis=-1, keepdims=True) + eps)
+
+    def _rms(x, eps=1.1920928955078125e-7):
+        xf = x.astype(mx.float32)
+        return xf * mx.rsqrt(mx.mean(xf * xf, axis=-1, keepdims=True) + eps)
+
+    def _chk(got, ref, t=tol):
+        mx.eval(got, ref)
+        np.testing.assert_allclose(
+            np.asarray(got.astype(mx.float32)), np.asarray(ref.astype(mx.float32)), atol=t, rtol=t
+        )
+
+    # 1. DiffusionTransformer pre & post (modes 0, 1, pre_sigmoid) + non-leading (B, 1, C) broadcast
+    s, n, c, h = 2, 16, 128, 512
+    a = arr((s, n, c))
+    w_qkvg, qb = arr((4 * c, c)), arr((c,))
+    for cond_sh in ((1, n, c), (s, 1, c)):
+        sc, sh_ = arr(cond_sh), arr(cond_sh)
+        for pre_sigmoid in (False, True):
+            q, k, v, g = folding_ops.dt_pre_attn(a, sc, sh_, w_qkvg, qb, pre_sigmoid=pre_sigmoid)
+            scf = sc.astype(mx.float32) if pre_sigmoid else mx.sigmoid(sc.astype(mx.float32))
+            ad = _ln(a) * scf + sh_.astype(mx.float32)
+            p = (ad.astype(dtype) @ w_qkvg.T).reshape(s, n, 4, c)
+            _chk(q, p[:, :, 0] + qb)
+            _chk(k, p[:, :, 1])
+            _chk(v, p[:, :, 2])
+            _chk(g, mx.sigmoid(p[:, :, 3].astype(mx.float32)).astype(dtype))
+
+    attn = arr((s, n, c))
+    g_in, g1, sc2, sh2, g2 = arr((s, n, c)), arr((s, n, c)), arr((s, n, c)), arr((s, n, c)), arr((s, n, c))
+    wo, wdn = arr((c, c), 0.1), arr((c, h), 0.1)
+    for ffn_mode, pre_sigmoid in ((0, False), (1, False), (1, True)):
+        wup = arr(((2 if ffn_mode == 0 else 3) * h, c), 0.1)
+        got = folding_ops.dt_post_attn_ffn(
+            attn, g_in, a, g1, sc2, sh2, g2, wo, wup, wdn, ffn_mode=ffn_mode, pre_sigmoid=pre_sigmoid
+        )
+        g1f = g1.astype(mx.float32) if pre_sigmoid else mx.sigmoid(g1.astype(mx.float32))
+        mid = a.astype(mx.float32) + g1f * ((attn * g_in).astype(dtype) @ wo.T).astype(mx.float32)
+        sc2f = sc2.astype(mx.float32) if pre_sigmoid else mx.sigmoid(sc2.astype(mx.float32))
+        ad2 = _ln(mid) * sc2f + sh2.astype(mx.float32)
+        up = ad2.astype(dtype) @ wup.T
+        if ffn_mode == 0:
+            u1, u2 = mx.split(up, 2, axis=-1)
+            u1f = u1.astype(mx.float32)
+            ffn = ((u1f * mx.sigmoid(u1f)) * u2.astype(mx.float32)).astype(dtype) @ wdn.T
+        else:
+            h0, h1, h2 = mx.split(up, 3, axis=-1)
+            h1f = h1.astype(mx.float32)
+            ffn = (((h1f * mx.sigmoid(h1f)) * h0.astype(mx.float32)) * h2.astype(mx.float32)).astype(dtype) @ wdn.T
+        g2f = g2.astype(mx.float32) if pre_sigmoid else mx.sigmoid(g2.astype(mx.float32))
+        _chk(got, (mid + g2f * ffn.astype(mx.float32)).astype(dtype))
+
+    # 2. RMSNorm + 3D RoPE QKVG & SWA atom pre/post (both h=256 and h=512, full value checks)
+    na = 32
+    cos_r, sin_r = f32((na, 16), 0.7), f32((na, 16), 0.7)
+    qkvg = arr((s, na, 4, 4, 32))
+    rq, rk, rv, rg = folding_ops.rmsnorm_rope_3d_qkvg(qkvg, cos_r, sin_r)
+
+    def _rope(x):
+        xf = _rms(x).astype(dtype).astype(mx.float32)
+        x1, x2 = xf[..., :16], xf[..., 16:]
+        c_, s_ = cos_r[None, :, None, :], sin_r[None, :, None, :]
+        return mx.concatenate([x1 * c_ - x2 * s_, x2 * c_ + x1 * s_], axis=-1).astype(dtype)
+
+    _chk(rq, _rope(qkvg[:, :, 0]))
+    _chk(rk, _rope(qkvg[:, :, 1]))
+    _chk(rv, qkvg[:, :, 2])
+    _chk(rg, qkvg[:, :, 3])
+
+    a_swa, mod_swa, w_swa = arr((s, na, 128)), arr((1, na, 768)), arr((512, 128))
+    sq, sk, sv, sg = folding_ops.swa_atom_pre(a_swa, mod_swa, w_swa, cos_r, sin_r)
+    sh0, sc0 = mod_swa[..., :128].astype(mx.float32), mod_swa[..., 128:256].astype(mx.float32)
+    qkvg_ref = ((_rms(a_swa) * (1.0 + sc0) + sh0).astype(dtype) @ w_swa.T).reshape(s, na, 4, 4, 32)
+    _chk(sq, _rope(qkvg_ref[:, :, 0]))
+    _chk(sk, _rope(qkvg_ref[:, :, 1]))
+    _chk(sv, qkvg_ref[:, :, 2])
+    _chk(sg, qkvg_ref[:, :, 3])
+
+    mask_swa = mx.array((rng.random((na,)) > 0.2).astype(np.float32))
+    attn_swa = arr((s, na, 4, 32))
+    for h_swa in (256, 512):
+        wo_s, wup_s, wdn_s = arr((128, 128), 0.1), arr((2 * h_swa, 128), 0.1), arr((128, h_swa), 0.1)
+        got_sp = folding_ops.swa_atom_post(attn_swa, a_swa, mod_swa, mask_swa, wo_s, wup_s, wdn_s)
+        af = mx.where(mask_swa[None, :, None] != 0, attn_swa.reshape(s, na, 128), mx.zeros((), dtype=dtype))
+        mid_s = a_swa.astype(mx.float32) + mod_swa[..., 256:384].astype(mx.float32) * (af @ wo_s.T).astype(mx.float32)
+        ad_s = _rms(mid_s) * (1.0 + mod_swa[..., 512:640].astype(mx.float32)) + mod_swa[..., 384:512].astype(mx.float32)
+        u1, u2 = mx.split(ad_s.astype(dtype) @ wup_s.T, 2, axis=-1)
+        u1f = u1.astype(mx.float32)
+        ffn_s = ((u1f * mx.sigmoid(u1f)) * u2.astype(mx.float32)).astype(dtype) @ wdn_s.T
+        _chk(got_sp, (mid_s + mod_swa[..., 640:768].astype(mx.float32) * ffn_s.astype(mx.float32)).astype(dtype))
+
+    # 3. BioEmu-2 indexed atom/token blocks & readout (with negative ids + value parity)
+    nt = 10
+    ids_np = rng.integers(0, nt, size=(na,), dtype=np.int32)
+    ids_np[0] = -1  # verify safe negative-index normalization
+    ids = mx.array(ids_np)
+    ids_norm = mx.array(np.where(ids_np < 0, ids_np + nt, ids_np))
+    mod_tok = arr((s, nt, 768))
+    lns = mx.array(0.8, mx.float32)
+    iq, ik, iv, ig = folding_ops.indexed_atom_pre(a_swa, mod_tok, ids, w_swa, lns)
+    mod_g = mod_tok[:, ids_norm, :].astype(mx.float32)
+    ad_i = (_ln(a_swa) * (1.0 + mod_g[..., :128]) + mod_g[..., 128:256]).astype(dtype).astype(mx.float32) * lns
+    ref_iqkvg = (ad_i.astype(dtype) @ w_swa.T).reshape(s, na, 4, 4, 32)
+    for got_i, ref_i in zip((iq, ik, iv, ig), (ref_iqkvg[:, :, j] for j in range(4)), strict=True):
+        _chk(got_i, ref_i)
+
+    wo_i, wup_i, wdn_i = arr((128, 128), 0.1), arr((1024, 128), 0.1), arr((128, 512), 0.1)
+    got_ip = folding_ops.indexed_atom_post(attn_swa, a_swa, mod_tok, ids, wo_i, wup_i, wdn_i, lns)
+    mid_i = a_swa.astype(mx.float32) + mod_g[..., 256:384] * (attn_swa.reshape(s, na, 128) @ wo_i.T).astype(mx.float32)
+    ad_ip = (_ln(mid_i) * (1.0 + mod_g[..., 384:512]) + mod_g[..., 512:640]).astype(dtype).astype(mx.float32) * lns
+    u1, u2 = mx.split(ad_ip.astype(dtype) @ wup_i.T, 2, axis=-1)
+    u1f = u1.astype(mx.float32)
+    ffn_ip = ((u1f * mx.sigmoid(u1f)) * u2.astype(mx.float32)).astype(dtype) @ wdn_i.T
+    _chk(got_ip, (mid_i + mod_g[..., 640:768] * ffn_ip.astype(mx.float32)).astype(dtype))
+
+    a_tok, mod_t768 = arr((s, nt, 768)), arr((s, nt, 4608))
+    m_tok = mx.array((rng.random((nt,)) > 0.1).astype(np.float32))
+    wt_qkvg, wt_qb = arr((3072, 768), 0.05), arr((768,), 0.05)
+    tq, tk, tv, tg = folding_ops.indexed_token_pre(a_tok, mod_t768, m_tok, wt_qkvg, wt_qb, lns)
+    ad_t = (
+        (_ln(a_tok) * (1.0 + mod_t768[..., :768].astype(mx.float32)) + mod_t768[..., 768:1536].astype(mx.float32))
+        .astype(dtype)
+        .astype(mx.float32)
+        * lns
+    )
+    pt = (ad_t.astype(dtype) @ wt_qkvg.T).reshape(s, nt, 4, 768)
+    mt3 = m_tok[None, :, None] != 0
+    _chk(tq, (pt[:, :, 0] + wt_qb).reshape(s, nt, 16, 48))
+    _chk(tk, mx.where(mt3, pt[:, :, 1], 0.0).reshape(s, nt, 16, 48))
+    _chk(tv, mx.where(mt3, pt[:, :, 2], 0.0).reshape(s, nt, 16, 48))
+    _chk(tg, mx.sigmoid(pt[:, :, 3].astype(mx.float32)).astype(dtype))
+
+    attn_t = arr((s, nt, 768))
+    wo_t, wup_t, wdn_t = arr((768, 768), 0.05), arr((6144, 768), 0.05), arr((768, 3072), 0.05)
+    got_tp = folding_ops.indexed_token_post(attn_t, tg, a_tok, mod_t768, wo_t, wup_t, wdn_t, lns)
+    mid_t = a_tok.astype(mx.float32) + mod_t768[..., 1536:2304].astype(mx.float32) * (
+        (attn_t * tg).astype(dtype) @ wo_t.T
+    ).astype(mx.float32)
+    ad_tp = (
+        (_ln(mid_t) * (1.0 + mod_t768[..., 2304:3072].astype(mx.float32)) + mod_t768[..., 3072:3840].astype(mx.float32))
+        .astype(dtype)
+        .astype(mx.float32)
+        * lns
+    )
+    u1, u2 = mx.split(ad_tp.astype(dtype) @ wup_t.T, 2, axis=-1)
+    u1f = u1.astype(mx.float32)
+    ffn_tp = ((u1f * mx.sigmoid(u1f)) * u2.astype(mx.float32)).astype(dtype) @ wdn_t.T
+    _chk(got_tp, (mid_t + mod_t768[..., 3840:4608].astype(mx.float32) * ffn_tp.astype(mx.float32)).astype(dtype))
+
+    h_ro, ah_ro, nw_ro, w_ro = arr((s, na, 384)), arr((s, nt, 384)), f32((384,)), arr((3, 384), 0.05)
+    r_got = folding_ops.indexed_readout(h_ro, ah_ro, ids, mask_swa, nw_ro, w_ro)
+    ah_g = mx.where(mask_swa[None, :, None] != 0, ah_ro[:, ids_norm, :].astype(mx.float32), 0.0)
+    x_ro = h_ro.astype(mx.float32) + ah_g
+    _chk(r_got, (_ln(x_ro) * nw_ro) @ w_ro.astype(mx.float32).T, t=1e-3 if dtype == mx.float32 else tol)
+
+    # Large-mean / small-variance row verifies exact 2-pass centered variance (no catastrophic cancellation)
+    if dtype == mx.float32:
+        a_hi = mx.array((1000.0 + 0.01 * rng.standard_normal((1, 4, 128))).astype(np.float32))
+        sc_hi, sh_hi = mx.ones((1, 4, 128), mx.float32), mx.zeros((1, 4, 128), mx.float32)
+        w_id = mx.concatenate([mx.eye(128, dtype=mx.float32)] * 4, axis=0)
+        q_hi, *_ = folding_ops.dt_pre_attn(a_hi, sc_hi, sh_hi, w_id, mx.zeros((128,), mx.float32), pre_sigmoid=True)
+        _chk(q_hi, _ln(a_hi), t=1e-4)
+
+    # 4. General public MLX ops: token_atom_mean & outer_product_mean
+    idx_m = mx.array(rng.integers(0, na, size=(nt, 14), dtype=np.int32))
+    msk_m = mx.array((rng.random((nt, 14)) > 0.3).astype(np.float32))
+    q_m = arr((s, na, 128))
+    tam_got = hp.token_atom_mean(q_m, idx_m, msk_m, eps=1e-6)
+    tam_ref = (
+        mx.sum(q_m[:, idx_m, :].astype(mx.float32) * msk_m[None, :, :, None], axis=-2)
+        / (mx.sum(msk_m, axis=-1)[None, :, None] + 1e-6)
+    ).astype(dtype)
+    _chk(tam_got, tam_ref)
+
+    a_o, b_o = arr((12, 20, 16)), arr((12, 20, 16))
+    den = mx.array(rng.uniform(1.0, 5.0, (20, 20)).astype(np.float32))
+    wp, bp, add_o = arr((64, 256)), f32((64,)), arr((20, 20, 64))
+    opm_got = hp.outer_product_mean(
+        a_o,
+        b_o,
+        den,
+        proj_weight=wp,
+        proj_bias=bp,
+        bias_div_num=True,
+        add_to=add_o,
+        scale=mx.array(0.5, mx.float32),
+        chunk_size=7,
+    )
+    op_ref = mx.einsum("sic,sjd->ijcd", a_o.astype(mx.float32), b_o.astype(mx.float32)).reshape(20, 20, 256)
+    opm_ref = (
+        add_o.astype(mx.float32)
+        + 0.5 * ((op_ref / den[..., None]).astype(dtype) @ wp.T).astype(mx.float32)
+        + 0.5 * (bp / den[..., None])
+    ).astype(dtype)
+    _chk(opm_got, opm_ref)
+
+    # float16 deep-MSA outer_product_mean must not overflow (pre-scaled by 1/S)
+    if dtype == mx.float32:
+        a_fp16 = mx.full((512, 8, 16), 2.0, dtype=mx.float16)
+        b_fp16 = mx.full((512, 8, 16), 2.0, dtype=mx.float16)
+        d_fp16 = mx.full((8, 8), 512.0, dtype=mx.float32)
+        w_fp16 = mx.full((32, 256), 0.1, dtype=mx.float16)
+        out_fp16 = hp.outer_product_mean(a_fp16, b_fp16, d_fp16, proj_weight=w_fp16)
+        mx.eval(out_fp16)
+        assert np.isfinite(np.asarray(out_fp16.astype(mx.float32))).all()
+        np.testing.assert_allclose(np.asarray(out_fp16.astype(mx.float32)), 4.0 * 256 * 0.1, atol=2.0, rtol=2e-2)
+
+
+@pytest.mark.parametrize(("dtype", "tol"), [(mx.float32, 2e-4), (mx.bfloat16, 4e-2)])
+@pytest.mark.parametrize("bias_mode", ["batched", "shared", "multi_axis"])
+def test_windowed_biased_attention_metal_backward(dtype, tol, bias_mode):
+    if not hp.available():
+        pytest.skip("Metal GPU unavailable")
+    rng = np.random.default_rng(919 + len(bias_mode))
+    n, h, d, wq, wk = 96, 4, 32, 32, 128
+    nw = n // wq
+    batch = (2, 3, 2) if bias_mode == "multi_axis" else (2,)
+    b_sh = (
+        (1, 3, 1, nw, h, wq, wk)
+        if bias_mode == "multi_axis"
+        else ((nw, h, wq, wk) if bias_mode == "shared" else (*batch, nw, h, wq, wk))
+    )
+    q = mx.array((rng.standard_normal((*batch, n, h, d)) * 0.4).astype(np.float32)).astype(dtype)
+    k = mx.array((rng.standard_normal((*batch, n, h, d)) * 0.4).astype(np.float32)).astype(dtype)
+    v = mx.array((rng.standard_normal((*batch, n, h, d)) * 0.4).astype(np.float32)).astype(dtype)
+    bias = mx.array((rng.standard_normal(b_sh) * 0.2).astype(np.float32))
+    mask_np = np.broadcast_to(np.arange(n) < 75, (*batch, n)).copy()
+    mask_np[0] = False  # all-masked batch row: must produce finite zero gradients, no NaNs
+    mask = mx.array(mask_np)
+    qb = mx.array((rng.standard_normal((h, d)) * 0.2).astype(np.float32))
+    gate = mx.array((rng.standard_normal((*batch, n, h, d)) * 0.4).astype(np.float32)).astype(dtype)
+    dy = mx.array((rng.standard_normal((*batch, n, h, d)) * 0.3).astype(np.float32))
+
+    def loss(qa, ka, va, ba, qba, ga, *, fb: bool):
+        y = hp.windowed_biased_attention(
+            qa, ka, va, ba, mask, window_queries=wq, window_keys=wk, q_bias=qba, gate=ga, fallback=fb
+        )
+        return mx.sum(y.astype(mx.float32) * dy)
+
+    v_m, g_m = mx.value_and_grad(lambda *xs: loss(*xs, fb=False), argnums=(0, 1, 2, 3, 4, 5))(q, k, v, bias, qb, gate)
+    v_r, g_r = mx.value_and_grad(lambda *xs: loss(*xs, fb=True), argnums=(0, 1, 2, 3, 4, 5))(q, k, v, bias, qb, gate)
+    mx.eval(v_m, v_r, *g_m, *g_r)
+    np.testing.assert_allclose(float(v_m), float(v_r), atol=tol, rtol=tol)
+    for gm, gr in zip(g_m, g_r, strict=True):
+        gm_np = np.asarray(gm.astype(mx.float32))
+        assert np.isfinite(gm_np).all()
+        np.testing.assert_allclose(gm_np, np.asarray(gr.astype(mx.float32)), atol=tol, rtol=tol)
