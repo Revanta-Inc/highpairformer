@@ -177,7 +177,10 @@ def test_triangle_attention_parity_and_vjp(layout: str, dtype: mx.Dtype, atol: f
             np.testing.assert_allclose(np.asarray(gm), np.asarray(gr), atol=1e-3, rtol=1e-3)
 
 
-@pytest.mark.parametrize(("width", "layout"), [(31, "BNSHD"), (32, "BNSHD"), (64, "BNSHD"), (64, "BNHSD")])
+@pytest.mark.parametrize(
+    ("width", "layout"),
+    [(31, "BNSHD"), (32, "BNSHD"), (48, "BNSHD"), (48, "BNHSD"), (64, "BNSHD"), (64, "BNHSD")],
+)
 def test_triangle_attention_offset_and_rectangular_tail(width: int, layout: str) -> None:
     rng = np.random.default_rng(81)
 
@@ -238,13 +241,15 @@ def test_tensorops_softmax_tiles(
         )
 
 
+@pytest.mark.parametrize("d", [32, 48])
 @pytest.mark.parametrize("masked", [False, True])
-def test_biased_attention_parity_and_vjp(masked: bool) -> None:
-    rng = np.random.default_rng(23)
-    b, s, h, d = 2, 23, 4, 32
-    q = mx.array(rng.standard_normal((b, s, h, d)).astype(np.float32)).astype(mx.float16)
-    k = mx.array(rng.standard_normal((b, s, h, d)).astype(np.float32)).astype(mx.float16)
-    v = mx.array(rng.standard_normal((b, s, h, d)).astype(np.float32)).astype(mx.float16)
+def test_biased_attention_parity_and_vjp(d: int, masked: bool) -> None:
+    rng = np.random.default_rng(23 + d)
+    b, s, h = 2, 32 if d == 48 else 23, 4
+    dt = mx.bfloat16 if d == 48 else mx.float16
+    q = mx.array(rng.standard_normal((b, s, h, d)).astype(np.float32)).astype(dt)
+    k = mx.array(rng.standard_normal((b, s, h, d)).astype(np.float32)).astype(dt)
+    v = mx.array(rng.standard_normal((b, s, h, d)).astype(np.float32)).astype(dt)
     bias = mx.array(rng.standard_normal((b, h, s, s)).astype(np.float32))
     mask = mx.array((rng.random((b, 1, 1, s)) > 0.2).astype(np.float32)) if masked else None
 

@@ -2053,7 +2053,7 @@ ATTENTION_D32_16Q = """
 #undef HPF_D32_STATS
 """
 
-# High-throughput D=64 attention shader: 8 queries per simdgroup (4 SGs = 128 threads, BQ=32, BK=16).
+# High-throughput D in {48, 64} attention shader: 8 queries per simdgroup (4 SGs = 128 threads, BQ=32, BK=16).
 # Uses packed vector KV loads, packed_float2 bias loads on full tiles, pre-scaled FP32 Q, and fast::exp2.
 ATTENTION_D64_8Q = """
     const uint lane = thread_index_in_simdgroup;
@@ -2066,9 +2066,9 @@ ATTENTION_D64_8Q = """
     const ulong row = threadgroup_position_in_grid.y;
     const ulong head = threadgroup_position_in_grid.z;
     const uint query = threadgroup_position_in_grid.x * 32;
-    const ulong stride = SequenceMajor ? heads * 64 : 64;
-    const ulong q_base = row * heads * sq * 64 + head * (SequenceMajor ? 64 : sq * 64);
-    const ulong kv_base = row * heads * sk * 64 + head * (SequenceMajor ? 64 : sk * 64);
+    const ulong stride = SequenceMajor ? heads * D : D;
+    const ulong q_base = row * heads * sq * D + head * (SequenceMajor ? D : sq * D);
+    const ulong kv_base = row * heads * sk * D + head * (SequenceMajor ? D : sk * D);
     const ulong bias_base = (row / rows * heads + head) * sq * sk;
 
     const uint s0 = query + simd * 8 + (((lane >> 1) & 3) | ((lane >> 2) & 4));
@@ -2081,14 +2081,17 @@ ATTENTION_D64_8Q = """
 
     using TileT = conditional_t<WidenBF16, float, T>;
     constexpr bool PreScaleQ = is_same_v<TileT, float>;
-    constexpr uint PITCH = 64 + 8;
+    constexpr uint ND = D / 8u;
+    constexpr uint QPR = D / 4u;
+    constexpr uint NQUADS = 16u * QPR;
+    constexpr uint PITCH = D + 8u;
     alignas(16) threadgroup TileT keys[16 * PITCH];
     alignas(16) threadgroup TileT values[16 * PITCH];
 
-    simdgroup_matrix<TileT, 8, 8> q_reg[8];
+    simdgroup_matrix<TileT, 8, 8> q_reg[ND];
     const bool v0 = FullTiles || s0 < sq;
     #pragma clang loop unroll(full)
-    for (uint d = 0; d < 8; ++d) {
+    for (uint d = 0; d < ND; ++d) {
         ulong off = q_base + s0 * stride + d * 8 + col;
         if constexpr (PreScaleQ) {
             q_reg[d].thread_elements()[0] = v0 ? float(q[off]) * sc_log2 : 0.0f;
@@ -2101,15 +2104,15 @@ ATTENTION_D64_8Q = """
 
     float max0 = -INFINITY;
     float tot0 = 0.0f;
-    simdgroup_float8x8 num[8];
+    simdgroup_float8x8 num[ND];
     #pragma clang loop unroll(full)
-    for (uint d = 0; d < 8; ++d)
+    for (uint d = 0; d < ND; ++d)
         num[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
     for (uint block = 0; block < sk; block += 16) {
         #pragma clang loop unroll(full)
-        for (uint i = tid; i < 256u; i += 128u) {
-            uint r = i >> 4, d = (i & 15u) << 2;
+        for (uint i = tid; i < NQUADS; i += 128u) {
+            uint r = i / QPR, d = (i % QPR) << 2;
             ulong off = kv_base + (block + r) * stride + d;
             using Quad = vec<TileT, 4>;
             Quad kv(0), vv(0);
@@ -2136,7 +2139,7 @@ ATTENTION_D64_8Q = """
             dots[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
         #pragma clang loop unroll(full)
-        for (uint d = 0; d < 8; ++d) {
+        for (uint d = 0; d < ND; ++d) {
             #pragma clang loop unroll(full)
             for (uint i = 0; i < 2; ++i) {
                 simdgroup_matrix<TileT, 8, 8> km;
@@ -2208,7 +2211,7 @@ ATTENTION_D64_8Q = """
         max0 = nmax0;
 
         #pragma clang loop unroll(full)
-        for (uint d = 0; d < 8; ++d) {
+        for (uint d = 0; d < ND; ++d) {
             num[d].thread_elements()[0] *= resc0;
             num[d].thread_elements()[1] *= resc0;
             #pragma clang loop unroll(full)
@@ -2231,7 +2234,7 @@ ATTENTION_D64_8Q = """
     if (FullTiles || s0 < sq) {
         float inv = 1.0f / tot0;
         #pragma clang loop unroll(full)
-        for (uint d = 0; d < 8; ++d) {
+        for (uint d = 0; d < ND; ++d) {
             out[q_base + s0 * stride + d * 8 + col] = T(num[d].thread_elements()[0] * inv);
             out[q_base + s0 * stride + d * 8 + col + 1] = T(num[d].thread_elements()[1] * inv);
         }

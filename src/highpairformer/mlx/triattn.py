@@ -396,7 +396,7 @@ def _simd_forward(
             output_shapes=[q.shape, shape, shape] if stats else [q.shape],
             output_dtypes=[q.dtype, mx.float32, mx.float32] if stats else [q.dtype],
         )
-    if tile is None and q.shape[-1] == 64:
+    if tile is None and q.shape[-1] in (48, 64):
         caps = _metal.gpu_capabilities()
         widen_bf16 = q.dtype == mx.bfloat16 and not caps.dynamic_caching
         full_tiles = sq % 32 == 0 and sk % 16 == 0
@@ -405,6 +405,7 @@ def _simd_forward(
             inputs=[q, k, v, bias, keep, scale],
             template=[
                 ("T", q.dtype),
+                ("D", q.shape[-1]),
                 ("SequenceMajor", sequence_major),
                 ("HasMask", has_mask),
                 ("WidenBF16", widen_bf16),
