@@ -18,7 +18,7 @@ import pytest
 import highpairformer as cueq
 from highpairformer import jax as hpf_jax
 from highpairformer.jax import _mlx, _runtime
-from tests.conftest import requires_mlx_metal
+from tests.conftest import requires_mlx_metal, requires_stage_backend
 
 
 def _count_calls(monkeypatch: pytest.MonkeyPatch, obj: object, attr: str) -> list[int]:
@@ -63,7 +63,7 @@ def _ref_layer_norm(
     return out.astype(x.dtype)
 
 
-@requires_mlx_metal
+@requires_stage_backend
 def test_dropin_triangle_attention_parity() -> None:
     rng = np.random.default_rng(101)
     q = jnp.asarray(rng.standard_normal((1, 4, 2, 17, 32)).astype(np.float32), dtype=jnp.float16)
@@ -84,7 +84,7 @@ def test_dropin_triangle_attention_parity() -> None:
     np.testing.assert_allclose(np.asarray(amax_m), np.asarray(amax_r), atol=2e-2, rtol=2e-2)
 
 
-@requires_mlx_metal
+@requires_stage_backend
 @pytest.mark.parametrize("direction", ["outgoing", "incoming"])
 def test_dropin_trimul_and_swiglu_parity(direction: str) -> None:
     rng = np.random.default_rng(202)
@@ -148,7 +148,7 @@ def test_dropin_trimul_rejects_empty_channels() -> None:
         cueq.triangle_multiplicative_update(jnp.zeros((4, 4, 0), dtype=jnp.float32))
 
 
-@requires_mlx_metal
+@requires_stage_backend
 def test_value_and_grad_with_checkpoint_scan_and_linalg() -> None:
     rng = np.random.default_rng(303)
     w_layers = jnp.asarray(rng.standard_normal((3, 16, 16)).astype(np.float32) * 0.2)
@@ -178,7 +178,7 @@ def test_value_and_grad_with_checkpoint_scan_and_linalg() -> None:
         np.testing.assert_allclose(np.asarray(gm), np.asarray(gr), atol=1e-3, rtol=1e-3)
 
 
-@requires_mlx_metal
+@requires_stage_backend
 def test_threefry_prng_bit_exact() -> None:
     @cueq.jit
     def sample_mlx(key: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -205,7 +205,7 @@ def test_disable_env_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     np.testing.assert_allclose(np.asarray(res), np.asarray([2.0, 3.0], np.float32))
 
 
-@requires_mlx_metal
+@requires_stage_backend
 def test_jit_and_grad_without_equinox(monkeypatch: pytest.MonkeyPatch) -> None:
     import sys
 
@@ -220,7 +220,7 @@ def test_jit_and_grad_without_equinox(monkeypatch: pytest.MonkeyPatch) -> None:
     np.testing.assert_allclose(np.asarray(g), np.asarray([4.0, -6.0], jnp.float32), atol=1e-5)
 
 
-@requires_mlx_metal
+@requires_stage_backend
 def test_biased_attention_1d_mask_and_grad() -> None:
     rng = np.random.default_rng(404)
     q = jnp.asarray(rng.standard_normal((1, 16, 4, 32)).astype(np.float32), dtype=jnp.float16)
@@ -246,7 +246,7 @@ def test_biased_attention_1d_mask_and_grad() -> None:
     np.testing.assert_allclose(np.asarray(gm), np.asarray(gr), atol=1e-3, rtol=1e-3)
 
 
-@requires_mlx_metal
+@requires_stage_backend
 def test_signed_integer_div_truncates_toward_zero() -> None:
     @cueq.jit
     def idiv(a: jax.Array, b: jax.Array) -> jax.Array:
@@ -481,7 +481,7 @@ def test_ops_dispatch_to_active_kernel_backend(monkeypatch: pytest.MonkeyPatch) 
     np.testing.assert_allclose(np.asarray(add_scaled(arr, arr, 3.0)), np.asarray([6.0, 12.0]))
 
 
-@requires_mlx_metal
+@requires_stage_backend
 def test_scalar_random_bits_and_batched_dynamic_loop():
     def run(key, limits):
         bits = jax.random.bits(key, (), dtype=jnp.uint32)
@@ -498,7 +498,7 @@ def test_scalar_random_bits_and_batched_dynamic_loop():
     np.testing.assert_allclose(got_loop, loop, rtol=1e-6, atol=1e-6)
 
 
-@requires_mlx_metal
+@requires_stage_backend
 def test_gather_retains_unit_slice_dimensions():
     def run(x, i):
         dims = jax.lax.GatherDimensionNumbers(offset_dims=(0, 1), collapsed_slice_dims=(), start_index_map=(1,))
@@ -508,7 +508,7 @@ def test_gather_retains_unit_slice_dimensions():
     np.testing.assert_array_equal(cueq.jit(run)(*args), run(*args))
 
 
-@requires_mlx_metal
+@requires_stage_backend
 def test_gather_windows_with_nonzero_start_and_clipping():
     dims = jax.lax.GatherDimensionNumbers(offset_dims=(1, 2), collapsed_slice_dims=(), start_index_map=(0, 1))
 
@@ -519,7 +519,7 @@ def test_gather_windows_with_nonzero_start_and_clipping():
     np.testing.assert_array_equal(cueq.jit(read)(*args), read(*args))
 
 
-@requires_mlx_metal
+@requires_stage_backend
 def test_scaled_bessel_value_and_gradient_across_series_boundary():
     x = jnp.array([-1000.0, -16.01, -15.99, -1.0, 0.0, 1.0, 16.0, 1000.0])
     fn = jax.value_and_grad(lambda a: jax.scipy.special.i0e(a).sum())
@@ -529,7 +529,7 @@ def test_scaled_bessel_value_and_gradient_across_series_boundary():
         np.testing.assert_allclose(got, expected, rtol=2e-6, atol=2e-7)
 
 
-@requires_mlx_metal
+@requires_stage_backend
 def test_host_callbacks_inside_scan() -> None:
     seen_debug: list[tuple[int, float]] = []
     seen_io: list[int] = []
@@ -1093,7 +1093,7 @@ def test_mx_array_edge_dtypes_and_none_cache_keys() -> None:
     np.testing.assert_allclose(np.asarray(choose(None, mx.array([2.0]))), [20.0], atol=1e-5)
 
 
-@requires_mlx_metal
+@requires_stage_backend
 def test_prng_key_batched_gather() -> None:
     keys = jax.random.split(jax.random.key(0), 6)
     idx = jnp.array([[0, 2], [5, 1]], dtype=jnp.int32)
@@ -1157,7 +1157,7 @@ def test_threefry_prng_all_widths_split_fold_in_and_memory() -> None:
     assert peak_mb < 24.0
 
 
-@requires_mlx_metal
+@requires_stage_backend
 @pytest.mark.parametrize("side", ["left", "right"])
 def test_searchsorted_binary_search_parity(side: str) -> None:
     a = jnp.asarray([1.0, 2.0, 2.0, 5.0, 10.0], dtype=jnp.float32)
@@ -1185,11 +1185,16 @@ def test_searchsorted_binary_search_parity(side: str) -> None:
         got_one = cueq.jit(batched)(*args)
         np.testing.assert_array_equal(np.asarray(got_one), np.asarray(batched(*args)))
 
+    # Shared outer batch dim + unshared inner sorted-array batch dim (a.ndim - 1 > batch_dims).
+    a_3d = jnp.stack([a_b, a_b + 0.5], axis=0)
+    nested = jax.vmap(jax.vmap(lambda r, q: jnp.searchsorted(r, q, side=side), in_axes=(0, None)), in_axes=(0, 0))
+    np.testing.assert_array_equal(np.asarray(cueq.jit(nested)(a_3d, v_b)), np.asarray(nested(a_3d, v_b)))
+
     empty_got = cueq.jit(lambda x, y: jnp.searchsorted(x, y, side=side))(jnp.zeros((0,), jnp.float32), v)
     np.testing.assert_array_equal(np.asarray(empty_got), np.zeros(v.shape, dtype=np.int32))
 
 
-@requires_mlx_metal
+@requires_stage_backend
 @pytest.mark.parametrize("size", [3, 40])
 def test_nonzero_parity(size: int) -> None:
     mask = jax.random.bernoulli(jax.random.key(0), 0.4, (3, 4, 5))
@@ -1283,7 +1288,7 @@ def test_triattn_dead_stats_rewritten_to_output_only() -> None:
     assert got_empty.shape == q_empty.shape
 
 
-@requires_mlx_metal
+@requires_stage_backend
 def test_scan_cast_and_while_loop_parity() -> None:
     def run_scan(z: jax.Array, ws: jax.Array) -> jax.Array:
         def step(carry: jax.Array, w: jax.Array) -> tuple[jax.Array, None]:
@@ -1306,7 +1311,7 @@ def test_scan_cast_and_while_loop_parity() -> None:
     np.testing.assert_allclose(np.asarray(run_while(jnp.asarray([1.0, 2.0], jnp.float32))), [63.0, 95.0], atol=1e-5)
 
 
-@requires_mlx_metal
+@requires_stage_backend
 def test_remat_grad_swiglu_hoisted_broadcast_norm_weights() -> None:
     """jax.checkpoint + value_and_grad hoists broadcast_in_dim(nw/nb, (1, 1, C)) outside SwiGLU jit nodes."""
     rng = np.random.default_rng(771)
@@ -1522,7 +1527,7 @@ def test_attention_custom_matcher_validates_shapes() -> None:
     assert all(_mlx._matches_custom(eqn) is None for eqn in bad_ta_cases)
 
 
-@requires_mlx_metal
+@requires_stage_backend
 def test_grad_of_jitted_custom_ops_parity() -> None:
     """jax.value_and_grad over jax.jit emits named hpf_mlx_* nodes before AD linearizes/transposes them."""
     rng = np.random.default_rng(789)
@@ -1861,7 +1866,7 @@ def test_checkpoint_inside_scan_dispatches_metal_fwd_and_bwd_for_swiglu_and_tria
         np.testing.assert_allclose(np.asarray(gm, np.float32), np.asarray(gr, np.float32), atol=1e-1, rtol=5e-2)
 
 
-@requires_mlx_metal
+@requires_stage_backend
 @pytest.mark.parametrize("dtype,tol", [(jnp.float32, 1e-5), (jnp.float16, 5e-3), (jnp.bfloat16, 2e-2)])
 def test_tanh_one_minus_square_and_extra_unary_grads(dtype: jnp.dtype, tol: float) -> None:
     x = jnp.asarray([-3.0, -0.7, 0.0, 0.4, 2.5], dtype=dtype)
@@ -2082,9 +2087,9 @@ def test_checkpoint_inside_scan_dispatches_metal_for_full_pairformer_block(
         np.testing.assert_allclose(np.asarray(gm, np.float32), np.asarray(gr, np.float32), atol=1.5e-1, rtol=5e-2)
 
 
-@requires_mlx_metal
+@requires_stage_backend
 def test_prng_key_select_n_and_array_ops_under_vmap() -> None:
-    """PRNG key arrays have a trailing uint32[2] axis on MLX; select_n/cond/scatter/pad/tile must match JAX."""
+    """PRNG key arrays have a trailing uint32[2] axis on stage backends; select_n/cond/scatter/tile/clamp match JAX."""
 
     def fn(keys: jax.Array, flags: jax.Array, idx: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
         def step(carry_key: jax.Array, flag: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -2097,16 +2102,17 @@ def test_prng_key_select_n_and_array_ops_under_vmap() -> None:
             return jax.lax.scan(step, k, f)
 
         final_keys, vals = jax.vmap(single)(keys, flags)
-        # Exercise N-way select_n (switch), scatter-set, dynamic_update_slice, and tile on PRNG keys.
+        # Exercise N-way select_n (switch), scatter-set, dynamic_update_slice, clamp, and tile on PRNG keys.
         k_a, k_b, k_c = jax.random.split(jax.random.key(9), 3)
         chosen = jax.vmap(lambda i: jax.lax.switch(i, (lambda: k_a, lambda: k_b, lambda: k_c)))(idx)
         updated = final_keys.at[1].set(k_a)
         tiled = jnp.tile(chosen, (2,))
+        clamped = jax.lax.clamp(0.1, vals, 0.9)
         out_chosen = jax.vmap(lambda k: jax.random.uniform(k, ()))(chosen)
         out_extra = jax.vmap(lambda k: jax.random.uniform(k, ()))(updated) + jax.vmap(
             lambda k: jax.random.uniform(k, ())
         )(tiled[:3])
-        return vals, out_chosen, out_extra
+        return clamped, out_chosen, out_extra
 
     keys = jax.random.split(jax.random.key(42), 3)
     flags = jnp.array([[True, False, True], [False, True, True], [True, True, False]])
@@ -2157,9 +2163,9 @@ def test_disable_jit_honored_by_jit_and_filter_jit() -> None:
     assert len(seen_eqx) == 1
 
 
-@requires_mlx_metal
-def test_mlx_empty2_cond_reverse_mode_and_linear_call() -> None:
-    """Reverse mode through plain lax.cond emits empty2, and linear_call must evaluate on MLX."""
+@requires_stage_backend
+def test_empty2_cond_reverse_mode_and_linear_call() -> None:
+    """Reverse mode through plain lax.cond emits empty2, and linear_call must evaluate on stage backends."""
 
     def cond_fn(pred: jax.Array, x: jax.Array) -> jax.Array:
         out = jax.lax.cond(pred, lambda a: jnp.sin(a * a) + jnp.tanh(a), lambda a: a * 2.0, x)
@@ -2193,7 +2199,7 @@ def test_mlx_empty2_cond_reverse_mode_and_linear_call() -> None:
     np.testing.assert_allclose(np.asarray(g_m), np.asarray(g_r), atol=1e-5, rtol=1e-5)
 
 
-@requires_mlx_metal
+@requires_stage_backend
 @pytest.mark.parametrize("op_name", ["trimul", "triattn", "biased_attn", "swiglu"])
 @pytest.mark.parametrize("context", ["direct", "scan", "cond", "checkpoint", "scan_checkpoint"])
 def test_fused_ops_jvp_and_vjp_all_contexts(op_name: str, context: str) -> None:
@@ -2289,7 +2295,7 @@ def test_fused_ops_jvp_and_vjp_all_contexts(op_name: str, context: str) -> None:
         _check_modes(make_fn(None, pred_val), make_fn(True, pred_val))
 
 
-@requires_mlx_metal
+@requires_stage_backend
 def test_fused_ops_vmap_jvp_and_grad_of_vmap() -> None:
     """Verify vmap(jvp), jvp(vmap), and grad(vmap) with shared weights across fused markers."""
     rng = np.random.default_rng(1337)
@@ -2805,6 +2811,26 @@ def test_allow_fp8_is_differentiating_and_cache_key() -> None:
         k_highest = _runtime._cache_key(None, jnp.ones((2,), jnp.float32))
     assert k_default != k_highest
 
+    # jit/filter_jit .lower() and 2F+1B split VJP under allow_fp8(False) work on active/XLA backends.
+    jf = hpf_jax.jit(lambda a, w: jnp.sum(jnp.tanh(a @ w)), compiler_options={})
+    assert jf.lower(jnp.ones((4, 4)), jnp.ones((4, 4))) is not None
+
+    class TinyMod(eqx.Module):
+        w: jax.Array
+
+        def __call__(self, a: jax.Array) -> jax.Array:
+            return jnp.tanh(a @ self.w)
+
+    mod = TinyMod(jnp.eye(4, dtype=jnp.float32) * 0.5)
+    xm = jnp.arange(12, dtype=jnp.float32).reshape(3, 4)
+    fwd_res = hpf_jax.filter_jit(lambda m, a: jax.vjp(lambda a_: m(a_), a))
+    bwd_res = hpf_jax.filter_jit(lambda vjp_fn, ct: vjp_fn(ct)[0])
+    assert fwd_res.lower(mod, xm) is not None
+    with hpf_jax.allow_fp8(False):
+        ym, vjp_fn = fwd_res(mod, xm)
+        gx = bwd_res(vjp_fn, jnp.ones_like(ym))
+    np.testing.assert_allclose(np.asarray(gx), np.asarray(jax.grad(lambda a: jnp.sum(mod(a)))(xm)), atol=1e-5)
+
 
 def test_stage_array_utilities_and_plugin_protocol(monkeypatch: pytest.MonkeyPatch) -> None:
     orig_np = np.arange(6, dtype=np.float32).reshape(2, 3)
@@ -3234,6 +3260,16 @@ def test_promoted_folding_ops_and_plan_pair_block(monkeypatch: pytest.MonkeyPatc
             a, b, denom, w_proj, b_proj, bias_div_num=bdn, add_to=add_to, scale=scale, chunk_size=4
         )
         np.testing.assert_allclose(np.asarray(chunked), np.asarray(full), atol=1e-5)
+    cj_opm = jax.make_jaxpr(
+        lambda a_, b_, d_, w_, z_: hpf_jax.outer_product_mean(a_, b_, d_, w_, add_to=z_, chunk_size=4, fallback=True)
+    )(a, b, denom, w_proj, add_to)
+    prims_in_scan = {
+        e.primitive.name
+        for eq in cj_opm.jaxpr.eqns
+        if eq.primitive.name == "scan"
+        for e in eq.params["jaxpr"].jaxpr.eqns
+    }
+    assert "dynamic_update_slice" in prims_in_scan
 
     # 2. pair_weighted_averaging (unpacked, flat/4D gate, batched, packed vg).
     v = jnp.asarray(rng.standard_normal((2, 5, 7, 4, 8)).astype(np.float32))
@@ -3287,11 +3323,17 @@ def test_promoted_folding_ops_and_plan_pair_block(monkeypatch: pytest.MonkeyPatc
     assert hpf_jax.plan_pair_block(z) is None
     fake_plan = object()
     monkeypatch.setattr(
-        _runtime, "active_kernel_backend", lambda: types.SimpleNamespace(plan_pair_block=lambda *_a, **_kw: fake_plan)
+        _runtime,
+        "active_kernel_backend",
+        lambda: types.SimpleNamespace(
+            plan_pair_block=lambda *_a, **_kw: fake_plan, supports_biased_attention=lambda *_: True
+        ),
     )
     assert hpf_jax.plan_pair_block(z, n_heads=4, trimul_bias=True, triattn_bias=True) is fake_plan
+    assert hpf_jax.supports_biased_attention(jnp.bfloat16, 32) is True
     with jax.default_matmul_precision("highest"):
         assert hpf_jax.plan_pair_block(z) is None
+        assert hpf_jax.supports_biased_attention(jnp.bfloat16, 32) is False
 
 
 @requires_mlx_metal
