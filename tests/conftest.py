@@ -32,6 +32,16 @@ def has_tensorops() -> bool:
         return False
 
 
+def has_stage_backend() -> bool:
+    try:
+        from highpairformer import jax as hpf_jax
+
+        return bool(hpf_jax.is_stage_backend())
+    except Exception:
+        return False
+
+
 requires_mlx_metal = pytest.mark.skipif(not has_mlx_metal(), reason="MLX Metal GPU not available")
+requires_stage_backend = pytest.mark.skipif(not has_stage_backend(), reason="no active stage backend (MLX/CUDA)")
 requires_torch_mps = pytest.mark.skipif(not has_torch_mps(), reason="PyTorch MPS Metal shader compiler not available")
 requires_tensorops = pytest.mark.skipif(not has_tensorops(), reason="TensorOps requires macOS 26.3 or later")
