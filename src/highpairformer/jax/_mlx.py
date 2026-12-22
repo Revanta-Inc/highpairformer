@@ -2294,7 +2294,7 @@ def _dot_general(lhs: Any, rhs: Any, *, dimension_numbers: Any, preferred_elemen
             output_shapes=[(b_size, m_size, n_size)],
             output_dtypes=[mx.float32],
         )[0]
-        return out.reshape(*b_shape, *m_shape, *n_shape)
+        return out.reshape((*b_shape, *m_shape, *n_shape))
 
     if preferred_element_type is not None:
         if lhs.dtype != target_dtype:
@@ -2308,7 +2308,7 @@ def _dot_general(lhs: Any, rhs: Any, *, dimension_numbers: Any, preferred_elemen
         if trans_b
         else rhs.reshape(*b_shape, k_size, n_size)
     )
-    out = mx.matmul(lhs_2d, rhs_2d).reshape(*b_shape, *m_shape, *n_shape)
+    out = mx.matmul(lhs_2d, rhs_2d).reshape((*b_shape, *m_shape, *n_shape))
     if out.dtype != target_dtype:
         out = out.astype(target_dtype)
     return out

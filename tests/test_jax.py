@@ -1208,6 +1208,14 @@ def test_nonzero_parity(size: int) -> None:
 
 
 @requires_mlx_metal
+def test_dot_general_to_scalar() -> None:
+    x = jnp.arange(4.0)
+    value, grad = cueq.jit(jax.value_and_grad(lambda w: jnp.dot(w, x) + jnp.vdot(w, w)))(x)
+    assert float(value) == 28.0
+    np.testing.assert_array_equal(np.asarray(grad), 3 * np.asarray(x))
+
+
+@requires_mlx_metal
 @pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16])
 @pytest.mark.parametrize("trans_b", [False, True])
 def test_dot_general_preferred_f32_fused_gemm_parity(dtype: jnp.dtype, trans_b: bool) -> None:
