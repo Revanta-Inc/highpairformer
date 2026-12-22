@@ -2457,7 +2457,6 @@ def _gather(
     op_batch = tuple(dimension_numbers.operand_batching_dims)
     idx_batch = tuple(dimension_numbers.start_indices_batching_dims)
     mode_name = getattr(mode, "name", "")
-    clip_oob = mode_name == "CLIP"
     if is_key:
         slice_sizes = (*slice_sizes, operand.shape[-1])
         offset_dims = (*offset_dims, len(offset_dims) + max(start_indices.ndim - 1, 0))
@@ -2475,7 +2474,7 @@ def _gather(
     ):
         axis = start_map[0]
         idx = start_indices[..., 0]
-        if clip_oob and operand.shape[axis] > 0:
+        if operand.shape[axis] > 0:
             idx = mx.clip(idx, 0, operand.shape[axis] - 1)
         idx_shape = idx.shape
         out = mx.take(operand, idx.reshape(-1), axis=axis)
@@ -2498,7 +2497,7 @@ def _gather(
         indices: list[Any] = [slice(None)] * operand.ndim
         for k, op_dim in enumerate(start_map):
             ix = start_indices[..., k]
-            if clip_oob and operand.shape[op_dim] > 0:
+            if operand.shape[op_dim] > 0:
                 ix = mx.clip(ix, 0, operand.shape[op_dim] - 1)
             indices[op_dim] = ix
         for op_dim, idx_dim in zip(op_batch, idx_batch, strict=True):
@@ -2595,18 +2594,26 @@ def _scatter(
         idx_shape = scatter_indices.shape[:-1]
         n_flat = math.prod(idx_shape)
         idx_list = []
+        valid = mx.array(True)
         for k, op_dim in enumerate(scatter_map):
             ix = scatter_indices[..., k].reshape(n_flat)
-            if clip_oob and operand.shape[op_dim] > 0:
-                ix = mx.clip(ix, 0, operand.shape[op_dim] - 1)
-            idx_list.append(ix)
+            last = operand.shape[op_dim] - 1
+            valid = valid & (ix >= 0) & (ix <= last)
+            idx_list.append(mx.clip(ix, 0, max(last, 0)))
         for op_dim, idx_dim in zip(op_batch, idx_batch, strict=True):
             idx_list.append(_batch_arange(operand.shape[op_dim], idx_dim, idx_shape).reshape(n_flat))
         window_shape = tuple(operand.shape[d] for d in window_op_dims)
         upd_flat = upd_f.reshape(n_flat, *window_shape)
+        drop = bool(scatter_map) and not clip_oob
+        if drop:
+            # MLX does not check bounds, so dropped updates go to a spare row.
+            idx_list[0] = mx.where(valid, idx_list[0], operand_f.shape[0])
+            operand_f = mx.concatenate([operand_f, mx.zeros((1, *operand_f.shape[1:]), dtype=operand.dtype)])
         key_idx: Any = idx_list[0] if len(idx_list) == 1 else tuple(idx_list)
 
         res_f = _apply_scatter(operand_f, key_idx, upd_flat, kind)
+        if drop:
+            res_f = res_f[:-1]
         if perm_to_front != tuple(range(operand.ndim)):
             inv = [0] * operand.ndim
             for new_i, old_i in enumerate(perm_to_front):
@@ -2646,12 +2653,13 @@ def _scatter(
                 shape[u_axis] = win_size
                 coord = coord + mx.arange(win_size, dtype=mx.int64).reshape(tuple(shape))
             flat_index = flat_index * extent + coord
-        flat_idx = mx.broadcast_to(flat_index, updates.shape).reshape(-1)
+        target = operand.reshape(-1)
         if not clip_oob:
-            valid_flat = mx.broadcast_to(valid, updates.shape).reshape(-1)
-            flat_idx = mx.where(valid_flat, flat_idx, mx.array(operand.size, dtype=mx.int64))
-        res_flat = _apply_scatter(operand.reshape(-1), flat_idx, updates.reshape(-1), kind)
-        return res_flat.reshape(operand.shape)
+            flat_index = mx.where(valid, flat_index, operand.size)
+            target = mx.concatenate([target, mx.zeros(1, dtype=target.dtype)])
+        flat_idx = mx.broadcast_to(flat_index, updates.shape).reshape(-1)
+        res_flat = _apply_scatter(target, flat_idx, updates.reshape(-1), kind)
+        return res_flat[: operand.size].reshape(operand.shape)
 
     raise NotImplementedError(f"unsupported scatter: kind={kind}, dnums={dimension_numbers}")
 

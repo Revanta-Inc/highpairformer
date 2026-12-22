@@ -3345,6 +3345,40 @@ def test_promoted_folding_ops_and_plan_pair_block(monkeypatch: pytest.MonkeyPatc
 
 
 @requires_mlx_metal
+@pytest.mark.parametrize(
+    "fn",
+    [
+        lambda x, i, u: x[:, i],
+        lambda x, i, u: x[i, i],
+        lambda x, i, u: jax.grad(lambda x: jnp.sum(x[:, i] ** 2))(x),
+        lambda x, i, u: x.at[:, i].add(u),
+        lambda x, i, u: x.at[:, i].set(u, mode="drop"),
+        lambda x, i, u: jax.vmap(lambda x, u: x.at[i].multiply(u))(x, u),
+        lambda x, i, u: jax.lax.scatter_add(
+            x, i[:4, None], u[:, :2, :2], jax.lax.ScatterDimensionNumbers((1, 2), (0,), (1,)), mode="drop"
+        ),
+    ],
+)
+def test_out_of_range_indices_match_jax(fn) -> None:
+    x, u = jax.random.normal(jax.random.key(0), (2, 4, 7, 3))
+    i = jnp.array([0, 5, 7, 12, -1, -9, -20])
+    np.testing.assert_allclose(hpf_jax.jit(fn)(x, i, u), jax.jit(fn)(x, i, u), rtol=1e-6)
+
+
+@requires_mlx_metal
+def test_dropped_updates_do_not_write_into_other_arrays() -> None:
+    import mlx.core as mx
+
+    drop = hpf_jax.jit(lambda x, i: x.at[i].set(7.0, mode="drop"))
+    for _ in range(20):
+        others = [mx.zeros((4, 8)) + 0.0 for _ in range(64)]
+        mx.eval(others)
+        others = others[::2]
+        jax.block_until_ready(drop(jnp.zeros((4, 8)), jnp.arange(4, 68)))
+        assert not any(mx.any(x).item() for x in others)
+
+
+@requires_mlx_metal
 def test_mlx_gather_clip_oob_and_bitwise_reduces() -> None:
     # 1. GatherScatterMode.CLIP clamps negative and high OOB indices on both fast and general paths.
     x = jnp.arange(15, dtype=jnp.float32).reshape(5, 3)
