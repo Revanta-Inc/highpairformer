@@ -1179,8 +1179,32 @@ def test_searchsorted_binary_search_parity(side: str) -> None:
     ref_2d = jax.vmap(lambda r, q: jnp.searchsorted(r, q, side=side))(a_b, v_2d)
     np.testing.assert_array_equal(np.asarray(got_2d), np.asarray(ref_2d))
 
+    for in_axes in ((0, None), (1, None), (None, 0)):
+        batched = jax.vmap(lambda r, q: jnp.searchsorted(r, q, side=side), in_axes=in_axes)
+        args = (a if in_axes[0] is None else a_b, v)
+        got_one = cueq.jit(batched)(*args)
+        np.testing.assert_array_equal(np.asarray(got_one), np.asarray(batched(*args)))
+
     empty_got = cueq.jit(lambda x, y: jnp.searchsorted(x, y, side=side))(jnp.zeros((0,), jnp.float32), v)
     np.testing.assert_array_equal(np.asarray(empty_got), np.zeros(v.shape, dtype=np.int32))
+
+
+@requires_mlx_metal
+@pytest.mark.parametrize("size", [3, 40])
+def test_nonzero_parity(size: int) -> None:
+    mask = jax.random.bernoulli(jax.random.key(0), 0.4, (3, 4, 5))
+    fill = jnp.asarray([7, 8, 9])
+    fns = {
+        "1d": lambda m: jnp.nonzero(m[0, 0], size=size),
+        "3d": lambda m: jnp.nonzero(m, size=size, fill_value=(-1, -2, -3)),
+        "vmap": jax.vmap(lambda m: jnp.nonzero(m, size=size, fill_value=-1)),
+        "vmap_axis_1": jax.vmap(lambda m: jnp.nonzero(m, size=size, fill_value=-1), in_axes=1),
+        "vmap_fill": lambda m: jax.vmap(lambda r, f: jnp.nonzero(r, size=size, fill_value=f))(m[0, :3], fill),
+        "empty": lambda m: jnp.nonzero(m[:, :0], size=size, fill_value=5),
+    }
+    for name, fn in fns.items():
+        for got, want in zip(cueq.jit(fn)(mask), fn(mask), strict=True):
+            np.testing.assert_array_equal(np.asarray(got), np.asarray(want), err_msg=name)
 
 
 @requires_mlx_metal

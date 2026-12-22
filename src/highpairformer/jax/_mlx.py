@@ -2823,47 +2823,31 @@ def _searchsorted_kernel() -> Callable[..., Any]:
     )
 
 
-def _searchsorted(a: Any, v: Any, *, side: str = "left", out_dtype: Any = None) -> Any:
-    # a: [*batch_a, N], v: [*batch_v, *query] where leading `a.ndim - 1` dims broadcast with `a`.
-    out_dt = mx.int32 if out_dtype is None else out_dtype
-    n = a.shape[-1]
-    lead = a.ndim - 1
-    if lead == 0:
-        b_shape: tuple[int, ...] = ()
-        q_shape = v.shape
-        out_shape = q_shape
-        batch, k = 1, v.size
-    elif v.ndim >= lead:
-        b_shape = mx.broadcast_shapes(a.shape[:-1], v.shape[:lead])
-        q_shape = v.shape[lead:]
-        out_shape = (*b_shape, *q_shape)
-        batch = math.prod(b_shape)
-        k = math.prod(q_shape)
-    else:
-        b_shape = mx.broadcast_shapes(a.shape[:-1], v.shape)
-        out_shape = b_shape
-        batch, k = math.prod(b_shape), 1
+def _searchsorted(a: Any, v: Any, *, side: str, dimension: int, batch_dims: int, out_dtype: Any) -> Any:
+    a = mx.moveaxis(a, dimension, -1)
+    *b_shape, n = a.shape
+    q_shape = v.shape[batch_dims:]
+    v = v.reshape(*v.shape[:batch_dims], *[1] * (len(b_shape) - batch_dims), *q_shape)
+    out_shape = (*b_shape, *q_shape)
+    batch, k = math.prod(b_shape), math.prod(q_shape)
 
     if n == 0 or k == 0 or batch == 0:
-        return mx.zeros(out_shape, dtype=out_dt)
+        return mx.zeros(out_shape, dtype=out_dtype)
 
-    dt = mx.result_type(a, v)
-    a_c = a.astype(dt)
-    v_c = v.astype(dt)
-    a2 = a_c.reshape(1, n) if lead == 0 else mx.broadcast_to(a_c, (*b_shape, n)).reshape(batch, n)
-    v2 = v_c.reshape(1, k) if lead == 0 else mx.broadcast_to(v_c, out_shape).reshape(batch, k)
+    a2 = a.reshape(batch, n)
+    v2 = mx.broadcast_to(v, out_shape).reshape(batch, k)
 
     if _mlx_on_gpu():
         grid, tg = _grid_2d(k, batch)
         out = _searchsorted_kernel()(
             inputs=[a2, v2],
-            template=[("T", dt), ("Right", side == "right")],
+            template=[("T", a.dtype), ("Right", side == "right")],
             grid=grid,
             threadgroup=tg,
             output_shapes=[(batch, k)],
             output_dtypes=[mx.int32],
         )[0]
-        return out.reshape(out_shape).astype(out_dt)
+        return out.reshape(out_shape).astype(out_dtype)
 
     # Pure-MLX O(log N) binary search fallback (CPU)
     lo = mx.zeros((batch, k), dtype=mx.int32)
@@ -2876,7 +2860,19 @@ def _searchsorted(a: Any, v: Any, *, side: str = "left", out_dtype: Any = None) 
         go_right = go_right & (lo < hi)
         lo = mx.where(go_right, mid + 1, lo)
         hi = mx.where(go_right, hi, mx.where(lo < hi, mid, hi))
-    return lo.reshape(out_shape).astype(out_dt)
+    return lo.reshape(out_shape).astype(out_dtype)
+
+
+def _nonzero(a: Any, fills: list[Any], *, size: int, axes: tuple[int, ...], out_dtype: Any) -> list[Any]:
+    shape = [a.shape[axis] for axis in axes]
+    n = math.prod(shape)
+    batch_axes = [axis for axis in range(a.ndim) if axis not in axes]
+    mask = a.transpose(*batch_axes, *axes).reshape(*(a.shape[axis] for axis in batch_axes), n) != 0
+    index = mx.sort(mx.where(mask, mx.arange(n), n), axis=-1)[..., :size]
+    index = mx.pad(index, [(0, 0)] * len(batch_axes) + [(0, size - index.shape[-1])], constant_values=n)
+    coords = [index // math.prod(shape[k + 1 :]) % dim for k, dim in enumerate(shape)]
+    fills = [fill[..., None] for fill in fills] or [0] * len(axes)
+    return [mx.where(index < n, c, fill).astype(out_dtype) for c, fill in zip(coords, fills, strict=True)]
 
 
 def _nextafter(x: Any, y: Any) -> Any:
@@ -3167,9 +3163,16 @@ def _eval_eqn(
 
     if name == "call_hi_primitive":
         prim = p.get("_prim")
-        if prim is not None and type(prim).__name__ == "SearchSorted":
-            out_dt = _to_mx_dtype(eqn.outvars[0].aval.dtype)
-            return [_searchsorted(vals[0], vals[1], side=prim.side, out_dtype=out_dt)]
+        kind = type(prim).__name__
+        if kind in ("SearchSorted", "Nonzero"):
+            out_dtype = _to_mx_dtype(eqn.outvars[0].aval.dtype)
+            if kind == "Nonzero":
+                return _nonzero(vals[0], vals[1:], size=prim.size, axes=prim.axes, out_dtype=out_dtype)
+            return [
+                _searchsorted(
+                    *vals, side=prim.side, dimension=prim.dimension, batch_dims=prim.batch_dims, out_dtype=out_dtype
+                )
+            ]
         raise NotImplementedError(f"unsupported call_hi_primitive: {prim!r}")
 
     if name in _CUSTOM_DISPATCH_PRIMS:
