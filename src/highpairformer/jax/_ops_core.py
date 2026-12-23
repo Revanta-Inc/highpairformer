@@ -570,9 +570,22 @@ def biased_attention(
     scale_f = 1.0 / math.sqrt(d) if scale is None else float(scale)
     allow_fused = fallback is not True and jax.config.jax_default_matmul_precision is None
 
+    def try_cudnn() -> jax.Array | None:
+        return _try_cudnn_sdpa(
+            q, k, v, bias, bias_padded, mask, batch=batch, sq=sq, sk=sk, h=h, d=d, scale=scale_f
+        )
+
     if allow_fused and not _runtime.is_stage_tracing() and is_key_mask:
         backend = _runtime.active_kernel_backend()
         if backend is not None:
+            prefers_cudnn = getattr(backend, "prefers_cudnn_biased_attention", None)
+            if (
+                callable(prefers_cudnn)
+                and mask is None
+                and prefers_cudnn(q.dtype, d)
+                and (cudnn_out := try_cudnn()) is not None
+            ):
+                return cudnn_out
             if hasattr(backend, "biased_attention") and (bias is not None or supports_unbiased_attention()):
                 bias_arg = None if bias is None else jnp.broadcast_to(bias, target_shape)
                 return backend.biased_attention(
@@ -663,23 +676,8 @@ def biased_attention(
             fallback=lambda qa, ka, va, ba, ma: _biased_attention_reference(qa, ka, va, ba, ma, scale=scale_f),
         )
 
-    if allow_fused and not _runtime.is_stage_tracing():
-        cudnn_out = _try_cudnn_sdpa(
-            q,
-            k,
-            v,
-            bias,
-            bias_padded,
-            mask,
-            batch=batch,
-            sq=sq,
-            sk=sk,
-            h=h,
-            d=d,
-            scale=scale_f,
-        )
-        if cudnn_out is not None:
-            return cudnn_out
+    if allow_fused and not _runtime.is_stage_tracing() and (cudnn_out := try_cudnn()) is not None:
+        return cudnn_out
 
     bias_b = None if bias is None else jnp.broadcast_to(bias, target_shape)
     mask_ref = (
