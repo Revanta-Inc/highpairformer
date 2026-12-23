@@ -1059,9 +1059,10 @@ def test_cueq_cuda_parity() -> None:
     z_pb = jnp.asarray(rng.standard_normal((32, 32, 64)).astype(np.float32), jnp.bfloat16)
     nw_pb, nb_pb = jnp.ones((64,), jnp.float32), jnp.zeros((64,), jnp.float32)
     lw_pb = jnp.asarray((rng.standard_normal((8, 64)) * (64**-0.5)).astype(np.float32), jnp.bfloat16)
-    got_pb = jax.jit(lambda: hpf_jax.pair_bias_projection(z_pb, nw_pb, nb_pb, lw_pb, out_dtype=jnp.bfloat16))()
-    ref_pb = hpf_jax.pair_bias_projection(z_pb, nw_pb, nb_pb, lw_pb, out_dtype=jnp.bfloat16, fallback=True)
-    np.testing.assert_allclose(np.asarray(got_pb, np.float32), np.asarray(ref_pb, np.float32), atol=3e-2, rtol=3e-2)
+    for pb_dt in (jnp.bfloat16, jnp.float32):
+        got_pb = jax.jit(lambda dt=pb_dt: hpf_jax.pair_bias_projection(z_pb, nw_pb, nb_pb, lw_pb, out_dtype=dt))()
+        ref_pb = hpf_jax.pair_bias_projection(z_pb, nw_pb, nb_pb, lw_pb, out_dtype=pb_dt, fallback=True)
+        np.testing.assert_allclose(np.asarray(got_pb, np.float32), np.asarray(ref_pb, np.float32), atol=3e-2, rtol=3e-2)
 
 
 @requires_mlx_metal

@@ -49,7 +49,7 @@ __all__ = [
 
 # CUDA libraries that cuequivariance's native ops link against without RPATH (cuBLASLt before cuBLAS).
 _CUEQ_DEPENDENCIES = ("libnvrtc.so.[0-9]*", "libcublasLt.so.[0-9]*", "libcublas.so.[0-9]*")
-_SWIGLU_CHUNK_BUDGET = 64 << 20
+_SWIGLU_CHUNK_BUDGET = 32 << 20
 _OPM_CHUNK_BUDGET = 128 << 20
 _PAIR_BIAS_CHUNK_BUDGET = 512 << 20
 _SM100_FAST_HEAD_DIMS = frozenset({16, 32, 64, 128})
@@ -94,10 +94,10 @@ def _memoize_cueq_kernel_lookup() -> None:
             delattr(gemm_mod, "range")
 
         fwd_wrapper = getattr(gemm_mod, "fused_sigmoid_gated_dual_gemm_forward_kernel_wrapper", None)
-        if is_forward and callable(fwd_wrapper) and not os.environ.get("CUEQ_TRITON_TUNING") and _is_blackwell():
-            # Default cuEq Triton tile (64x32, 4 warps) underutilizes Blackwell SMs; 128x128 (8 warps) is ~1.3x faster
-            # while staying inside sigmoid_gated_dual_gemm_fwd_p (preserving vmap, grad, bias, and batching).
-            def blackwell_fwd(*args: Any, **kwargs: Any) -> Any:
+        if is_forward and callable(fwd_wrapper) and not os.environ.get("CUEQ_TRITON_TUNING") and _cuda_sm_arch() >= 90:
+            # Default cuEq Triton tile (64x32, 4 warps) underutilizes Hopper/Blackwell SMs; 128x128 (8 warps) is ~1.3x
+            # faster while staying inside sigmoid_gated_dual_gemm_fwd_p (preserving vmap, grad, bias, and batching).
+            def hopper_blackwell_fwd(*args: Any, **kwargs: Any) -> Any:
                 x1 = args[0] if args else kwargs["x1"]
                 w1 = args[2] if len(args) > 2 else kwargs["w1"]
                 n_out, k = int(w1.shape[0]), int(x1.shape[1])
@@ -118,7 +118,7 @@ def _memoize_cueq_kernel_lookup() -> None:
                     )
                 return kernel(*args, **kwargs)
 
-            return blackwell_fwd
+            return hopper_blackwell_fwd
         return kernel
 
     gemm_mod._get_autotuned_kernel = functools.cache(without_table)
@@ -178,6 +178,20 @@ def _needs_fp32_bias(dtype_name: str, head_dim: int, s_kv: int, is_bwd: bool) ->
 def _is_blackwell() -> bool:
     """True on SM100/SM120 GPUs where cuEq's native BF16-bias Blackwell kernels are active."""
     return not _needs_fp32_bias("bfloat16", 32, 64, False)
+
+
+@functools.cache
+def _cuda_sm_arch() -> int:
+    """Return the active CUDA SM architecture number (e.g., 90 for H100, 120 for SM120), or 0."""
+    try:
+        import triton
+
+        target = triton.runtime.driver.active.get_current_target()
+        if getattr(target, "backend", None) == "cuda":
+            return int(target.arch)
+    except Exception:
+        pass
+    return 100 if _is_blackwell() else 0
 
 
 @functools.cache
@@ -653,12 +667,14 @@ def triangle_attention(
 
     prec_jax = None if precision is None else prec.to_jax()
     mask_b = None if mask is None else (mask != 0)
+    real_cueq = hasattr(cueq, "triangle")
     is_half = q.dtype in (jnp.bfloat16, jnp.float16)
     sk = int(k.shape[2] if layout == "BNSHD" else k.shape[3])
-    pad = (-sk) % 8 if is_half else 0
+    # Only SM100f/SM120f requires S_kv % 8 == 0; skip padding copies on Hopper/Ampere.
+    pad = (-sk) % 8 if (is_half and (not real_cueq or _is_blackwell())) else 0
     dt_name = jnp.dtype(q.dtype).name
     native_bias = (
-        hasattr(cueq, "triangle")
+        real_cueq
         and is_half
         and not _needs_fp32_bias(dt_name, d, sk + pad, False)
         and (not _runtime.is_differentiating() or not _needs_fp32_bias(dt_name, d, sk + pad, True))
@@ -925,7 +941,7 @@ def pair_bias_projection(
     if (
         fallback is True
         or z.dtype not in (jnp.bfloat16, jnp.float16)
-        or target_dtype not in (jnp.bfloat16, jnp.float16)
+        or target_dtype not in (jnp.bfloat16, jnp.float16, jnp.float32)
         or jax.config.jax_default_matmul_precision is not None
     ):
         from highpairformer.jax._ops_extra import pair_bias_projection as ref_pbp
@@ -946,11 +962,12 @@ def pair_bias_projection(
 
     nb = jnp.zeros((int(z.shape[-1]),), jnp.float32) if norm_bias is None else norm_bias
     w = linear_weight.astype(z.dtype)
+    pref_dtype = jnp.float32 if target_dtype == jnp.float32 else None
 
     def project(z_in: jax.Array) -> jax.Array:
         ln = _layer_norm(z_in, norm_weight, nb, eps)
         spec = "...ijc,hc->...hij" if (heads_first and z_in.ndim >= 3) else "...c,hc->...h"
-        return jnp.einsum(spec, ln, w).astype(target_dtype)
+        return jnp.einsum(spec, ln, w, preferred_element_type=pref_dtype).astype(target_dtype)
 
     if z.ndim >= 3:
         n_rows = int(z.shape[-3])
