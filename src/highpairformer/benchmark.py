@@ -1,11 +1,11 @@
-"""CLI benchmark suite for highpairformer Metal kernels with opt-in telemetry publishing.
+"""CLI benchmark suite for highpairformer Metal/MLX and CUDA/JAX (``cueq``) backends with opt-in publishing.
 
-Invoke via ``uvx --from "highpairformer[mlx]" hpfbench``.
+Invoke via ``uvx --from "highpairformer[mlx]" hpfbench`` on Apple Silicon or
+``hpfbench`` on CUDA/JAX (auto-detects ``cueq`` / ``cuda`` / ``mlx``).
 Runs real-world biomolecular pairformer shapes (Boltz-2, AlphaFold3, ESMFold2,
-and Protenix-v2), collects sanitized Apple Silicon hardware metadata via
-``system_profiler``, warns when macOS Low Power Mode is enabled, and optionally
-publishes results to ``https://bench.revanta.bio/v1/highpairformer`` with
-``--publish``.
+and Protenix-v2), collects sanitized hardware metadata, warns when macOS Low
+Power Mode is enabled, and optionally publishes results to
+``https://bench.revanta.bio/v1/highpairformer`` with ``--publish``.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import importlib
 import importlib.metadata
 import json
 import math
+import os
 import platform
 import re
 import statistics
@@ -35,6 +36,8 @@ DEFAULT_ENDPOINT = "https://bench.revanta.bio/v1/highpairformer"
 SCHEMA_VERSION = 1
 MLX_DTYPES = {"fp32": "float32", "fp16": "float16", "bf16": "bfloat16"}
 DEFAULT_DTYPES = ("fp32", "fp16")
+DEFAULT_JAX_DTYPES = ("bf16", "fp16")
+BACKEND_CHOICES = ("auto", "mlx", "jax")
 DEFAULT_OPS = (
     "triangle_attention",
     "biased_attention",
@@ -232,8 +235,96 @@ def parse_power_source(pmset_batt_output: str | None) -> str | None:
     return match.group(1) if match else None
 
 
+def _resolve_backend(backend: str = "auto") -> str:
+    """Resolve ``'auto'`` to ``'mlx'`` (Apple Silicon Metal) or ``'jax'`` (CUDA/``cueq``/XLA)."""
+    if backend in ("mlx", "jax"):
+        return backend
+    if backend != "auto":
+        raise ValueError(f"invalid --backend {backend!r} (expected auto, mlx, or jax)")
+    if sys.platform == "darwin":
+        try:
+            from highpairformer.mlx import available as mlx_available
+
+            if mlx_available():
+                return "mlx"
+        except Exception:
+            pass
+    try:
+        import jax  # noqa: F401
+
+        return "jax"
+    except ImportError:
+        return "mlx"
+
+
+def _collect_jax_system_info() -> dict[str, Any]:
+    """Collect sanitized CUDA/JAX hardware, OS, GPU, and backend metadata."""
+    gpu_name: str | None = None
+    gpu_mem_gb: float | None = None
+    gpu_arch: str | None = None
+    cuda_driver: str | None = None
+
+    smi = _run_cmd(
+        ["nvidia-smi", "--query-gpu=name,memory.total,compute_cap,driver_version", "--format=csv,noheader,nounits"]
+    )
+    if smi:
+        parts = [p.strip() for p in smi.strip().splitlines()[0].split(",")]
+        if len(parts) >= 4:
+            gpu_name = parts[0] or None
+            with contextlib.suppress(ValueError):
+                gpu_mem_gb = round(float(parts[1]) / 1024.0, 1)
+            gpu_arch = f"sm_{parts[2].replace('.', '')}" if parts[2] else None
+            cuda_driver = parts[3] or None
+
+    backend_name: str | None = None
+    jax_platform: str | None = None
+    try:
+        import jax
+
+        import highpairformer.jax as hpf_jax
+
+        dev = jax.devices()[0]
+        jax_platform = getattr(dev, "platform", None)
+        gpu_name = gpu_name or getattr(dev, "device_kind", None)
+        backend_name = hpf_jax.active_backend() or jax_platform
+    except Exception:
+        pass
+
+    host_mem_gb: float | None = None
+    with contextlib.suppress(AttributeError, OSError, ValueError):
+        pages, page_size = os.sysconf("SC_PHYS_PAGES"), os.sysconf("SC_PAGE_SIZE")
+        if pages > 0 and page_size > 0:
+            host_mem_gb = round((pages * page_size) / (1024**3), 1)
+    cpu_total = os.cpu_count()
+    return {
+        "hardware_uuid_hash": None,
+        "chip": gpu_name or platform.processor() or "Unknown GPU",
+        "machine_name": None,
+        "machine_model": platform.machine(),
+        "cpu_cores": {"total": cpu_total} if cpu_total else None,
+        "gpu_cores": None,
+        "gpu_architecture": gpu_arch,
+        "gpu_generation": None,
+        "dynamic_caching": None,
+        "metal_family": None,
+        "nax_available": None,
+        "cuda_driver": cuda_driver,
+        "backend": backend_name,
+        "jax_platform": jax_platform,
+        "memory_gb": gpu_mem_gb if gpu_mem_gb is not None else host_mem_gb,
+        "host_memory_gb": host_mem_gb,
+        "max_recommended_working_set_gb": gpu_mem_gb,
+        "os_version": f"{platform.system()} {platform.release()}",
+        "os_build": None,
+        "low_power_mode": None,
+        "power_source": None,
+    }
+
+
 def collect_system_info() -> dict[str, Any]:
-    """Collect sanitized Apple Silicon hardware, OS, GPU, and power metadata."""
+    """Collect sanitized hardware, OS, GPU, and power metadata for Apple Silicon or CUDA/JAX hosts."""
+    if sys.platform != "darwin":
+        return _collect_jax_system_info()
     hw_raw: dict[str, Any] = {}
     hw_out = _run_cmd(["system_profiler", "SPHardwareDataType", "-json"])
     if hw_out:
@@ -442,6 +533,206 @@ def _max_abs_differences(names: tuple[str, ...], actual: Any, reference: Any) ->
     return differences
 
 
+class _BenchRuntime:
+    """Thin MLX or JAX array/op adapter so every benchmark profile shares one implementation."""
+
+    def __init__(self, kind: str) -> None:
+        self.kind = kind
+        if kind == "jax":
+            import jax
+            import jax.numpy as jnp
+
+            import highpairformer.jax as hpf_jax
+            from highpairformer.jax import _runtime as hpf_rt
+
+            self._jax: Any = jax
+            self._jnp: Any = jnp
+            self._hpf_rt: Any = hpf_rt
+            self._key = jax.random.PRNGKey(42)
+            self.float32: Any = jnp.float32
+            self.float16: Any = jnp.float16
+            self.bfloat16: Any = jnp.bfloat16
+            self.backend_name: str = hpf_jax.active_backend() or jax.default_backend()
+            self.primary_fb: bool | None = None
+            self.biased_attention: Callable[..., Any] = hpf_jax.biased_attention
+            self.swiglu_transition: Callable[..., Any] = hpf_jax.swiglu_transition
+
+            def _triattn(*a: Any, backend: str = "auto", **kw: Any) -> Any:
+                del backend
+                return hpf_jax.triangle_attention(*a, **kw)
+
+            def _trimul(x: Any, *a: Any, residual: bool = False, **kw: Any) -> Any:
+                out = hpf_jax.triangle_multiplicative_update(x, *a, **kw)
+                return x + out if residual else out
+
+            self.triangle_attention: Callable[..., Any] = _triattn
+            self.triangle_multiplicative_update: Callable[..., Any] = _trimul
+            self._trimul_be: Any = None
+            self._swiglu_be: Any = None
+        else:
+            import mlx.core as mx
+
+            from highpairformer.mlx import (
+                available,
+                biased_attention,
+                swiglu_transition,
+                triangle_attention,
+                triangle_multiplicative_update,
+            )
+            from highpairformer.mlx.swiglu import _swiglu_backend
+            from highpairformer.mlx.trimul import _trimul_backend
+
+            if not available():
+                raise RuntimeError("highpairformer benchmark requires an active Apple Silicon Metal GPU")
+            mx.random.seed(42)
+            self._mx: Any = mx
+            self.float32 = mx.float32
+            self.float16 = mx.float16
+            self.bfloat16 = mx.bfloat16
+            self.backend_name = "metal"
+            self.primary_fb = False
+            self.triangle_attention = triangle_attention
+            self.biased_attention = biased_attention
+            self.triangle_multiplicative_update = triangle_multiplicative_update
+            self.swiglu_transition = swiglu_transition
+            self._trimul_be = _trimul_backend
+            self._swiglu_be = _swiglu_backend
+
+    def dtype(self, name: str) -> Any:
+        mod = self._jnp if self.kind == "jax" else self._mx
+        return getattr(mod, MLX_DTYPES[name])
+
+    def bias_dtype(self, dt: Any) -> Any:
+        return self._hpf_rt.preferred_bias_dtype(dt) if self.kind == "jax" else self.float32
+
+    def _next_key(self) -> Any:
+        self._key, sub = self._jax.random.split(self._key)
+        return sub
+
+    def normal(self, shape: tuple[int, ...], dtype: Any) -> Any:
+        if self.kind == "jax":
+            return self._jax.random.normal(self._next_key(), shape, dtype=dtype)
+        return self._mx.random.normal(shape, dtype=dtype)
+
+    def uniform(self, low: float = 0.0, high: float = 1.0, shape: tuple[int, ...] = (), dtype: Any = None) -> Any:
+        dt = self.float32 if dtype is None else dtype
+        if self.kind == "jax":
+            return self._jax.random.uniform(self._next_key(), shape, minval=low, maxval=high, dtype=dt)
+        return self._mx.random.uniform(low, high, shape, dtype=dt)
+
+    def ones(self, shape: tuple[int, ...], dtype: Any) -> Any:
+        return (self._jnp if self.kind == "jax" else self._mx).ones(shape, dtype=dtype)
+
+    def zeros(self, shape: tuple[int, ...], dtype: Any) -> Any:
+        return (self._jnp if self.kind == "jax" else self._mx).zeros(shape, dtype=dtype)
+
+    def linspace(self, start: float, stop: float, num: int, dtype: Any) -> Any:
+        return (self._jnp if self.kind == "jax" else self._mx).linspace(start, stop, num, dtype=dtype)
+
+    def sum(self, x: Any) -> Any:
+        return (self._jnp if self.kind == "jax" else self._mx).sum(x)
+
+    def eval(self, *arrays: Any) -> None:
+        if self.kind != "jax" and arrays:
+            self._mx.eval(*arrays)
+
+    def clear_cache(self) -> None:
+        if self.kind != "jax":
+            self._mx.clear_cache()
+
+    def value_and_grad(self, fn: Callable[..., Any], argnums: Any) -> Callable[..., Any]:
+        return (self._jax if self.kind == "jax" else self._mx).value_and_grad(fn, argnums=argnums)
+
+    def trimul_backend(self, dt: Any, n: int, c: int) -> str:
+        return self.backend_name if self.kind == "jax" else str(self._trimul_be(dt, n, c))
+
+    def swiglu_backend(self, dt: Any, rows: int, c: int, hidden: int) -> str:
+        return self.backend_name if self.kind == "jax" else str(self._swiglu_be(dt, rows, c, hidden))
+
+
+def _compile_jax_call(fn: Callable[[], Any], *, device: Any = None) -> tuple[Callable[[], Any], float]:
+    """Unwrap nested ``partial``s, partition dynamic JAX arrays, and compile once for timing + memory analysis."""
+    import jax
+
+    from highpairformer.jax import _runtime
+
+    args: tuple[Any, ...] = ()
+    kw: dict[str, Any] = {}
+    cur: Any = fn
+    while isinstance(cur, partial):
+        args = cur.args + args
+        kw = {**cur.keywords, **kw}
+        cur = cur.func
+    dyn, static = _runtime._partition_arrays((args, kw))
+    if device is not None:
+        dyn = jax.tree.map(lambda a: jax.device_put(a, device) if isinstance(a, jax.Array) else a, dyn)
+
+    def _call(d: Any) -> Any:
+        a, k = _runtime._combine_arrays(d, static)
+        return cur(*a, **k)
+
+    jitted = jax.jit(_call, device=device) if device is not None else jax.jit(_call)
+    compiled = jitted.lower(dyn).compile()
+    mem_mb = 0.0
+    with contextlib.suppress(Exception):
+        stats = compiled.memory_analysis()
+        if stats is not None:
+            mem_mb = round((int(stats.temp_size_in_bytes) + int(stats.output_size_in_bytes)) / (1024**2), 2)
+    return (lambda: compiled(dyn)), mem_mb
+
+
+def _measure_jax_interleaved(
+    fns: dict[str, Callable[[], Any]], *, warmup: int, repeats: int
+) -> dict[str, _TimingStats]:
+    import jax
+
+    names = tuple(fns)
+    compiled = {name: _compile_jax_call(fn) for name, fn in fns.items()}
+    for exe, _ in compiled.values():
+        for _ in range(max(1, warmup)):
+            jax.block_until_ready(exe())
+
+    timings: dict[str, list[float]] = {name: [] for name in names}
+    for idx in range(repeats):
+        shift = idx % len(names)
+        for name in names[shift:] + names[:shift]:
+            exe, _ = compiled[name]
+            start = time.perf_counter()
+            jax.block_until_ready(exe())
+            timings[name].append(1000.0 * (time.perf_counter() - start))
+
+    stats: dict[str, _TimingStats] = {}
+    for name in names:
+        _, mem_mb = compiled[name]
+        sorted_t = sorted(timings[name])
+        p95_idx = min(len(sorted_t) - 1, max(0, math.ceil(0.95 * len(sorted_t)) - 1))
+        stats[name] = {
+            "median_ms": round(statistics.median(sorted_t), 3),
+            "min_ms": round(sorted_t[0], 3),
+            "p95_ms": round(sorted_t[p95_idx], 3),
+            "peak_memory_mb": mem_mb,
+        }
+    return stats
+
+
+def _measure_jax_cpu_median_ms(fn: Callable[[], Any], *, warmup: int, repeats: int) -> float | None:
+    import jax
+
+    try:
+        cpu_dev = jax.devices("cpu")[0]
+    except Exception:
+        return None
+    exe, _ = _compile_jax_call(fn, device=cpu_dev)
+    for _ in range(max(1, warmup)):
+        jax.block_until_ready(exe())
+    timings_ms = []
+    for _ in range(repeats):
+        start = time.perf_counter()
+        jax.block_until_ready(exe())
+        timings_ms.append(1000.0 * (time.perf_counter() - start))
+    return round(statistics.median(timings_ms), 3)
+
+
 def _record_case(
     *,
     op: str,
@@ -459,9 +750,9 @@ def _record_case(
     compare_reference: bool,
     simd_fn: Callable[[], Any] | None = None,
     query_tile_fns: dict[int, Callable[[], Any]] | None = None,
+    rt: _BenchRuntime | None = None,
 ) -> dict[str, Any]:
-    import mlx.core as mx
-
+    is_jax = rt is not None and rt.kind == "jax"
     if query_tile_fns is None:
         primary = backend
         gpu_fns = {primary: metal_fn}
@@ -472,10 +763,17 @@ def _record_case(
         gpu_fns["simd"] = simd_fn
     if compare_reference and ref_fn is not None:
         gpu_fns["ref"] = ref_fn
-    gpu_stats = _measure_interleaved(
-        gpu_fns, warmup=warmup, repeats=repeats, measure_memory=set(gpu_fns),
-        paired=simd_fn is not None, keep_samples=query_tile_fns is not None,
-    )
+    if is_jax:
+        gpu_stats = _measure_jax_interleaved(gpu_fns, warmup=warmup, repeats=repeats)
+    else:
+        gpu_stats = _measure_interleaved(
+            gpu_fns,
+            warmup=warmup,
+            repeats=repeats,
+            measure_memory=set(gpu_fns),
+            paired=simd_fn is not None,
+            keep_samples=query_tile_fns is not None,
+        )
     m_stats = gpu_stats[primary]
     tflops = round(flops / (m_stats["median_ms"] * 1e9), 3) if m_stats["median_ms"] > 0 else 0.0
     entry: dict[str, Any] = {
@@ -489,6 +787,8 @@ def _record_case(
         "tflops": tflops,
     }
     if simd_fn is not None:
+        import mlx.core as mx
+
         simd = gpu_stats["simd"]
         entry["simd"] = simd
         pairs = zip(simd["samples_ms"], m_stats["samples_ms"], strict=True)
@@ -500,6 +800,8 @@ def _record_case(
         entry["max_abs_diff_vs_simd"] = _max_abs_differences(names, tensor_outputs, simd_outputs)
         del tensor_outputs, simd_outputs
     if query_tile_fns is not None:
+        import mlx.core as mx
+
         baseline = query_tile_fns[16]()
         mx.eval(*baseline)
         outputs = baseline
@@ -524,10 +826,18 @@ def _record_case(
     if compare_cpu and ref_fn is not None:
         cpu_repeats = max(1, min(repeats, 2 if tokens <= 256 else 1))
         cpu_warmup = min(warmup, 1)
-        cpu_ms = _measure_cpu_median_ms(ref_fn, warmup=cpu_warmup, repeats=cpu_repeats)
-        entry["cpu_median_ms"] = cpu_ms
-        entry["speedup_vs_cpu"] = round(cpu_ms / m_stats["median_ms"], 2) if m_stats["median_ms"] > 0 else None
-    mx.clear_cache()
+        cpu_ms = (
+            _measure_jax_cpu_median_ms(ref_fn, warmup=cpu_warmup, repeats=cpu_repeats)
+            if is_jax
+            else _measure_cpu_median_ms(ref_fn, warmup=cpu_warmup, repeats=cpu_repeats)
+        )
+        if cpu_ms is not None:
+            entry["cpu_median_ms"] = cpu_ms
+            entry["speedup_vs_cpu"] = round(cpu_ms / m_stats["median_ms"], 2) if m_stats["median_ms"] > 0 else None
+    if not is_jax:
+        import mlx.core as mx
+
+        mx.clear_cache()
     return entry
 
 
@@ -545,6 +855,7 @@ def _check_attention_comparison(dtypes: list[str]) -> None:
 
 def _run_jax_runtime_benchmarks(
     *,
+    rt: _BenchRuntime,
     n: int,
     dtype: Any,
     dtype_name: str,
@@ -554,14 +865,15 @@ def _run_jax_runtime_benchmarks(
     repeats: int,
     emit: Callable[[dict[str, Any]], None],
 ) -> None:
-    """Benchmark JAX-to-MLX runtime ops (Threefry, searchsorted, mixed dot, LayerNorm, nested scan)."""
+    """Benchmark JAX runtime ops (Threefry, searchsorted, mixed dot, LayerNorm, nested scan)."""
     import jax
     import jax.numpy as jnp
-    import mlx.core as mx
 
     import highpairformer as cueq
 
     j_dtype = getattr(jnp, MLX_DTYPES[dtype_name])
+    b_dt = rt.bias_dtype(dtype)
+    is_jax = rt.kind == "jax"
 
     def _emit_case(
         variant: str,
@@ -575,7 +887,7 @@ def _run_jax_runtime_benchmarks(
             _record_case(
                 op="jax_runtime",
                 variant=variant,
-                backend=backend,
+                backend=rt.backend_name if is_jax else backend,
                 dtype_name=dtype_name,
                 tokens=n,
                 params=params,
@@ -586,6 +898,7 @@ def _run_jax_runtime_benchmarks(
                 repeats=rep,
                 compare_cpu=False,
                 compare_reference=False,
+                rt=rt,
             )
         )
 
@@ -601,20 +914,21 @@ def _run_jax_runtime_benchmarks(
     )
 
     # 2. Binary searchsorted on [N, N] x 63 boundaries
-    bounds = mx.linspace(2.0, 22.0, 63, dtype=mx.float32)
-    dists = mx.random.uniform(0.0, 25.0, (n, n), dtype=mx.float32)
-    mx.eval(bounds, dists)
+    bounds = rt.linspace(2.0, 22.0, 63, dtype=rt.float32)
+    dists = rt.uniform(0.0, 25.0, (n, n), dtype=rt.float32)
+    rt.eval(bounds, dists)
     f_ss = cueq.jit(lambda b, d: jnp.searchsorted(b, d, side="left"))
     _emit_case("searchsorted_63bins", "metal_bsearch", {"bins": 63}, 0.0, partial(f_ss, bounds, dists))
     del bounds, dists
 
     # 3. dot_general preferred_element_type=float32 on 16-bit pair tensor
-    x_dot = mx.random.normal((n, n, pair_width), dtype=dtype)
-    w_dot = mx.random.normal((pair_width, pair_width), dtype=dtype) * (pair_width**-0.5)
-    mx.eval(x_dot, w_dot)
+    x_dot = rt.normal((n, n, pair_width), dtype=dtype)
+    w_dot = rt.normal((pair_width, pair_width), dtype=dtype) * (pair_width**-0.5)
+    rt.eval(x_dot, w_dot)
     f_dot = cueq.jit(lambda a, b: jnp.einsum("ijc,cd->ijd", a, b, preferred_element_type=jnp.float32))
     uses_gemm_f32 = (
-        dtype in (mx.float16, mx.bfloat16)
+        not is_jax
+        and dtype in (rt.float16, rt.bfloat16)
         and (x_dot.nbytes + w_dot.nbytes) >= (4 << 20)
         and ((n * n + 63) // 64) * ((pair_width + 63) // 64) >= 32
     )
@@ -628,10 +942,10 @@ def _run_jax_runtime_benchmarks(
     del w_dot
 
     # 4. Wide fused LayerNorm (C=1536)
-    xw = mx.random.normal((n, 16, 1536), dtype=dtype)
-    gw = mx.ones((1536,), dtype=dtype)
-    bw = mx.zeros((1536,), dtype=dtype)
-    mx.eval(xw, gw, bw)
+    xw = rt.normal((n, 16, 1536), dtype=dtype)
+    gw = rt.ones((1536,), dtype=dtype)
+    bw = rt.zeros((1536,), dtype=dtype)
+    rt.eval(xw, gw, bw)
 
     def _wide_ln(a: jax.Array, g: jax.Array, b: jax.Array) -> jax.Array:
         af = a.astype(jnp.float32)
@@ -644,11 +958,11 @@ def _run_jax_runtime_benchmarks(
     del xw, gw, bw
 
     # 5. Broadcast-batch biased attention (batch=64 sharing one [1, 8, N, N] bias)
-    qb = mx.random.normal((64, n, 8, 32), dtype=dtype)
-    kb = mx.random.normal((64, n, 8, 32), dtype=dtype)
-    vb = mx.random.normal((64, n, 8, 32), dtype=dtype)
-    bb = mx.random.normal((1, 8, n, n), dtype=mx.float32)
-    mx.eval(qb, kb, vb, bb)
+    qb = rt.normal((64, n, 8, 32), dtype=dtype)
+    kb = rt.normal((64, n, 8, 32), dtype=dtype)
+    vb = rt.normal((64, n, 8, 32), dtype=dtype)
+    bb = rt.normal((1, 8, n, n), dtype=b_dt)
+    rt.eval(qb, kb, vb, bb)
     f_ba = cueq.jit(lambda q_, k_, v_, b_: cueq.biased_attention(q_, k_, v_, b_))
     _emit_case(
         "biased_attn_bcast64",
@@ -660,11 +974,11 @@ def _run_jax_runtime_benchmarks(
     del qb, kb, vb, bb
 
     # 6. Output-only triangle attention (dead lse/amax eliminated)
-    qt = mx.random.normal((1, n, n, 8, 32), dtype=dtype)
-    kt = mx.random.normal((1, n, n, 8, 32), dtype=dtype)
-    vt = mx.random.normal((1, n, n, 8, 32), dtype=dtype)
-    bt = mx.random.normal((1, 1, 8, n, n), dtype=mx.float32)
-    mx.eval(qt, kt, vt, bt)
+    qt = rt.normal((1, n, n, 8, 32), dtype=dtype)
+    kt = rt.normal((1, n, n, 8, 32), dtype=dtype)
+    vt = rt.normal((1, n, n, 8, 32), dtype=dtype)
+    bt = rt.normal((1, 1, 8, n, n), dtype=b_dt)
+    rt.eval(qt, kt, vt, bt)
     f_ta = cueq.jit(lambda q_, k_, v_, b_: cueq.triangle_attention(q_, k_, v_, b_, layout="BNSHD")[0])
     _emit_case(
         "triattn_out_only",
@@ -678,15 +992,15 @@ def _run_jax_runtime_benchmarks(
     # 7. Nested scan (2 recycles x 4 pairformer layers) with stacked fp32 xs weights
     n_layers, n_recycles = 4, 2
     hid_p = 4 * pair_width
-    nw_s = mx.ones((n_layers, pair_width), dtype=mx.float32)
-    nb_s = mx.zeros((n_layers, pair_width), dtype=mx.float32)
-    wpi_s = mx.random.normal((n_layers, 2 * pair_width, pair_width), dtype=mx.float32) * (pair_width**-0.5)
-    wgi_s = mx.random.normal((n_layers, 2 * pair_width, pair_width), dtype=mx.float32) * (pair_width**-0.5)
-    wpo_s = mx.random.normal((n_layers, pair_width, pair_width), dtype=mx.float32) * (pair_width**-0.5)
-    wgo_s = mx.random.normal((n_layers, pair_width, pair_width), dtype=mx.float32) * (pair_width**-0.5)
-    w12_s = mx.random.normal((n_layers, 2 * hid_p, pair_width), dtype=mx.float32) * (pair_width**-0.5)
-    w3_s = mx.random.normal((n_layers, pair_width, hid_p), dtype=mx.float32) * (hid_p**-0.5)
-    mx.eval(nw_s, nb_s, wpi_s, wgi_s, wpo_s, wgo_s, w12_s, w3_s)
+    nw_s = rt.ones((n_layers, pair_width), dtype=rt.float32)
+    nb_s = rt.zeros((n_layers, pair_width), dtype=rt.float32)
+    wpi_s = rt.normal((n_layers, 2 * pair_width, pair_width), dtype=rt.float32) * (pair_width**-0.5)
+    wgi_s = rt.normal((n_layers, 2 * pair_width, pair_width), dtype=rt.float32) * (pair_width**-0.5)
+    wpo_s = rt.normal((n_layers, pair_width, pair_width), dtype=rt.float32) * (pair_width**-0.5)
+    wgo_s = rt.normal((n_layers, pair_width, pair_width), dtype=rt.float32) * (pair_width**-0.5)
+    w12_s = rt.normal((n_layers, 2 * hid_p, pair_width), dtype=rt.float32) * (pair_width**-0.5)
+    w3_s = rt.normal((n_layers, pair_width, hid_p), dtype=rt.float32) * (hid_p**-0.5)
+    rt.eval(nw_s, nb_s, wpi_s, wgi_s, wpo_s, wgo_s, w12_s, w3_s)
 
     def _nested_trunk(z0: jax.Array, m: jax.Array, *ws: jax.Array, _dt: Any = j_dtype) -> jax.Array:
         def recycle(z: jax.Array, _: None) -> tuple[jax.Array, None]:
@@ -734,6 +1048,7 @@ def _run_jax_runtime_benchmarks(
 
 def _run_jax_training_benchmarks(
     *,
+    rt: _BenchRuntime,
     n: int,
     dtype: Any,
     dtype_name: str,
@@ -744,14 +1059,15 @@ def _run_jax_training_benchmarks(
     compare_reference: bool,
     emit: Callable[[dict[str, Any]], None],
 ) -> None:
-    """Benchmark JAX-on-MLX reverse-mode AD (value_and_grad, checkpoint+scan) with fused Metal backward."""
+    """Benchmark JAX reverse-mode AD (value_and_grad, checkpoint+scan) with fused backward kernels."""
     import jax
     import jax.numpy as jnp
-    import mlx.core as mx
 
     import highpairformer as cueq
 
     j_dtype = getattr(jnp, MLX_DTYPES[dtype_name])
+    b_dt = rt.bias_dtype(dtype)
+    is_jax = rt.kind == "jax"
 
     def _emit_case(
         variant: str,
@@ -766,7 +1082,7 @@ def _run_jax_training_benchmarks(
             _record_case(
                 op="jax_training",
                 variant=variant,
-                backend=backend,
+                backend=f"{rt.backend_name}_bwd" if is_jax else backend,
                 dtype_name=dtype_name,
                 tokens=n,
                 params=params,
@@ -777,17 +1093,18 @@ def _run_jax_training_benchmarks(
                 repeats=rep,
                 compare_cpu=False,
                 compare_reference=compare_reference,
+                rt=rt,
             )
         )
 
     # 1. Triangle attention value_and_grad (BNSHD, H=4, D=32)
     heads_t, d_t = 4, 32
-    q_t = mx.random.normal((1, n, n, heads_t, d_t), dtype=dtype)
-    k_t = mx.random.normal((1, n, n, heads_t, d_t), dtype=dtype)
-    v_t = mx.random.normal((1, n, n, heads_t, d_t), dtype=dtype)
-    b_t = mx.random.normal((1, 1, heads_t, n, n), dtype=mx.float32)
-    w_t = mx.random.normal((1, n, n, heads_t, d_t), dtype=mx.float32) * 0.25
-    mx.eval(q_t, k_t, v_t, b_t, w_t)
+    q_t = rt.normal((1, n, n, heads_t, d_t), dtype=dtype)
+    k_t = rt.normal((1, n, n, heads_t, d_t), dtype=dtype)
+    v_t = rt.normal((1, n, n, heads_t, d_t), dtype=dtype)
+    b_t = rt.normal((1, 1, heads_t, n, n), dtype=b_dt)
+    w_t = rt.normal((1, n, n, heads_t, d_t), dtype=rt.float32) * 0.25
+    rt.eval(q_t, k_t, v_t, b_t, w_t)
 
     def _triattn_vg(fb: bool | None) -> Callable[..., Any]:
         def loss(qa: jax.Array, ka: jax.Array, va: jax.Array, ba: jax.Array, ma: jax.Array, wa: jax.Array) -> jax.Array:
@@ -810,13 +1127,13 @@ def _run_jax_training_benchmarks(
 
     # 2. SwiGLU transition value_and_grad (pair [N, N, C], 4x hidden, residual + update)
     hid = 4 * pair_width
-    x_s = mx.random.normal((n, n, pair_width), dtype=dtype)
-    u_s = mx.random.normal((n, n, pair_width), dtype=dtype)
-    nw_s = mx.ones((pair_width,), dtype=mx.float32)
-    nb_s = mx.zeros((pair_width,), dtype=mx.float32)
-    w12_s, w3_s = _init_swiglu_weights(pair_width, hid, dtype)
-    w_o = mx.random.normal((n, n, pair_width), dtype=mx.float32) * 0.25
-    mx.eval(x_s, u_s, nw_s, nb_s, w12_s, w3_s, w_o)
+    x_s = rt.normal((n, n, pair_width), dtype=dtype)
+    u_s = rt.normal((n, n, pair_width), dtype=dtype)
+    nw_s = rt.ones((pair_width,), dtype=rt.float32)
+    nb_s = rt.zeros((pair_width,), dtype=rt.float32)
+    w12_s, w3_s = _init_swiglu_weights(pair_width, hid, dtype, rt)
+    w_o = rt.normal((n, n, pair_width), dtype=rt.float32) * 0.25
+    rt.eval(x_s, u_s, nw_s, nb_s, w12_s, w3_s, w_o)
 
     def _swiglu_vg(fb: bool | None) -> Callable[..., Any]:
         def loss(
@@ -849,9 +1166,9 @@ def _run_jax_training_benchmarks(
 
     # 3. Triangle multiplicative update value_and_grad (pair [N, N, C], outgoing, masked)
     pair_mask = mask.reshape(n, n)
-    nw_t, nb_t, wp_in_t, wg_in_t, wp_out_t, wg_out_t = _init_trimul_weights(pair_width, dtype)
-    w_tm = mx.random.normal((n, n, pair_width), dtype=mx.float32) * 0.25
-    mx.eval(pair_mask, nw_t, nb_t, wp_in_t, wg_in_t, wp_out_t, wg_out_t, w_tm)
+    nw_t, nb_t, wp_in_t, wg_in_t, wp_out_t, wg_out_t = _init_trimul_weights(pair_width, dtype, rt)
+    w_tm = rt.normal((n, n, pair_width), dtype=rt.float32) * 0.25
+    rt.eval(pair_mask, nw_t, nb_t, wp_in_t, wg_in_t, wp_out_t, wg_out_t, w_tm)
 
     def _trimul_vg(fb: bool | None) -> Callable[..., Any]:
         def loss(
@@ -903,16 +1220,16 @@ def _run_jax_training_benchmarks(
         n_layers = 4
         heads_c = pair_width // 32
         tm_scale = pair_width**-0.5
-        nws = mx.ones((n_layers, pair_width), dtype=mx.float32)
-        nbs = mx.zeros((n_layers, pair_width), dtype=mx.float32)
-        wp_ins = mx.random.normal((n_layers, 2 * pair_width, pair_width), dtype=dtype) * tm_scale
-        wg_ins = mx.random.normal((n_layers, 2 * pair_width, pair_width), dtype=dtype) * tm_scale
-        wp_outs = mx.random.normal((n_layers, pair_width, pair_width), dtype=dtype) * tm_scale
-        wg_outs = mx.random.normal((n_layers, pair_width, pair_width), dtype=dtype) * tm_scale
-        w12s = mx.random.normal((n_layers, 2 * hid, pair_width), dtype=dtype) * tm_scale
-        w3s = mx.random.normal((n_layers, pair_width, hid), dtype=dtype) * (hid**-0.5)
-        b_c = mx.random.normal((1, 1, heads_c, n, n), dtype=mx.float32) * 0.2
-        mx.eval(nws, nbs, wp_ins, wg_ins, wp_outs, wg_outs, w12s, w3s, b_c)
+        nws = rt.ones((n_layers, pair_width), dtype=rt.float32)
+        nbs = rt.zeros((n_layers, pair_width), dtype=rt.float32)
+        wp_ins = rt.normal((n_layers, 2 * pair_width, pair_width), dtype=dtype) * tm_scale
+        wg_ins = rt.normal((n_layers, 2 * pair_width, pair_width), dtype=dtype) * tm_scale
+        wp_outs = rt.normal((n_layers, pair_width, pair_width), dtype=dtype) * tm_scale
+        wg_outs = rt.normal((n_layers, pair_width, pair_width), dtype=dtype) * tm_scale
+        w12s = rt.normal((n_layers, 2 * hid, pair_width), dtype=dtype) * tm_scale
+        w3s = rt.normal((n_layers, pair_width, hid), dtype=dtype) * (hid**-0.5)
+        b_c = rt.normal((1, 1, heads_c, n, n), dtype=b_dt) * 0.2
+        rt.eval(nws, nbs, wp_ins, wg_ins, wp_outs, wg_outs, w12s, w3s, b_c)
 
         def _ckpt_scan_vg(fb: bool | None) -> Callable[..., Any]:
             def loss(
@@ -982,8 +1299,9 @@ def _run_jax_training_benchmarks(
     del x_s
 
 
-def _run_mlx_backward_benchmarks(
+def _run_backward_benchmarks(
     *,
+    rt: _BenchRuntime,
     selected_ops: set[str],
     n: int,
     dtype: Any,
@@ -996,98 +1314,76 @@ def _run_mlx_backward_benchmarks(
     compare_reference: bool,
     emit: Callable[[dict[str, Any]], None],
 ) -> None:
-    """Benchmark MLX value_and_grad ops with fused Metal backward kernels."""
-    import mlx.core as mx
-
-    from highpairformer.mlx import (
-        biased_attention,
-        swiglu_transition,
-        triangle_attention,
-        triangle_multiplicative_update,
-    )
-    from highpairformer.mlx.swiglu import _swiglu_backend
-    from highpairformer.mlx.trimul import _trimul_backend
+    """Benchmark value_and_grad ops on MLX/Metal or JAX/CUDA."""
+    b_dt = rt.bias_dtype(dtype)
+    attn_bwd_be = f"{rt.backend_name}_bwd" if rt.kind == "jax" else "metal_simd_bwd"
 
     if "triangle_attention_bwd" in selected_ops:
         for variant, heads, head_width, layout in TRIATTN_PROFILES:
             q_shape = (1, n, n, heads, head_width) if layout == "BNSHD" else (1, n, heads, n, head_width)
-            q, k, v = (mx.random.normal(q_shape, dtype=dtype) for _ in range(3))
-            bias = mx.random.normal((1, 1, heads, n, n), dtype=mx.float32)
-            w_out = mx.random.normal(q_shape, dtype=mx.float32) * 0.25
-            mx.eval(q, k, v, bias, w_out)
+            q, k, v = (rt.normal(q_shape, dtype=dtype) for _ in range(3))
+            bias = rt.normal((1, 1, heads, n, n), dtype=b_dt)
+            w_out = rt.normal(q_shape, dtype=rt.float32) * 0.25
+            rt.eval(q, k, v, bias, w_out)
 
             def _ta_loss(
-                qa: mx.array,
-                ka: mx.array,
-                va: mx.array,
-                ba: mx.array,
-                *,
-                _w: mx.array = w_out,
-                _layout: str = layout,
-                _fb: bool = False,
-            ) -> mx.array:
-                out, _, _ = triangle_attention(qa, ka, va, ba, mask, layout=_layout, fallback=_fb)
-                return mx.sum(out.astype(mx.float32) * _w)
+                qa: Any, ka: Any, va: Any, ba: Any, ma: Any, wa: Any, *, _layout: str = layout, _fb: bool | None = None
+            ) -> Any:
+                out, _, _ = rt.triangle_attention(qa, ka, va, ba, ma, layout=_layout, fallback=_fb)
+                return rt.sum(out.astype(rt.float32) * wa)
 
-            vg_m = mx.value_and_grad(partial(_ta_loss, _fb=False), argnums=(0, 1, 2, 3))
-            vg_r = mx.value_and_grad(partial(_ta_loss, _fb=True), argnums=(0, 1, 2, 3))
+            vg_m = rt.value_and_grad(partial(_ta_loss, _fb=rt.primary_fb), argnums=(0, 1, 2, 3))
+            vg_r = rt.value_and_grad(partial(_ta_loss, _fb=True), argnums=(0, 1, 2, 3))
             emit(
                 _record_case(
                     op="triangle_attention_bwd",
                     variant=variant,
-                    backend="metal_simd_bwd",
+                    backend=attn_bwd_be,
                     dtype_name=dtype_name,
                     tokens=n,
                     params={"heads": heads, "head_width": head_width, "layout": layout, "masked": True},
                     flops=14.0 * (n**3) * heads * head_width,
-                    metal_fn=partial(vg_m, q, k, v, bias),
-                    ref_fn=partial(vg_r, q, k, v, bias),
+                    metal_fn=partial(vg_m, q, k, v, bias, mask, w_out),
+                    ref_fn=partial(vg_r, q, k, v, bias, mask, w_out),
                     warmup=warmup,
                     repeats=repeats,
                     compare_cpu=compare_cpu,
                     compare_reference=compare_reference,
+                    rt=rt,
                 )
             )
             del q, k, v, bias, w_out
 
     if "biased_attention_bwd" in selected_ops:
         for variant, s_heads, s_dim in BIASED_ATTN_PROFILES:
-            qs, ks, vs = (mx.random.normal((1, n, s_heads, s_dim), dtype=dtype) for _ in range(3))
-            bs = mx.random.normal((1, s_heads, n, n), dtype=mx.float32)
-            ms = (mx.random.uniform(shape=(1, 1, 1, n)) > 0.1).astype(mx.float32)
-            w_out = mx.random.normal((1, n, s_heads, s_dim), dtype=mx.float32) * 0.25
-            mx.eval(qs, ks, vs, bs, ms, w_out)
+            qs, ks, vs = (rt.normal((1, n, s_heads, s_dim), dtype=dtype) for _ in range(3))
+            bs = rt.normal((1, s_heads, n, n), dtype=b_dt)
+            ms = (rt.uniform(shape=(1, 1, 1, n)) > 0.1).astype(rt.float32)
+            w_out = rt.normal((1, n, s_heads, s_dim), dtype=rt.float32) * 0.25
+            rt.eval(qs, ks, vs, bs, ms, w_out)
 
-            def _ba_loss(
-                qa: mx.array,
-                ka: mx.array,
-                va: mx.array,
-                ba: mx.array,
-                *,
-                _mask: mx.array = ms,
-                _w: mx.array = w_out,
-                _fb: bool = False,
-            ) -> mx.array:
-                out = biased_attention(qa, ka, va, ba, _mask, fallback=_fb)
-                return mx.sum(out.astype(mx.float32) * _w)
+            def _ba_loss(qa: Any, ka: Any, va: Any, ba: Any, ma: Any, wa: Any, *, _fb: bool | None = None) -> Any:
+                out = rt.biased_attention(qa, ka, va, ba, ma, fallback=_fb)
+                return rt.sum(out.astype(rt.float32) * wa)
 
-            vg_m = mx.value_and_grad(partial(_ba_loss, _fb=False), argnums=(0, 1, 2, 3))
-            vg_r = mx.value_and_grad(partial(_ba_loss, _fb=True), argnums=(0, 1, 2, 3))
+            vg_m = rt.value_and_grad(partial(_ba_loss, _fb=rt.primary_fb), argnums=(0, 1, 2, 3))
+            vg_r = rt.value_and_grad(partial(_ba_loss, _fb=True), argnums=(0, 1, 2, 3))
             emit(
                 _record_case(
                     op="biased_attention_bwd",
                     variant=variant,
-                    backend="metal_simd_bwd",
+                    backend=attn_bwd_be,
                     dtype_name=dtype_name,
                     tokens=n,
                     params={"heads": s_heads, "head_width": s_dim, "masked": True},
                     flops=14.0 * (n**2) * s_heads * s_dim,
-                    metal_fn=partial(vg_m, qs, ks, vs, bs),
-                    ref_fn=partial(vg_r, qs, ks, vs, bs),
+                    metal_fn=partial(vg_m, qs, ks, vs, bs, ms, w_out),
+                    ref_fn=partial(vg_r, qs, ks, vs, bs, ms, w_out),
                     warmup=warmup,
                     repeats=repeats,
                     compare_cpu=compare_cpu,
                     compare_reference=compare_reference,
+                    rt=rt,
                 )
             )
             del qs, ks, vs, bs, ms, w_out
@@ -1095,30 +1391,32 @@ def _run_mlx_backward_benchmarks(
     if "triangle_multiplicative_update_bwd" in selected_ops:
         pair_mask = mask.reshape(n, n)
         for c in pair_widths:
-            x = mx.random.normal((n, n, c), dtype=dtype)
-            nw, nb, wp_in, wg_in, wp_out, wg_out = _init_trimul_weights(c, dtype)
-            w_out = mx.random.normal((n, n, c), dtype=mx.float32) * 0.25
-            mx.eval(pair_mask, x, nw, nb, wp_in, wg_in, wp_out, wg_out, w_out)
+            x = rt.normal((n, n, c), dtype=dtype)
+            nw, nb, wp_in, wg_in, wp_out, wg_out = _init_trimul_weights(c, dtype, rt)
+            w_out = rt.normal((n, n, c), dtype=rt.float32) * 0.25
+            rt.eval(pair_mask, x, nw, nb, wp_in, wg_in, wp_out, wg_out, w_out)
             for direction in ("outgoing", "incoming"):
+
                 def _tm_loss(
-                    xa: mx.array,
-                    nwi: mx.array,
-                    nbi: mx.array,
-                    wpi: mx.array,
-                    wgi: mx.array,
-                    nwo: mx.array,
-                    nbo: mx.array,
-                    wpo: mx.array,
-                    wgo: mx.array,
+                    xa: Any,
+                    nwi: Any,
+                    nbi: Any,
+                    wpi: Any,
+                    wgi: Any,
+                    nwo: Any,
+                    nbo: Any,
+                    wpo: Any,
+                    wgo: Any,
+                    ma: Any,
+                    wa: Any,
                     *,
                     _d: str = direction,
-                    _w: mx.array = w_out,
-                    _fb: bool = False,
-                ) -> mx.array:
-                    out = triangle_multiplicative_update(
+                    _fb: bool | None = None,
+                ) -> Any:
+                    out = rt.triangle_multiplicative_update(
                         xa,
                         direction=_d,
-                        mask=pair_mask,
+                        mask=ma,
                         norm_in_weight=nwi,
                         norm_in_bias=nbi,
                         p_in_weight=wpi,
@@ -1130,25 +1428,26 @@ def _run_mlx_backward_benchmarks(
                         residual=True,
                         fallback=_fb,
                     )
-                    return mx.sum(out.astype(mx.float32) * _w)
+                    return rt.sum(out.astype(rt.float32) * wa)
 
-                vg_m = mx.value_and_grad(partial(_tm_loss, _fb=False), argnums=tuple(range(9)))
-                vg_r = mx.value_and_grad(partial(_tm_loss, _fb=True), argnums=tuple(range(9)))
+                vg_m = rt.value_and_grad(partial(_tm_loss, _fb=rt.primary_fb), argnums=tuple(range(9)))
+                vg_r = rt.value_and_grad(partial(_tm_loss, _fb=True), argnums=tuple(range(9)))
                 emit(
                     _record_case(
                         op="triangle_multiplicative_update_bwd",
                         variant=f"{direction}_c{c}",
-                        backend=f"{_trimul_backend(dtype, n, c)}_bwd",
+                        backend=f"{rt.trimul_backend(dtype, n, c)}_bwd",
                         dtype_name=dtype_name,
                         tokens=n,
                         params={"pair_width": c, "direction": direction, "masked": True, "residual": True},
                         flops=3.0 * (2.0 * (n**3) * c + 12.0 * (n**2) * (c**2)),
-                        metal_fn=partial(vg_m, x, nw, nb, wp_in, wg_in, nw, nb, wp_out, wg_out),
-                        ref_fn=partial(vg_r, x, nw, nb, wp_in, wg_in, nw, nb, wp_out, wg_out),
+                        metal_fn=partial(vg_m, x, nw, nb, wp_in, wg_in, nw, nb, wp_out, wg_out, pair_mask, w_out),
+                        ref_fn=partial(vg_r, x, nw, nb, wp_in, wg_in, nw, nb, wp_out, wg_out, pair_mask, w_out),
                         warmup=warmup,
                         repeats=repeats,
                         compare_cpu=compare_cpu,
                         compare_reference=compare_reference,
+                        rt=rt,
                     )
                 )
             del x, nw, nb, wp_in, wg_in, wp_out, wg_out, w_out
@@ -1158,47 +1457,40 @@ def _run_mlx_backward_benchmarks(
             *((f"pair_c{cw}_4x", (n, n, cw), cw, 4 * cw) for cw in pair_widths),
             ("single_c384_4x", (n, 384), 384, 1536),
         ]:
-            x = mx.random.normal(shape, dtype=dtype)
-            upd = mx.random.normal(shape, dtype=dtype)
-            nw_in, nb_in = mx.ones((c,), mx.float32), mx.zeros((c,), mx.float32)
-            w12, w3 = _init_swiglu_weights(c, hidden, dtype)
-            w_out = mx.random.normal(shape, dtype=mx.float32) * 0.25
-            mx.eval(x, upd, nw_in, nb_in, w12, w3, w_out)
+            x = rt.normal(shape, dtype=dtype)
+            upd = rt.normal(shape, dtype=dtype)
+            nw_in, nb_in = rt.ones((c,), rt.float32), rt.zeros((c,), rt.float32)
+            w12, w3 = _init_swiglu_weights(c, hidden, dtype, rt)
+            w_out = rt.normal(shape, dtype=rt.float32) * 0.25
+            rt.eval(x, upd, nw_in, nb_in, w12, w3, w_out)
             rows = math.prod(shape[:-1])
 
             def _sg_loss(
-                xa: mx.array,
-                ua: mx.array,
-                nwa: mx.array,
-                nba: mx.array,
-                m12: mx.array,
-                m3: mx.array,
-                *,
-                _w: mx.array = w_out,
-                _fb: bool = False,
-            ) -> mx.array:
-                out = swiglu_transition(
+                xa: Any, ua: Any, nwa: Any, nba: Any, m12: Any, m3: Any, wa: Any, *, _fb: bool | None = None
+            ) -> Any:
+                out = rt.swiglu_transition(
                     xa, nwa, nba, m12, m3, residual=True, update=ua, matmul_dtype=dtype, fallback=_fb
                 )
-                return mx.sum(out.astype(mx.float32) * _w)
+                return rt.sum(out.astype(rt.float32) * wa)
 
-            vg_m = mx.value_and_grad(partial(_sg_loss, _fb=False), argnums=(0, 1, 2, 3, 4, 5))
-            vg_r = mx.value_and_grad(partial(_sg_loss, _fb=True), argnums=(0, 1, 2, 3, 4, 5))
+            vg_m = rt.value_and_grad(partial(_sg_loss, _fb=rt.primary_fb), argnums=(0, 1, 2, 3, 4, 5))
+            vg_r = rt.value_and_grad(partial(_sg_loss, _fb=True), argnums=(0, 1, 2, 3, 4, 5))
             emit(
                 _record_case(
                     op="swiglu_transition_bwd",
                     variant=variant,
-                    backend=f"{_swiglu_backend(dtype, rows, c, hidden)}_bwd",
+                    backend=f"{rt.swiglu_backend(dtype, rows, c, hidden)}_bwd",
                     dtype_name=dtype_name,
                     tokens=n,
                     params={"width": c, "hidden_width": hidden, "residual": True, "has_update": True},
                     flops=22.0 * rows * c * hidden,
-                    metal_fn=partial(vg_m, x, upd, nw_in, nb_in, w12, w3),
-                    ref_fn=partial(vg_r, x, upd, nw_in, nb_in, w12, w3),
+                    metal_fn=partial(vg_m, x, upd, nw_in, nb_in, w12, w3, w_out),
+                    ref_fn=partial(vg_r, x, upd, nw_in, nb_in, w12, w3, w_out),
                     warmup=warmup,
                     repeats=repeats,
                     compare_cpu=compare_cpu,
                     compare_reference=compare_reference,
+                    rt=rt,
                 )
             )
             del x, upd, nw_in, nb_in, w12, w3, w_out
@@ -1216,6 +1508,7 @@ def _table_header(
     compare_query_tiles: bool,
     compare_reference: bool,
     compare_cpu: bool,
+    backend_label: str = "metal",
 ) -> str:
     cols = [f"{'op':30s}", f"{'variant':18s}", f"{'dtype':8s}", f"{'N':>4s}"]
     if compare_attention_backends:
@@ -1223,7 +1516,7 @@ def _table_header(
     elif compare_query_tiles:
         cols.extend([f"{'BQ16 ms':>9s}", f"{'BQ32 ms':>9s}", f"{'BQ64 ms':>9s}", f"{'16/64':>8s}", "default BQ"])
     else:
-        cols.append(f"{'metal ms':>9s}")
+        cols.append(f"{f'{backend_label} ms':>9s}")
     if compare_reference:
         cols.extend([f"{'ref ms':>9s}", f"{'vs ref':>8s}"])
     if compare_cpu:
@@ -1282,26 +1575,22 @@ def _geomean_speedup(results: list[dict[str, Any]], key: str) -> float | None:
     return round(math.exp(sum(math.log(s) for s in spds) / len(spds)), 2)
 
 
-def _init_trimul_weights(c: int, dtype: Any) -> tuple[Any, ...]:
-    import mlx.core as mx
-
+def _init_trimul_weights(c: int, dtype: Any, rt: _BenchRuntime) -> tuple[Any, ...]:
     scale = c**-0.5
     return (
-        mx.ones((c,), mx.float32),
-        mx.zeros((c,), mx.float32),
-        mx.random.normal((2 * c, c), dtype=dtype) * scale,
-        mx.random.normal((2 * c, c), dtype=dtype) * scale,
-        mx.random.normal((c, c), dtype=dtype) * scale,
-        mx.random.normal((c, c), dtype=dtype) * scale,
+        rt.ones((c,), rt.float32),
+        rt.zeros((c,), rt.float32),
+        rt.normal((2 * c, c), dtype=dtype) * scale,
+        rt.normal((2 * c, c), dtype=dtype) * scale,
+        rt.normal((c, c), dtype=dtype) * scale,
+        rt.normal((c, c), dtype=dtype) * scale,
     )
 
 
-def _init_swiglu_weights(c: int, hidden: int, dtype: Any) -> tuple[Any, Any]:
-    import mlx.core as mx
-
+def _init_swiglu_weights(c: int, hidden: int, dtype: Any, rt: _BenchRuntime) -> tuple[Any, Any]:
     return (
-        mx.random.normal((2 * hidden, c), dtype=dtype) * (c**-0.5),
-        mx.random.normal((c, hidden), dtype=dtype) * (hidden**-0.5),
+        rt.normal((2 * hidden, c), dtype=dtype) * (c**-0.5),
+        rt.normal((c, hidden), dtype=dtype) * (hidden**-0.5),
     )
 
 
@@ -1310,7 +1599,7 @@ def _run_pairformer_block(
     tensors: tuple[Any, ...],
     dtype: Any,
     *,
-    fb: bool,
+    fb: bool | None,
     backend: str = "auto",
 ) -> tuple[Any, Any, Any]:
     trimul, triattn, swiglu, biased_attn = ops
@@ -1348,6 +1637,7 @@ def run_benchmarks(
     repeats: int,
     warmup: int,
     ops: list[str] | None = None,
+    backend: str = "auto",
     compare_cpu: bool = False,
     compare_reference: bool = False,
     compare_attention_backends: bool = False,
@@ -1355,42 +1645,32 @@ def run_benchmarks(
     on_result: Callable[[dict[str, Any]], None] | None = None,
     quiet: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Run standardized Metal kernel benchmarks across real pairformer shapes."""
-    import mlx.core as mx
-
-    from highpairformer.mlx import (
-        available,
-        biased_attention,
-        swiglu_transition,
-        triangle_attention,
-        triangle_multiplicative_update,
-    )
-    from highpairformer.mlx.swiglu import _swiglu_backend
-    from highpairformer.mlx.triattn import _attention_tile, _simd_forward, _tensorops_forward, _use_tensorops
-    from highpairformer.mlx.trimul import _trimul_backend
-
-    if not available():
-        raise RuntimeError("highpairformer benchmark requires an active Apple Silicon Metal GPU")
+    """Run standardized Metal/MLX or JAX/CUDA (``cueq``) benchmarks across real pairformer shapes."""
+    resolved = _resolve_backend(backend)
+    is_jax = resolved == "jax"
+    if is_jax and compare_attention_backends:
+        raise ValueError("--compare-attention-backends is only supported on the MLX/Metal backend")
+    if is_jax and compare_query_tiles:
+        raise ValueError("--compare-query-tiles is only supported on the MLX/Metal backend")
     if compare_attention_backends:
         _check_attention_comparison(dtypes)
     if compare_query_tiles and compare_attention_backends:
         raise ValueError("--compare-query-tiles cannot be combined with --compare-attention-backends")
-    selected_ops = set(DEFAULT_OPS) if ops is None else set(ops)
 
-    mx.random.seed(42)
+    rt = _BenchRuntime(resolved)
+    selected_ops = set(DEFAULT_OPS) if ops is None else set(ops)
     results: list[dict[str, Any]] = []
     pairformer_block_ms: dict[str, dict[str, dict[str, float]]] = {}
 
+    _attention_tile: Any = None
+    _simd_forward: Any = None
+    _tensorops_forward: Any = None
+    _use_tensorops: Any = None
+    if not is_jax:
+        from highpairformer.mlx.triattn import _attention_tile, _simd_forward, _tensorops_forward, _use_tensorops
+
     def _tile_params(
-        q: mx.array,
-        k: mx.array,
-        v: mx.array,
-        bias: mx.array,
-        mask: mx.array,
-        layout: str,
-        backends: tuple[str, ...],
-        *,
-        stats: bool = True,
+        q: Any, k: Any, v: Any, bias: Any, mask: Any, layout: str, backends: tuple[str, ...], *, stats: bool = True
     ) -> dict[str, Any]:
         width = q.shape[-1]
         axis = 2 if layout == "BNSHD" else 3
@@ -1402,11 +1682,18 @@ def run_benchmarks(
             if name == "tensorops":
                 info["full_tiles"] = tile.full_tiles(width, sq, sk)
                 if compare_attention_backends:
-                    def probe() -> mx.array:
+
+                    def probe() -> Any:
                         return _tensorops_forward(
-                            q, k, v, bias[:, 0], (mask != 0).reshape(*q.shape[:2], sk),
-                            mx.array(width**-0.5, mx.float32), sequence_major=layout == "BNSHD",
-                            has_mask=True, probe=True,
+                            q,
+                            k,
+                            v,
+                            bias[:, 0],
+                            (mask != 0).reshape(*q.shape[:2], sk),
+                            rt._mx.array(width**-0.5, rt.float32),
+                            sequence_major=layout == "BNSHD",
+                            has_mask=True,
+                            probe=True,
                         )[0]
 
                     flags = _evaluate_kernel(f"TensorOps layout probe ({layout}, head width {width})", probe).tolist()
@@ -1422,18 +1709,20 @@ def run_benchmarks(
             tiles[name] = info
         return tiles
 
-    def _attention_dispatch(dtype: mx.Dtype, width: int, *, paired: bool) -> tuple[str, str, tuple[str, ...]]:
-        backend = "tensorops" if _use_tensorops(dtype, "tensorops" if paired else "auto", width) else "simd"
-        return backend, f"metal_{backend}", (backend, "simd") if paired else (backend,)
+    def _attention_dispatch(dtype: Any, width: int, *, paired: bool) -> tuple[str, str, tuple[str, ...]]:
+        if is_jax:
+            return "auto", rt.backend_name, ()
+        att_be = "tensorops" if _use_tensorops(dtype, "tensorops" if paired else "auto", width) else "simd"
+        return att_be, f"metal_{att_be}", (att_be, "simd") if paired else (att_be,)
 
-    table_opts = {
+    table_opts: dict[str, Any] = {
         "compare_attention_backends": compare_attention_backends,
         "compare_query_tiles": compare_query_tiles,
         "compare_reference": compare_reference,
         "compare_cpu": compare_cpu,
     }
     if not quiet:
-        header = _table_header(**table_opts)
+        header = _table_header(**table_opts, backend_label=rt.backend_name)
         print(header)
         print("-" * len(header))
 
@@ -1445,27 +1734,28 @@ def run_benchmarks(
             print(_format_table_row(rec, **table_opts), flush=True)
 
     for dtype_name in dtypes:
-        dtype = getattr(mx, MLX_DTYPES[dtype_name])
+        dtype = rt.dtype(dtype_name)
+        b_dt = rt.bias_dtype(dtype)
         pairformer_block_ms[dtype_name] = {}
-        paired = compare_attention_backends and dtype in (mx.float16, mx.bfloat16)
+        paired = compare_attention_backends and dtype in (rt.float16, rt.bfloat16)
 
         for n in tokens:
-            mask = (mx.random.uniform(shape=(1, n, 1, 1, n)) > 0.1).astype(mx.float32)
+            mask = (rt.uniform(shape=(1, n, 1, 1, n)) > 0.1).astype(rt.float32)
             pair_mask = mask.reshape(n, n)
-            mx.eval(mask, pair_mask)
+            rt.eval(mask, pair_mask)
 
             # 1. Triangle Attention across Boltz-2/AF3, ESMFold2/Protenix, BNSHD vs BNHSD, and D=64
-            target_tile_variant = "d64_bnshd" if dtype == mx.float32 else "af3_bnshd"
+            target_tile_variant = "d64_bnshd" if dtype == rt.float32 else "af3_bnshd"
             if compare_query_tiles or "triangle_attention" in selected_ops:
                 for variant, heads, head_width, layout in TRIATTN_PROFILES:
                     if compare_query_tiles and variant != target_tile_variant:
                         continue
                     attention, attn_backend, attention_backends = _attention_dispatch(dtype, head_width, paired=paired)
                     q_shape = (1, n, n, heads, head_width) if layout == "BNSHD" else (1, n, heads, n, head_width)
-                    q, k, v = (mx.random.normal(q_shape, dtype=dtype) for _ in range(3))
-                    bias = mx.random.normal((1, 1, heads, n, n), dtype=mx.float32)
-                    mx.eval(q, k, v, bias)
-                    fn = partial(triangle_attention, q, k, v, bias, mask, layout=layout)
+                    q, k, v = (rt.normal(q_shape, dtype=dtype) for _ in range(3))
+                    bias = rt.normal((1, 1, heads, n, n), dtype=b_dt)
+                    rt.eval(q, k, v, bias)
+                    fn = partial(rt.triangle_attention, q, k, v, bias, mask, layout=layout)
                     tile_fns: dict[int, Callable[[], Any]] | None = None
                     if compare_query_tiles:
                         simd_tile = _attention_tile(head_width, dtype, n, tensorops=False)
@@ -1475,12 +1765,12 @@ def run_benchmarks(
                             v,
                             bias[:, 0],
                             (mask != 0).reshape(1, n, n),
-                            mx.array(head_width**-0.5, mx.float32),
+                            rt._mx.array(head_width**-0.5, rt.float32),
                         )
-                        mx.eval(*operands)
+                        rt.eval(*operands)
                         tile_specs = (
                             ((16, 32), (32, 32), (64, 32))
-                            if dtype == mx.float32
+                            if dtype == rt.float32
                             else ((16, 16), (32, 16), (64, 32))
                         )
                         tile_fns = {
@@ -1497,6 +1787,14 @@ def run_benchmarks(
                             for bq, bk in tile_specs
                         }
                         del operands
+                    ta_params: dict[str, Any] = {
+                        "heads": heads,
+                        "head_width": head_width,
+                        "layout": layout,
+                        "masked": True,
+                    }
+                    if not is_jax:
+                        ta_params["attention_tiles"] = _tile_params(q, k, v, bias, mask, layout, attention_backends)
                     _emit(
                         _record_case(
                             op="triangle_attention",
@@ -1504,15 +1802,9 @@ def run_benchmarks(
                             backend=attn_backend,
                             dtype_name=dtype_name,
                             tokens=n,
-                            params={
-                                "heads": heads,
-                                "head_width": head_width,
-                                "layout": layout,
-                                "masked": True,
-                                "attention_tiles": _tile_params(q, k, v, bias, mask, layout, attention_backends),
-                            },
+                            params=ta_params,
                             flops=4.0 * (n**3) * heads * head_width,
-                            metal_fn=partial(fn, fallback=False, backend=attention),
+                            metal_fn=partial(fn, fallback=rt.primary_fb, backend=attention),
                             simd_fn=partial(fn, fallback=False, backend="simd") if paired else None,
                             query_tile_fns=tile_fns,
                             ref_fn=partial(fn, fallback=True),
@@ -1520,45 +1812,45 @@ def run_benchmarks(
                             repeats=repeats,
                             compare_cpu=compare_cpu,
                             compare_reference=compare_reference,
+                            rt=rt,
                         )
                     )
                     del q, k, v, bias, fn, tile_fns
 
             if compare_query_tiles:
                 del mask, pair_mask
-                mx.clear_cache()
+                rt.clear_cache()
                 continue
 
             if not compare_attention_backends:
                 # 2. Biased Attention (single-stream, diffusion token transformer, MSA attention)
                 if "biased_attention" in selected_ops:
                     for variant, s_heads, s_dim in BIASED_ATTN_PROFILES:
-                        qs, ks, vs = (mx.random.normal((1, n, s_heads, s_dim), dtype=dtype) for _ in range(3))
-                        bs = mx.random.normal((1, s_heads, n, n), dtype=mx.float32)
-                        ms = (mx.random.uniform(shape=(1, 1, 1, n)) > 0.1).astype(mx.float32)
-                        mx.eval(qs, ks, vs, bs, ms)
-                        biased_fn = partial(biased_attention, qs, ks, vs, bs, ms)
-                        simd_tile = _attention_tile(s_dim, dtype, n, tensorops=False, stats=False)
+                        qs, ks, vs = (rt.normal((1, n, s_heads, s_dim), dtype=dtype) for _ in range(3))
+                        bs = rt.normal((1, s_heads, n, n), dtype=b_dt)
+                        ms = (rt.uniform(shape=(1, 1, 1, n)) > 0.1).astype(rt.float32)
+                        rt.eval(qs, ks, vs, bs, ms)
+                        biased_fn = partial(rt.biased_attention, qs, ks, vs, bs, ms)
+                        ba_params: dict[str, Any] = {"heads": s_heads, "head_width": s_dim, "masked": True}
+                        if not is_jax:
+                            simd_tile = _attention_tile(s_dim, dtype, n, tensorops=False, stats=False)
+                            ba_params["attention_tiles"] = {"simd": _tile_info(simd_tile)}
                         _emit(
                             _record_case(
                                 op="biased_attention",
                                 variant=variant,
-                                backend="metal_simd",
+                                backend=rt.backend_name if is_jax else "metal_simd",
                                 dtype_name=dtype_name,
                                 tokens=n,
-                                params={
-                                    "heads": s_heads,
-                                    "head_width": s_dim,
-                                    "masked": True,
-                                    "attention_tiles": {"simd": _tile_info(simd_tile)},
-                                },
+                                params=ba_params,
                                 flops=4.0 * (n**2) * s_heads * s_dim,
-                                metal_fn=partial(biased_fn, fallback=False),
+                                metal_fn=partial(biased_fn, fallback=rt.primary_fb),
                                 ref_fn=partial(biased_fn, fallback=True),
                                 warmup=warmup,
                                 repeats=repeats,
                                 compare_cpu=compare_cpu,
                                 compare_reference=compare_reference,
+                                rt=rt,
                             )
                         )
                         del qs, ks, vs, bs, ms
@@ -1566,16 +1858,16 @@ def run_benchmarks(
                 # 3. Triangle Multiplicative Update & SwiGLU across real pair widths (64, 128, 256)
                 if "triangle_multiplicative_update" in selected_ops or "swiglu_transition" in selected_ops:
                     for c in pair_widths:
-                        x = mx.random.normal((n, n, c), dtype=dtype)
-                        nw_in, nb_in = mx.ones((c,), mx.float32), mx.zeros((c,), mx.float32)
+                        x = rt.normal((n, n, c), dtype=dtype)
+                        nw_in, nb_in = rt.ones((c,), rt.float32), rt.zeros((c,), rt.float32)
                         if "triangle_multiplicative_update" in selected_ops:
-                            nw_out, nb_out, wp_in, wg_in, wp_out, wg_out = _init_trimul_weights(c, dtype)
-                            mx.eval(x, nw_in, nb_in, nw_out, nb_out, wp_in, wg_in, wp_out, wg_out)
+                            nw_out, nb_out, wp_in, wg_in, wp_out, wg_out = _init_trimul_weights(c, dtype, rt)
+                            rt.eval(x, nw_in, nb_in, nw_out, nb_out, wp_in, wg_in, wp_out, wg_out)
 
                             trimul_flops = 12.0 * (n**2) * (c**2) + 2.0 * (n**3) * c
                             for direction in ("outgoing", "incoming"):
                                 tm_fn = partial(
-                                    triangle_multiplicative_update,
+                                    rt.triangle_multiplicative_update,
                                     x,
                                     direction=direction,
                                     mask=pair_mask,
@@ -1593,30 +1885,31 @@ def run_benchmarks(
                                     _record_case(
                                         op="triangle_multiplicative_update",
                                         variant=f"{direction}_c{c}",
-                                        backend=_trimul_backend(dtype, n, c),
+                                        backend=rt.trimul_backend(dtype, n, c),
                                         dtype_name=dtype_name,
                                         tokens=n,
                                         params={
                                             "pair_width": c, "direction": direction, "residual": True, "masked": True,
                                         },
                                         flops=trimul_flops,
-                                        metal_fn=partial(tm_fn, fallback=False),
+                                        metal_fn=partial(tm_fn, fallback=rt.primary_fb),
                                         ref_fn=partial(tm_fn, fallback=True),
                                         warmup=warmup,
                                         repeats=repeats,
                                         compare_cpu=compare_cpu,
                                         compare_reference=compare_reference,
+                                        rt=rt,
                                     )
                                 )
                             del nw_out, nb_out, wp_in, wg_in, wp_out, wg_out
 
                         if "swiglu_transition" in selected_ops:
                             hidden = 4 * c
-                            upd = mx.random.normal((n, n, c), dtype=dtype)
-                            w12, w3 = _init_swiglu_weights(c, hidden, dtype)
-                            mx.eval(x, nw_in, nb_in, upd, w12, w3)
+                            upd = rt.normal((n, n, c), dtype=dtype)
+                            w12, w3 = _init_swiglu_weights(c, hidden, dtype, rt)
+                            rt.eval(x, nw_in, nb_in, upd, w12, w3)
                             sg_fn = partial(
-                                swiglu_transition,
+                                rt.swiglu_transition,
                                 x,
                                 nw_in,
                                 nb_in,
@@ -1630,19 +1923,20 @@ def run_benchmarks(
                                 _record_case(
                                     op="swiglu_transition",
                                     variant=f"pair_c{c}_4x",
-                                    backend=_swiglu_backend(dtype, n * n, c, hidden),
+                                    backend=rt.swiglu_backend(dtype, n * n, c, hidden),
                                     dtype_name=dtype_name,
                                     tokens=n,
                                     params={
                                         "pair_width": c, "hidden_width": hidden, "residual": True, "has_update": True,
                                     },
                                     flops=6.0 * (n**2) * c * hidden,
-                                    metal_fn=partial(sg_fn, fallback=False),
+                                    metal_fn=partial(sg_fn, fallback=rt.primary_fb),
                                     ref_fn=partial(sg_fn, fallback=True),
                                     warmup=warmup,
                                     repeats=repeats,
                                     compare_cpu=compare_cpu,
                                     compare_reference=compare_reference,
+                                    rt=rt,
                                 )
                             )
                             del upd, w12, w3
@@ -1651,36 +1945,38 @@ def run_benchmarks(
                 # 4. Single-stream SwiGLU transition (Boltz-2 / AF3 / ESMFold2 c_s=384, 4x)
                 if "swiglu_transition" in selected_ops:
                     cs, hs = 384, 1536
-                    xs = mx.random.normal((n, cs), dtype=dtype)
-                    us = mx.random.normal((n, cs), dtype=dtype)
-                    nws, nbs = mx.ones((cs,), mx.float32), mx.zeros((cs,), mx.float32)
-                    w12s, w3s = _init_swiglu_weights(cs, hs, dtype)
-                    mx.eval(xs, us, nws, nbs, w12s, w3s)
+                    xs = rt.normal((n, cs), dtype=dtype)
+                    us = rt.normal((n, cs), dtype=dtype)
+                    nws, nbs = rt.ones((cs,), rt.float32), rt.zeros((cs,), rt.float32)
+                    w12s, w3s = _init_swiglu_weights(cs, hs, dtype, rt)
+                    rt.eval(xs, us, nws, nbs, w12s, w3s)
                     sgs_fn = partial(
-                        swiglu_transition, xs, nws, nbs, w12s, w3s, residual=True, update=us, matmul_dtype=dtype
+                        rt.swiglu_transition, xs, nws, nbs, w12s, w3s, residual=True, update=us, matmul_dtype=dtype
                     )
                     _emit(
                         _record_case(
                             op="swiglu_transition",
                             variant="single_c384_4x",
-                            backend=_swiglu_backend(dtype, n, cs, hs),
+                            backend=rt.swiglu_backend(dtype, n, cs, hs),
                             dtype_name=dtype_name,
                             tokens=n,
                             params={"width": cs, "hidden_width": hs, "residual": True, "has_update": True},
                             flops=6.0 * n * cs * hs,
-                            metal_fn=partial(sgs_fn, fallback=False),
+                            metal_fn=partial(sgs_fn, fallback=rt.primary_fb),
                             ref_fn=partial(sgs_fn, fallback=True),
                             warmup=warmup,
                             repeats=repeats,
                             compare_cpu=compare_cpu,
                             compare_reference=compare_reference,
+                            rt=rt,
                         )
                     )
                     del xs, us, nws, nbs, w12s, w3s
 
-                # 5. Backward (value_and_grad) benchmarks for fused Metal attention & SwiGLU kernels
+                # 5. Backward (value_and_grad) benchmarks
                 if selected_ops.intersection(BACKWARD_OPS):
-                    _run_mlx_backward_benchmarks(
+                    _run_backward_benchmarks(
+                        rt=rt,
                         selected_ops=selected_ops,
                         n=n,
                         dtype=dtype,
@@ -1696,7 +1992,12 @@ def run_benchmarks(
 
             # Full Pairformer blocks matching presets for selected pair widths.
             if "pairformer_block" in selected_ops:
-                block_ops = (triangle_multiplicative_update, triangle_attention, swiglu_transition, biased_attention)
+                block_ops = (
+                    rt.triangle_multiplicative_update,
+                    rt.triangle_attention,
+                    rt.swiglu_transition,
+                    rt.biased_attention,
+                )
                 for preset in PAIRFORMER_PRESETS:
                     c = preset["pair_width"]
                     if c not in pair_widths:
@@ -1705,19 +2006,19 @@ def run_benchmarks(
                     sh, sd = preset["single_heads"], preset["single_head_width"]
                     hid = preset["transition_mult"] * c
                     attention, attn_backend, attention_backends = _attention_dispatch(dtype, pd, paired=paired)
-                    z = mx.random.normal((n, n, c), dtype=dtype)
-                    q, k, v = (mx.random.normal((1, n, n, ph, pd), dtype=dtype) for _ in range(3))
-                    b_pair = mx.random.normal((1, 1, ph, n, n), dtype=mx.float32)
-                    qs, ks, vs = (mx.random.normal((1, n, sh, sd), dtype=dtype) for _ in range(3))
-                    b_single = mx.random.normal((1, sh, n, n), dtype=mx.float32)
-                    m_single = (mx.random.uniform(shape=(1, 1, 1, n)) > 0.1).astype(mx.float32)
-                    nw, nb, wp_in, wg_in, wp_out, wg_out = _init_trimul_weights(c, dtype)
-                    w12, w3 = _init_swiglu_weights(c, hid, dtype)
+                    z = rt.normal((n, n, c), dtype=dtype)
+                    q, k, v = (rt.normal((1, n, n, ph, pd), dtype=dtype) for _ in range(3))
+                    b_pair = rt.normal((1, 1, ph, n, n), dtype=b_dt)
+                    qs, ks, vs = (rt.normal((1, n, sh, sd), dtype=dtype) for _ in range(3))
+                    b_single = rt.normal((1, sh, n, n), dtype=b_dt)
+                    m_single = (rt.uniform(shape=(1, 1, 1, n)) > 0.1).astype(rt.float32)
+                    nw, nb, wp_in, wg_in, wp_out, wg_out = _init_trimul_weights(c, dtype, rt)
+                    w12, w3 = _init_swiglu_weights(c, hid, dtype, rt)
                     block_tensors = (
                         z, pair_mask, q, k, v, b_pair, mask, qs, ks, vs, b_single, m_single,
                         nw, nb, wp_in, wg_in, wp_out, wg_out, w12, w3,
                     )
-                    mx.eval(*block_tensors)
+                    rt.eval(*block_tensors)
                     block_fn = partial(_run_pairformer_block, block_ops, block_tensors, dtype)
 
                     block_flops = (
@@ -1726,29 +2027,34 @@ def run_benchmarks(
                         + 6.0 * (n**2) * c * hid
                         + 4.0 * (n**2) * sh * sd
                     )
+                    pb_params: dict[str, Any] = {
+                        "pair_width": c,
+                        "pair_heads": ph,
+                        "pair_head_width": pd,
+                        "single_heads": sh,
+                        "single_head_width": sd,
+                        "hidden_width": hid,
+                    }
+                    if not is_jax:
+                        pb_params["attention_tiles"] = _tile_params(
+                            q, k, v, b_pair, mask, "BNSHD", attention_backends
+                        )
                     rec = _record_case(
                         op="pairformer_block",
                         variant=preset["name"],
-                        backend=f"{_trimul_backend(dtype, n, c)}+{attn_backend}",
+                        backend=rt.backend_name if is_jax else f"{rt.trimul_backend(dtype, n, c)}+{attn_backend}",
                         dtype_name=dtype_name,
                         tokens=n,
-                        params={
-                            "pair_width": c,
-                            "pair_heads": ph,
-                            "pair_head_width": pd,
-                            "single_heads": sh,
-                            "single_head_width": sd,
-                            "hidden_width": hid,
-                            "attention_tiles": _tile_params(q, k, v, b_pair, mask, "BNSHD", attention_backends),
-                        },
+                        params=pb_params,
                         flops=block_flops,
-                        metal_fn=partial(block_fn, fb=False, backend=attention),
+                        metal_fn=partial(block_fn, fb=rt.primary_fb, backend=attention),
                         simd_fn=partial(block_fn, fb=False, backend="simd") if paired else None,
                         ref_fn=partial(block_fn, fb=True),
                         warmup=warmup,
                         repeats=repeats,
                         compare_cpu=compare_cpu,
                         compare_reference=compare_reference,
+                        rt=rt,
                     )
                     _emit(rec)
                     pairformer_block_ms[dtype_name].setdefault(preset["name"], {})[str(n)] = rec["median_ms"]
@@ -1757,6 +2063,7 @@ def run_benchmarks(
 
             if not compare_attention_backends and "jax_runtime" in selected_ops:
                 _run_jax_runtime_benchmarks(
+                    rt=rt,
                     n=n,
                     dtype=dtype,
                     dtype_name=dtype_name,
@@ -1769,6 +2076,7 @@ def run_benchmarks(
 
             if not compare_attention_backends and "jax_training" in selected_ops:
                 _run_jax_training_benchmarks(
+                    rt=rt,
                     n=n,
                     dtype=dtype,
                     dtype_name=dtype_name,
@@ -1781,7 +2089,7 @@ def run_benchmarks(
                 )
 
             del mask, pair_mask
-            mx.clear_cache()
+            rt.clear_cache()
 
     summary: dict[str, Any] = {
         "total_cases": len(results),
@@ -1811,12 +2119,32 @@ def build_payload(
     except Exception:
         pass
 
+    jax_version: str | None = None
+    try:
+        import jax
+
+        jax_version = getattr(jax, "__version__", None)
+    except Exception:
+        pass
+
+    cueq_version: str | None = None
+    try:
+        import cuequivariance_jax
+
+        cueq_version = getattr(cuequivariance_jax, "__version__", None)
+    except Exception:
+        pass
+
     package: dict[str, Any] = {
         "name": "highpairformer",
         "version": _package_version(),
         "mlx_version": mlx_version,
         "python_version": platform.python_version(),
     }
+    if jax_version is not None:
+        package["jax_version"] = jax_version
+    if cueq_version is not None:
+        package["cueq_version"] = cueq_version
     if config.get("compare_attention_backends") or config.get("compare_query_tiles"):
         from highpairformer.kernels.metal._shaders import ATTENTION, ATTENTION_D32_16Q, ATTENTION_D32_16Q_HEADER
 
@@ -1907,7 +2235,13 @@ def parse_compare(spec: str) -> tuple[bool, bool]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="hpfbench",
-        description="Benchmark highpairformer Metal kernels across pairformer profiles (opt-in --publish).",
+        description="Benchmark highpairformer Metal/MLX or CUDA/JAX (cueq) kernels across pairformer profiles.",
+    )
+    parser.add_argument(
+        "--backend",
+        choices=BACKEND_CHOICES,
+        default="auto",
+        help="Execution backend: auto (mlx on Apple Silicon, jax/cueq on CUDA), mlx, or jax",
     )
     parser.add_argument(
         "--tokens",
@@ -1970,8 +2304,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", type=Path, default=None, help="Optional path to stream JSONL results locally")
     args = parser.parse_args(argv)
 
+    resolved_backend = _resolve_backend(args.backend)
     if args.dtypes is None:
-        args.dtypes = ["fp32"] if args.compare_query_tiles else list(DEFAULT_DTYPES)
+        if args.compare_query_tiles:
+            args.dtypes = ["fp32"]
+        elif resolved_backend == "jax":
+            args.dtypes = list(DEFAULT_JAX_DTYPES)
+        else:
+            args.dtypes = list(DEFAULT_DTYPES)
     if args.backward and args.ops is None:
         args.ops = list(BACKWARD_OPS)
     args.tokens = args.tokens if args.tokens is not None else ([128, 256] if args.quick else [256, 384, 512])
@@ -1987,19 +2327,31 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.compare_attention_backends:
             _check_attention_comparison(args.dtypes)
+        if args.compare_query_tiles and resolved_backend == "jax":
+            raise ValueError("--compare-query-tiles is only supported on the MLX/Metal backend")
         compare_reference, compare_cpu = parse_compare(compare)
     except ValueError as exc:
         parser.error(str(exc))
 
     system_info = collect_system_info()
     status_out = sys.stderr if args.jsonl else sys.stdout
-    chip = system_info.get("chip") or "Unknown Apple Silicon"
-    mem = f"{system_info['memory_gb']:.0f} GB" if system_info.get("memory_gb") else "unknown RAM"
-    gpu = f"{system_info['gpu_cores']}-core GPU" if system_info.get("gpu_cores") else "Apple GPU"
-    print(
-        f"highpairformer v{_package_version()} benchmark — {chip} ({gpu}, {mem}, macOS {system_info['os_version']})",
-        file=status_out,
-    )
+    chip = system_info.get("chip") or ("Unknown GPU" if resolved_backend == "jax" else "Unknown Apple Silicon")
+    if resolved_backend == "jax" and not system_info.get("metal_family") and sys.platform != "darwin":
+        details = [
+            f"backend={system_info.get('backend') or 'jax'}",
+            *([] if not system_info.get("gpu_architecture") else [str(system_info["gpu_architecture"])]),
+            *([] if not system_info.get("memory_gb") else [f"{system_info['memory_gb']:.0f} GB"]),
+            str(system_info.get("os_version") or platform.system()),
+        ]
+        print(f"highpairformer v{_package_version()} benchmark — {chip} ({', '.join(details)})", file=status_out)
+    else:
+        mem = f"{system_info['memory_gb']:.0f} GB" if system_info.get("memory_gb") else "unknown RAM"
+        gpu = f"{system_info['gpu_cores']}-core GPU" if system_info.get("gpu_cores") else "Apple GPU"
+        os_ver = system_info["os_version"]
+        print(
+            f"highpairformer v{_package_version()} benchmark — {chip} ({gpu}, {mem}, macOS {os_ver})",
+            file=status_out,
+        )
 
     if system_info.get("low_power_mode") is True:
         print(
@@ -2010,6 +2362,7 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     config = {
+        "backend": resolved_backend,
         "tokens": args.tokens,
         "dtypes": args.dtypes,
         "pair_widths": args.pair_widths,
@@ -2045,6 +2398,7 @@ def main(argv: list[str] | None = None) -> int:
                 repeats=args.repeats,
                 warmup=args.warmup,
                 ops=args.ops,
+                backend=resolved_backend,
                 compare_cpu=compare_cpu,
                 compare_reference=compare_reference,
                 compare_attention_backends=args.compare_attention_backends,
