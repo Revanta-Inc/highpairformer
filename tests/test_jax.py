@@ -952,6 +952,117 @@ def test_cueq_cuda_parity() -> None:
             )(x)
             assert np.isfinite(np.asarray(g_got, np.float32)).all()
 
+    # vmap + grad over zero-copy BNSHD triangle_attention.
+    q_vm = jnp.asarray(rng.standard_normal((2, 1, 16, 16, 4, 32)).astype(np.float32), jnp.bfloat16)
+    b_vm = jnp.asarray(rng.standard_normal((2, 1, 1, 4, 16, 16)).astype(np.float32), jnp.bfloat16)
+    got_vm = jax.jit(jax.vmap(lambda qa, ba: cueq.triangle_attention(qa, qa, qa, ba, layout="BNSHD")[0]))(q_vm, b_vm)
+    ref_vm = jax.vmap(lambda qa, ba: cueq.triangle_attention(qa, qa, qa, ba, layout="BNSHD", fallback=True)[0])(
+        q_vm, b_vm
+    )
+    np.testing.assert_allclose(np.asarray(got_vm, np.float32), np.asarray(ref_vm, np.float32), atol=3e-2, rtol=3e-2)
+    g_vm = jax.jit(
+        jax.vmap(
+            jax.grad(
+                lambda qa, ba: jnp.sum(cueq.triangle_attention(qa, qa, qa, ba, layout="BNSHD")[0].astype(jnp.float32))
+            )
+        )
+    )(q_vm, b_vm)
+    assert np.isfinite(np.asarray(g_vm, np.float32)).all()
+
+    # SwiGLU transition (unchunked + chunked broadcast update & c_out != c).
+    x_sw = jnp.asarray(rng.standard_normal((16, 16, 128)).astype(np.float32), jnp.bfloat16)
+    u_sw = jnp.asarray(rng.standard_normal((16, 16, 128)).astype(np.float32), jnp.bfloat16)
+    nw_sw, nb_sw = jnp.ones((128,), jnp.float32), jnp.zeros((128,), jnp.float32)
+    w12_sw = jnp.asarray((rng.standard_normal((1024, 128)) * (128**-0.5)).astype(np.float32), jnp.bfloat16)
+    w3_sw = jnp.asarray((rng.standard_normal((128, 512)) * (512**-0.5)).astype(np.float32), jnp.bfloat16)
+    got_sw = jax.jit(
+        lambda xa, ua: cueq.swiglu_transition(xa, nw_sw, nb_sw, w12_sw, w3_sw, residual=True, update=ua)
+    )(x_sw, u_sw)
+    ref_sw = cueq.swiglu_transition(x_sw, nw_sw, nb_sw, w12_sw, w3_sw, residual=True, update=u_sw, fallback=True)
+    np.testing.assert_allclose(np.asarray(got_sw, np.float32), np.asarray(ref_sw, np.float32), atol=8e-2, rtol=5e-2)
+
+    orig_budget = cueq_be._SWIGLU_CHUNK_BUDGET
+    try:
+        cueq_be._SWIGLU_CHUNK_BUDGET = 16 * 1024
+        u_bcast = u_sw[:1]
+        got_sw_ch = jax.jit(
+            lambda xa, ua: cueq.swiglu_transition(xa, nw_sw, nb_sw, w12_sw, w3_sw, residual=True, update=ua)
+        )(x_sw, u_bcast)
+        ref_sw_ch = cueq.swiglu_transition(
+            x_sw, nw_sw, nb_sw, w12_sw, w3_sw, residual=True, update=u_bcast, fallback=True
+        )
+        np.testing.assert_allclose(
+            np.asarray(got_sw_ch, np.float32), np.asarray(ref_sw_ch, np.float32), atol=8e-2, rtol=5e-2
+        )
+        w3_out = w3_sw[:64]
+        got_sw_out = jax.jit(lambda xa: cueq.swiglu_transition(xa, nw_sw, nb_sw, w12_sw, w3_out, residual=False))(x_sw)
+        ref_sw_out = cueq.swiglu_transition(x_sw, nw_sw, nb_sw, w12_sw, w3_out, residual=False, fallback=True)
+        np.testing.assert_allclose(
+            np.asarray(got_sw_out, np.float32), np.asarray(ref_sw_out, np.float32), atol=8e-2, rtol=5e-2
+        )
+    finally:
+        cueq_be._SWIGLU_CHUNK_BUDGET = orig_budget
+
+    # Windowed attention: einsum path + cuDNN path (total_win >= 256) with NaN at masked K/V positions.
+    q_w = jnp.asarray(rng.standard_normal((2, 64, 4, 32)).astype(np.float32), jnp.bfloat16)
+    k_w = jnp.asarray(rng.standard_normal((2, 64, 4, 32)).astype(np.float32), jnp.bfloat16).at[:, -16:].set(jnp.nan)
+    v_w = jnp.asarray(rng.standard_normal((2, 64, 4, 32)).astype(np.float32), jnp.bfloat16).at[:, -16:].set(jnp.nan)
+    b_w = jnp.asarray(rng.standard_normal((1, 2, 4, 32, 64)).astype(np.float32), jnp.bfloat16)
+    m_w = jnp.ones((64,), jnp.bool_).at[-16:].set(False)
+    got_w = jax.jit(
+        lambda qa, ka, va, ba: hpf_jax.windowed_biased_attention(qa, ka, va, ba, m_w, window_queries=32, window_keys=64)
+    )(q_w, k_w, v_w, b_w)
+    ref_w = hpf_jax.windowed_biased_attention(q_w, k_w, v_w, b_w, m_w, window_queries=32, window_keys=64, fallback=True)
+    np.testing.assert_allclose(np.asarray(got_w, np.float32), np.asarray(ref_w, np.float32), atol=3e-2, rtol=3e-2)
+
+    q_wc = jnp.asarray(rng.standard_normal((8, 1024, 4, 32)).astype(np.float32), jnp.bfloat16)
+    k_wc = jnp.asarray(rng.standard_normal((8, 1024, 4, 32)).astype(np.float32), jnp.bfloat16).at[:, -32:].set(jnp.nan)
+    v_wc = jnp.asarray(rng.standard_normal((8, 1024, 4, 32)).astype(np.float32), jnp.bfloat16).at[:, -32:].set(jnp.nan)
+    b_wc = jnp.asarray(rng.standard_normal((1, 32, 4, 32, 64)).astype(np.float32), jnp.bfloat16)
+    m_wc = jnp.ones((8, 1024), jnp.bool_).at[:, -32:].set(False)
+    got_wc = jax.jit(
+        lambda qa, ka, va, ba, ma: hpf_jax.windowed_biased_attention(
+            qa, ka, va, ba, ma, window_queries=32, window_keys=64
+        )
+    )(q_wc, k_wc, v_wc, b_wc, m_wc)
+    ref_wc = hpf_jax.windowed_biased_attention(
+        q_wc, k_wc, v_wc, b_wc, m_wc, window_queries=32, window_keys=64, fallback=True
+    )
+    np.testing.assert_allclose(np.asarray(got_wc, np.float32), np.asarray(ref_wc, np.float32), atol=3e-2, rtol=3e-2)
+
+    q_24 = jnp.asarray(rng.standard_normal((1, 32, 4, 24)).astype(np.float32), jnp.bfloat16)
+    b_24 = jnp.asarray(rng.standard_normal((1, 4, 32, 32)).astype(np.float32), jnp.bfloat16)
+    got_24 = jax.jit(lambda qa, ba: cueq.biased_attention(qa, qa, qa, ba))(q_24, b_24)
+    ref_24 = cueq.biased_attention(q_24, q_24, q_24, b_24, fallback=True)
+    np.testing.assert_allclose(np.asarray(got_24, np.float32), np.asarray(ref_24, np.float32), atol=3e-2, rtol=3e-2)
+
+    a_opm = jnp.asarray(rng.standard_normal((16, 32, 32)).astype(np.float32), jnp.bfloat16)
+    b_opm = jnp.asarray(rng.standard_normal((16, 32, 32)).astype(np.float32), jnp.bfloat16)
+    d_opm = jnp.full((32, 32), 16.0, jnp.float32)
+    pw_opm = jnp.asarray((rng.standard_normal((64, 1024)) * 0.03).astype(np.float32), jnp.bfloat16)
+    got_opm = jax.jit(lambda: hpf_jax.outer_product_mean(a_opm, b_opm, d_opm, proj_weight=pw_opm))()
+    ref_opm = hpf_jax.outer_product_mean(a_opm, b_opm, d_opm, proj_weight=pw_opm, fallback=True)
+    np.testing.assert_allclose(np.asarray(got_opm, np.float32), np.asarray(ref_opm, np.float32), atol=5e-2, rtol=5e-2)
+    # Mixed add_to dtype preserves add_to.dtype; FP16 deep MSA does not overflow.
+    add_f16 = jnp.zeros((32, 32, 64), jnp.float16)
+    got_opm_mix = jax.jit(
+        lambda: hpf_jax.outer_product_mean(a_opm, b_opm, d_opm, proj_weight=pw_opm, add_to=add_f16)
+    )()
+    assert got_opm_mix.dtype == jnp.float16
+    a_deep = jnp.full((4096, 8, 32), 5.0, jnp.float16)
+    d_deep = jnp.full((8, 8), 4096.0, jnp.float32)
+    got_deep = jax.jit(
+        lambda: hpf_jax.outer_product_mean(a_deep, a_deep, d_deep, proj_weight=pw_opm.astype(jnp.float16))
+    )()
+    assert np.isfinite(np.asarray(got_deep, np.float32)).all()
+
+    z_pb = jnp.asarray(rng.standard_normal((32, 32, 64)).astype(np.float32), jnp.bfloat16)
+    nw_pb, nb_pb = jnp.ones((64,), jnp.float32), jnp.zeros((64,), jnp.float32)
+    lw_pb = jnp.asarray((rng.standard_normal((8, 64)) * (64**-0.5)).astype(np.float32), jnp.bfloat16)
+    got_pb = jax.jit(lambda: hpf_jax.pair_bias_projection(z_pb, nw_pb, nb_pb, lw_pb, out_dtype=jnp.bfloat16))()
+    ref_pb = hpf_jax.pair_bias_projection(z_pb, nw_pb, nb_pb, lw_pb, out_dtype=jnp.bfloat16, fallback=True)
+    np.testing.assert_allclose(np.asarray(got_pb, np.float32), np.asarray(ref_pb, np.float32), atol=3e-2, rtol=3e-2)
+
 
 @requires_mlx_metal
 def test_mx_array_inputs_jit_filter_jit_and_value_and_grad(monkeypatch: pytest.MonkeyPatch) -> None:
