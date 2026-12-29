@@ -4796,7 +4796,7 @@ class MlxStageExecutable:
         for value in closed_jaxpr.consts:
             self._cache.constant(value)
 
-    def __call__(self, *args: Any) -> Any:
+    def _run(self, args: tuple[Any, ...]) -> list[Any]:
         mx_args = []
         for leaf, invar in zip(jax.tree.leaves(args), self._closed.jaxpr.invars, strict=True):
             arr = _to_mx(leaf, cache=True)
@@ -4814,8 +4814,19 @@ class MlxStageExecutable:
         mx_outs = _eval_jaxpr(self._closed.jaxpr, self._closed.consts, mx_args, scan_depth=0, cache=self._cache)
         if mx_outs:
             mx.eval(*mx_outs)
-        jax_outs = [_to_jax(arr, aval) for arr, aval in zip(mx_outs, self._out_avals, strict=True)]
-        return jax.tree.unflatten(self._out_tree, jax_outs)
+        return mx_outs
+
+    def __call__(self, *args: Any) -> Any:
+        outs = [_to_jax(arr, aval) for arr, aval in zip(self._run(args), self._out_avals, strict=True)]
+        return jax.tree.unflatten(self._out_tree, outs)
+
+    def call_stage_arrays(self, *args: Any) -> Any:
+        """Run the stage, leaving each output as an ``mx.array`` unless its JAX dtype has no MLX equivalent."""
+        outs = [
+            arr if is_array(arr) and aval.dtype == _MX_TO_NP.get(arr.dtype) else _to_jax(arr, aval)
+            for arr, aval in zip(self._run(args), self._out_avals, strict=True)
+        ]
+        return jax.tree.unflatten(self._out_tree, outs)
 
 
 def compile_stage(fn: Callable[..., Any], stage_args: tuple[Any, ...]) -> MlxStageExecutable:

@@ -66,7 +66,11 @@ class KernelBackend(Protocol):
 
 @runtime_checkable
 class StageRuntime(Protocol):
-    """Plugin interface for lazy whole-stage execution runtimes (e.g. MLX, ``cuda_rt``)."""
+    """Plugin interface for lazy whole-stage execution runtimes (e.g. MLX, ``cuda_rt``).
+
+    A compiled stage may also define ``call_stage_arrays``, which ``jit(..., materialize_jax=False)`` calls to get
+    outputs as the runtime's own arrays.
+    """
 
     def available(self) -> bool: ...
     def is_tracing(self) -> bool: ...
@@ -528,6 +532,7 @@ def _run_cached(
     static: Any,
     *,
     consuming: bool = False,
+    materialize_jax: bool = True,
 ) -> Any:
     key = _cache_key(static, dyn_box[0])
     entry = cache.get(key)
@@ -549,6 +554,8 @@ def _run_cached(
             return consume(dyn_box)
     dyn = dyn_box[0]
     dyn_box.clear()
+    if not materialize_jax:
+        runner = getattr(runner, "call_stage_arrays", runner)
     return runner(dyn)
 
 
@@ -663,6 +670,7 @@ def _dispatch_jit(
     *,
     compiler_options: Any = None,
     force_no_fp8: bool = False,
+    materialize_jax: bool = True,
 ) -> Callable[..., Any]:
     """Pure-JAX JIT that compiles for the active stage runtime or delegates to ``jax.jit``."""
     compiled_cache: dict[tuple[Any, ...], tuple[Any, Callable[..., Any]]] = {}
@@ -699,7 +707,16 @@ def _dispatch_jit(
             dyn_box = [dyn]
             dyn = None
             compile_fn = (lambda fn_: stage.compile_stage(fn_, (dyn_box[0],))) if use_stage else xla_jit
-            return _run_cached(cache, target, _combine_arrays, compile_fn, dyn_box, static, consuming=consuming)
+            return _run_cached(
+                cache,
+                target,
+                _combine_arrays,
+                compile_fn,
+                dyn_box,
+                static,
+                consuming=consuming,
+                materialize_jax=materialize_jax,
+            )
 
     @functools.wraps(target)
     def wrapped(*args: Any, **kwargs: Any) -> Any:
@@ -719,11 +736,16 @@ def _dispatch_jit(
     return wrapped_fn
 
 
-def jit(fn: Callable[..., Any] | None = None, *, compiler_options: Any = None) -> Any:
-    """Compile and run ``fn`` (forward or differentiated) on GPU when available."""
+def jit(fn: Callable[..., Any] | None = None, *, compiler_options: Any = None, materialize_jax: bool = True) -> Any:
+    """Compile and run ``fn`` (forward or differentiated) on GPU when available.
+
+    With ``materialize_jax=False``, a stage runtime may return its own arrays (e.g. ``mlx.core.array``) instead of
+    copying each output into a ``jax.Array``. Pass them to another ``jit`` stage, or convert them with ``to_jax`` or
+    ``to_numpy``. Outputs are still ``jax.Array`` on XLA, and wherever the runtime has no equivalent dtype.
+    """
 
     def decorate(target: Callable[..., Any]) -> Callable[..., Any]:
-        return _dispatch_jit(target, compiler_options=compiler_options)
+        return _dispatch_jit(target, compiler_options=compiler_options, materialize_jax=materialize_jax)
 
     return decorate if fn is None else decorate(fn)
 

@@ -3057,6 +3057,65 @@ def test_stage_array_utilities_and_plugin_protocol(monkeypatch: pytest.MonkeyPat
     assert prepared.dtype == jnp.float32
 
 
+def test_jit_materialize_jax_uses_the_runtimes_stage_array_hook(monkeypatch: pytest.MonkeyPatch) -> None:
+    x = jnp.ones((2,), jnp.float32)
+
+    class Executable:
+        def __call__(self, *_args: Any) -> str:
+            return "jax"
+
+    class DeviceExecutable(Executable):
+        def call_stage_arrays(self, *_args: Any) -> str:
+            return "stage"
+
+    def activate(executable: Executable | None) -> None:
+        runtime = types.SimpleNamespace(is_tracing=lambda: False, compile_stage=lambda _fn, _args: executable)
+        monkeypatch.setattr(_runtime, "_stage_backend", lambda: None if executable is None else runtime)
+
+    def outputs() -> list[Any]:
+        jits = (hpf_jax.jit(jnp.tanh), hpf_jax.jit(materialize_jax=False)(jnp.tanh))
+        return [f(x) for f in jits for _ in range(2)]  # the second call of each reuses its compiled stage
+
+    activate(DeviceExecutable())
+    assert outputs() == ["jax", "jax", "stage", "stage"]
+    activate(Executable())  # a runtime without the hook keeps working
+    assert outputs() == ["jax"] * 4
+    activate(None)  # XLA
+    for out in outputs():
+        assert isinstance(out, jax.Array)
+        np.testing.assert_allclose(out, np.tanh(np.ones(2)), rtol=1e-6)
+
+
+def test_mlx_jit_can_hand_stage_arrays_to_the_next_stage(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("mlx.core")
+    monkeypatch.setattr(_runtime, "active_kernel_backend", lambda: None)
+    monkeypatch.setattr(_runtime, "_mlx_backend", lambda: _mlx)
+
+    def first(x: jax.Array, key: jax.Array) -> dict[str, Any]:
+        return {"f32": x @ x.T, "bf16": x.astype(jnp.bfloat16), "i32": jnp.argmax(x, -1), "gt": x > 0, "key": key}
+
+    def second(outs: dict[str, Any]) -> jax.Array:
+        return jnp.where(outs["gt"], outs["f32"] @ outs["bf16"].astype(jnp.float32), outs["i32"][:, None])
+
+    x = jnp.asarray(np.random.default_rng(0).standard_normal((4, 4)), jnp.float32)
+    key = jax.random.key(3)
+    want = hpf_jax.jit(first)(x, key)
+    got = hpf_jax.jit(first, materialize_jax=False)(x, key)
+
+    assert all(isinstance(v, jax.Array) for v in want.values())
+    assert {k for k, v in got.items() if hpf_jax.is_mlx_array(v)} == {"f32", "bf16", "i32", "gt"}
+    assert isinstance(got["key"], jax.Array)  # MLX has no typed PRNG keys
+    np.testing.assert_array_equal(jax.random.key_data(got.pop("key")), jax.random.key_data(want.pop("key")))
+    for name, value in hpf_jax.to_jax(got).items():
+        assert value.dtype == want[name].dtype
+        np.testing.assert_array_equal(value, want[name], err_msg=name)
+
+    out = hpf_jax.jit(second)(got)
+    assert isinstance(out, jax.Array)
+    np.testing.assert_array_equal(out, hpf_jax.jit(second)(want))
+    np.testing.assert_allclose(out, second(want), rtol=1e-5)
+
+
 def test_device_mem_info_xla_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_runtime, "active_kernel_backend", lambda: None)
     monkeypatch.setattr(_runtime, "_mlx_backend", lambda: None)
