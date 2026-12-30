@@ -1324,7 +1324,7 @@ def test_nonzero_parity(size: int) -> None:
             np.testing.assert_array_equal(np.asarray(got), np.asarray(want), err_msg=name)
 
 
-@requires_mlx_metal
+@requires_stage_backend
 def test_dot_general_to_scalar() -> None:
     x = jnp.arange(4.0)
     value, grad = cueq.jit(jax.value_and_grad(lambda w: jnp.dot(w, x) + jnp.vdot(w, w)))(x)
@@ -3068,18 +3068,37 @@ def test_jit_materialize_jax_uses_the_runtimes_stage_array_hook(monkeypatch: pyt
         def call_stage_arrays(self, *_args: Any) -> str:
             return "stage"
 
+        def call_consuming(self, box: list[Any]) -> str:
+            box.clear()
+            return "consuming"
+
+    class ConsumingDeviceExecutable(DeviceExecutable):
+        def call_consuming_stage_arrays(self, box: list[Any]) -> str:
+            box.clear()
+            return "consuming_stage"
+
     def activate(executable: Executable | None) -> None:
         runtime = types.SimpleNamespace(is_tracing=lambda: False, compile_stage=lambda _fn, _args: executable)
         monkeypatch.setattr(_runtime, "_stage_backend", lambda: None if executable is None else runtime)
 
     def outputs() -> list[Any]:
-        jits = (hpf_jax.jit(jnp.tanh), hpf_jax.jit(materialize_jax=False)(jnp.tanh))
+        jits = (
+            hpf_jax.jit(jnp.tanh),
+            hpf_jax.jit(materialize_jax=False)(jnp.tanh),
+            hpf_jax.filter_jit(jnp.tanh),
+            hpf_jax.filter_jit(materialize_jax=False)(jnp.tanh),
+        )
         return [f(x) for f in jits for _ in range(2)]  # the second call of each reuses its compiled stage
 
     activate(DeviceExecutable())
-    assert outputs() == ["jax", "jax", "stage", "stage"]
+    assert outputs() == ["jax", "jax", "stage", "stage", "jax", "jax", "stage", "stage"]
+    assert hpf_jax.jit(jnp.tanh, materialize_jax=False).call_consuming([x]) == "stage"
+    assert hpf_jax.filter_jit(jnp.tanh, materialize_jax=False).call_consuming([x]) == "stage"
+    activate(ConsumingDeviceExecutable())
+    assert hpf_jax.jit(jnp.tanh, materialize_jax=False).call_consuming([x]) == "consuming_stage"
+    assert hpf_jax.filter_jit(jnp.tanh, materialize_jax=False).call_consuming([x]) == "consuming_stage"
     activate(Executable())  # a runtime without the hook keeps working
-    assert outputs() == ["jax"] * 4
+    assert outputs() == ["jax"] * 8
     activate(None)  # XLA
     for out in outputs():
         assert isinstance(out, jax.Array)
@@ -3515,7 +3534,7 @@ def test_promoted_folding_ops_and_plan_pair_block(monkeypatch: pytest.MonkeyPatc
         assert hpf_jax.supports_biased_attention(jnp.bfloat16, 32) is False
 
 
-@requires_mlx_metal
+@requires_stage_backend
 @pytest.mark.parametrize(
     "fn",
     [
@@ -3534,6 +3553,86 @@ def test_out_of_range_indices_match_jax(fn) -> None:
     x, u = jax.random.normal(jax.random.key(0), (2, 4, 7, 3))
     i = jnp.array([0, 5, 7, 12, -1, -9, -20])
     np.testing.assert_allclose(hpf_jax.jit(fn)(x, i, u), jax.jit(fn)(x, i, u), rtol=1e-6)
+
+
+@requires_stage_backend
+def test_round_away_gather_fill_scatter_clip_and_bitwise_reduces_parity() -> None:
+    # 1. lax.round honors AWAY_FROM_ZERO and TO_NEAREST_EVEN across f32/f16/bf16 (incl. -0.0, nan, inf).
+    raw_vals = [
+        -3.5, -2.5, -1.5, -0.5, -0.49999997, -0.1, -0.0, 0.0, 0.1, 0.49999997, 0.5, 1.5, 2.5, 3.5,
+        np.nan, np.inf, -np.inf,
+    ]  # fmt: skip
+    for dt in (jnp.float32, jnp.float16, jnp.bfloat16):
+        xs = jnp.array(raw_vals, dtype=dt)
+        for rm in (jax.lax.RoundingMethod.AWAY_FROM_ZERO, jax.lax.RoundingMethod.TO_NEAREST_EVEN):
+            fn_r = lambda a, r=rm: jax.lax.round(a, r)  # noqa: E731
+            got = hpf_jax.jit(fn_r)(xs)
+            ref = jax.jit(fn_r)(xs)
+            assert got.dtype == dt
+            g_np, r_np = np.asarray(got, np.float32), np.asarray(ref, np.float32)
+            np.testing.assert_array_equal(g_np, r_np)
+            finite = ~np.isnan(r_np)
+            np.testing.assert_array_equal(np.signbit(g_np[finite]), np.signbit(r_np[finite]))
+
+    # 2. Bitwise reduce_and / reduce_or / reduce_xor across bool, signed/unsigned ints, and empty axes.
+    for red_fn in (jax.lax.reduce_and, jax.lax.reduce_or, jax.lax.reduce_xor):
+        for dt in (jnp.bool_, jnp.int32, jnp.uint8, jnp.int8):
+            if dt == jnp.bool_:
+                arr = jnp.array([[True, False, True], [True, True, True], [False, False, False]])
+            else:
+                arr = jnp.array([[3, 6, 5], [7, 7, 3], [0, 0, 0]], dtype=dt)
+            fn_red = lambda x, f=red_fn: (f(x, (1,)), f(x[:, :0], (1,)))  # noqa: E731
+            g1, g0 = hpf_jax.jit(fn_red)(arr)
+            r1, r0 = jax.jit(fn_red)(arr)
+            assert g1.dtype == arr.dtype and g0.dtype == arr.dtype
+            np.testing.assert_array_equal(np.asarray(g1), np.asarray(r1))
+            np.testing.assert_array_equal(np.asarray(g0), np.asarray(r0))
+
+    # 3. 2-arg gather(mode=FILL_OR_DROP) across dtypes, custom fill_value, 2D indices, and empty slice.
+    dnums_1d = jax.lax.GatherDimensionNumbers(offset_dims=(1,), collapsed_slice_dims=(0,), start_index_map=(0,))
+    idx_1d = jnp.array([[-5], [-1], [0], [2], [3], [99]], dtype=jnp.int32)
+    for dt in (jnp.float32, jnp.bfloat16, jnp.int32, jnp.uint32, jnp.bool_):
+        x = (jnp.arange(6).reshape(3, 2) % 2 == 0) if dt == jnp.bool_ else jnp.arange(1, 7, dtype=dt).reshape(3, 2)
+        g_fn = lambda a, i: jax.lax.gather(a, i, dnums_1d, (1, 2), mode=jax.lax.GatherScatterMode.FILL_OR_DROP)  # noqa: E731
+        got = hpf_jax.jit(g_fn)(x, idx_1d)
+        ref = jax.jit(g_fn)(x, idx_1d)
+        assert got.dtype == dt
+        np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(ref, np.float32))
+
+    x2 = jnp.arange(12, dtype=jnp.float32).reshape(3, 4)
+    dnums_2d = jax.lax.GatherDimensionNumbers(offset_dims=(), collapsed_slice_dims=(0, 1), start_index_map=(0, 1))
+    idx_2d = jnp.array([[-1, 0], [1, 2], [2, 4], [3, 1]], dtype=jnp.int32)
+    fn_2d = lambda a, i: jax.lax.gather(  # noqa: E731
+        a, i, dnums_2d, (1, 1), mode=jax.lax.GatherScatterMode.FILL_OR_DROP, fill_value=-9.0
+    )
+    np.testing.assert_array_equal(np.asarray(hpf_jax.jit(fn_2d)(x2, idx_2d)), np.asarray(jax.jit(fn_2d)(x2, idx_2d)))
+
+    dnums_emp = jax.lax.GatherDimensionNumbers(offset_dims=(1, 2), collapsed_slice_dims=(), start_index_map=(0,))
+    fn_emp = lambda a, i: jax.lax.gather(  # noqa: E731
+        a[:0], i, dnums_emp, (0, 4), mode=jax.lax.GatherScatterMode.FILL_OR_DROP, fill_value=-3.0
+    )
+    assert hpf_jax.jit(fn_emp)(x2, idx_1d).shape == (6, 0, 4)
+
+    # 4. scatter(mode="clip") parity (unique clipped indices for set, duplicate OOB indices for add).
+    xa, ua = jax.random.normal(jax.random.key(1), (2, 4, 7, 3))
+    i_uniq = jnp.array([-9, 2, 12], dtype=jnp.int32)
+    np.testing.assert_allclose(
+        np.asarray(hpf_jax.jit(lambda a, i, u: a.at[:, i].set(u, mode="clip"))(xa, i_uniq, ua[:, :3, :])),
+        np.asarray(jax.jit(lambda a, i, u: a.at[:, i].set(u, mode="clip"))(xa, i_uniq, ua[:, :3, :])),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    i_dup = jnp.array([0, 5, 7, 12, -1, -9, -20], dtype=jnp.int32)
+    for fn_s in (
+        lambda a, i, u: a.at[:, i].add(u, mode="clip"),
+        lambda a, i, u: a.at[i, i].add(u[0], mode="clip"),
+    ):
+        np.testing.assert_allclose(
+            np.asarray(hpf_jax.jit(fn_s)(xa, i_dup, ua)),
+            np.asarray(jax.jit(fn_s)(xa, i_dup, ua)),
+            rtol=1e-5,
+            atol=1e-5,
+        )
 
 
 @requires_mlx_metal

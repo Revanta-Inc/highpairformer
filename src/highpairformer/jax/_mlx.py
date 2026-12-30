@@ -1889,7 +1889,6 @@ if mx is not None:
         "erf_inv": mx.erfinv,
         "floor": mx.floor,
         "ceil": mx.ceil,
-        "round": mx.round,
         "sign": mx.sign,
         "is_finite": mx.isfinite,
     }
@@ -2955,6 +2954,21 @@ def _eval_eqn(
 
     if name == "cbrt":
         return [mx.sign(vals[0]) * mx.power(mx.abs(vals[0]), mx.array(1.0 / 3.0, dtype=vals[0].dtype))]
+    if name == "round":
+        rm = p.get("rounding_method", 0)
+        if getattr(rm, "value", rm) != 0:
+            return [mx.round(vals[0])]
+        x = vals[0]
+        a = mx.abs(x)
+        f = mx.floor(a)
+        mag = mx.where(
+            mx.subtract(a, f) >= mx.array(0.5, dtype=x.dtype),
+            mx.add(f, mx.array(1.0, dtype=x.dtype)),
+            f,
+        )
+        zero = mx.array(0.0, dtype=x.dtype)
+        is_neg = (x < zero) | ((x == zero) & (mx.reciprocal(x) < zero))
+        return [mx.where(is_neg, -mag, mag)]
     if name in ("bessel_i0e", "bessel_i1e"):
         return [_scaled_bessel_i(vals[0], 0 if name == "bessel_i0e" else 1)]
     if name == "erfc":
