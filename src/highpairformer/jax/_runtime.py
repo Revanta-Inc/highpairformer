@@ -549,7 +549,7 @@ def _run_cached(
         runner = compile_fn(call_flat)
         cache[key] = (static, runner)
     if consuming:
-        consume = getattr(runner, "call_consuming", None)
+        consume = getattr(runner, "call_consuming" if materialize_jax else "call_consuming_stage_arrays", None)
         if consume is not None:
             return consume(dyn_box)
     dyn = dyn_box[0]
@@ -577,8 +577,16 @@ def _lower_partitioned(
     return xla_jit(call_flat).lower(dyn_abs)
 
 
-def filter_jit(fn: Callable[..., Any] | None = None, *, compiler_options: Any = None) -> Any:
-    """Equinox-compatible JIT that runs on the active GPU backend when available."""
+def filter_jit(
+    fn: Callable[..., Any] | None = None,
+    *,
+    compiler_options: Any = None,
+    materialize_jax: bool = True,
+) -> Any:
+    """Equinox-compatible JIT that runs on the active GPU backend when available.
+
+    Supports ``materialize_jax=False`` with the same stage-array semantics as :func:`jit`.
+    """
     import equinox as eqx
 
     def is_dynamic(leaf: Any) -> bool:
@@ -628,6 +636,7 @@ def filter_jit(fn: Callable[..., Any] | None = None, *, compiler_options: Any = 
                 dyn_box,
                 static,
                 consuming=consuming,
+                materialize_jax=materialize_jax,
             )
 
         @functools.wraps(target)
