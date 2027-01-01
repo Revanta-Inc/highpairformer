@@ -48,6 +48,50 @@ _DTYPE_TO_MSL: dict[torch.dtype, str] = {
     torch.bfloat16: "bfloat",
 }
 
+_ATTR_TID = "uint thread_index_in_threadgroup [[thread_index_in_threadgroup]]"
+_ATTR_SIMD = "uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]"
+_ATTR_LANE = "uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]"
+_ATTR_TGID = "uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]"
+_ATTR_NTG = "uint3 threadgroups_per_grid [[threadgroups_per_grid]]"
+_ATTR_TPOS = "uint3 thread_position_in_grid [[thread_position_in_grid]]"
+_ATTR_LTID = "uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]]"
+
+_ATTN_ATTRS = (_ATTR_LANE, _ATTR_SIMD, _ATTR_TID, _ATTR_TGID)
+_GEMM_ATTRS = (_ATTR_TID, _ATTR_SIMD, _ATTR_TGID)
+_GEMM_LANE_ATTRS = (_ATTR_TID, _ATTR_SIMD, _ATTR_LANE, _ATTR_TGID)
+
+_ATTN_5D_DIMS = (
+    "constant uint& B",
+    "constant uint& N",
+    "constant uint& Q2",
+    "constant uint& Q3",
+    "constant uint& K2",
+    "constant uint& K3",
+    "constant uint& W",
+)
+_ATTN_SHAPES = ("const uint q_shape[5] = {B, N, Q2, Q3, W};", "const uint k_shape[5] = {B, N, K2, K3, W};")
+_ATTN_BWD_COMMON_IN = (
+    "device const T* q",
+    "device const T* k",
+    "device const T* v",
+    "device const float* bias",
+    "device const float* lse",
+    "device const float* delta",
+    "device const T* dout",
+    "device const bool* keep",
+    "device const bool* any_mask",
+    "constant float& scale",
+)
+_ATTN_BWD_DQ_BUFS = (*_ATTN_BWD_COMMON_IN, "device T* dq", *_ATTN_5D_DIMS)
+_ATTN_BWD_DKDV_BUFS = (
+    *_ATTN_BWD_COMMON_IN,
+    "constant uint& groups",
+    "device T* dk",
+    "device T* dv",
+    "device float* db",
+    *_ATTN_5D_DIMS,
+)
+
 
 def available() -> bool:
     """Return True when PyTorch MPS and ``torch.mps.compile_shader`` are available."""
@@ -59,6 +103,41 @@ def _msl_bool(flag: bool) -> str:
 
 
 @cache
+def _compile_msl(
+    name: str,
+    body: str,
+    bufs: tuple[str, ...],
+    attrs: tuple[str, ...],
+    decls: tuple[str, ...],
+    *,
+    simd: bool = False,
+    header: str = "",
+    preamble: str = "",
+) -> Any:
+    inc = "#include <metal_simdgroup_matrix>\n" if simd else ""
+    params = ",\n".join(
+        [*(f"    {b} [[buffer({i})]]" for i, b in enumerate(bufs)), *(f"    {a}" for a in attrs)]
+    )
+    body_decls = "\n".join(f"    {d}" for d in decls)
+    src = (
+        f"\n{header}#include <metal_stdlib>\n{inc}using namespace metal;\n{preamble}\n"
+        f"kernel void {name}(\n{params}\n) {{\n{body_decls}\n{body}\n}}\n"
+    )
+    return getattr(torch.mps.compile_shader(src), name)
+
+
+def _attn_bwd_decls(
+    sequence_major: bool, has_mask: bool, additive_mask: bool, *extra: str
+) -> tuple[str, ...]:
+    return (
+        f"constexpr bool SequenceMajor = {_msl_bool(sequence_major)};",
+        f"constexpr bool HasMask = {_msl_bool(has_mask)};",
+        f"constexpr bool AdditiveMask = {_msl_bool(additive_mask)};",
+        *extra,
+        *_ATTN_SHAPES,
+    )
+
+
 def _compile_attention(
     dtype_name: str,
     dp: int,
@@ -69,55 +148,54 @@ def _compile_attention(
     stats: bool,
     register_q: bool,
 ) -> Any:
-    header = "#define HPF_OUTPUT_ONLY 1\n" if not stats else ""
-    extra_outputs = (
-        "    device float* lse [[buffer(7)]],\n    device float* amax [[buffer(8)]],\n"
-        if stats
-        else ""
+    bufs = (
+        "device const T* q",
+        "device const T* k",
+        "device const T* v",
+        "device const float* bias",
+        "device const bool* keep",
+        "constant float& scale",
+        "device T* out",
+        *(("device float* lse", "device float* amax") if stats else ()),
+        *_ATTN_5D_DIMS,
     )
-    buf_idx = 9 if stats else 7
-    src = f"""
-{header}#include <metal_stdlib>
-#include <metal_simdgroup_matrix>
-using namespace metal;
-
-using T = {dtype_name};
-
-kernel void hpf_attention(
-    device const T* q [[buffer(0)]],
-    device const T* k [[buffer(1)]],
-    device const T* v [[buffer(2)]],
-    device const float* bias [[buffer(3)]],
-    device const bool* keep [[buffer(4)]],
-    constant float& scale [[buffer(5)]],
-    device T* out [[buffer(6)]],
-{extra_outputs}    constant uint& B [[buffer({buf_idx})]],
-    constant uint& N [[buffer({buf_idx + 1})]],
-    constant uint& Q2 [[buffer({buf_idx + 2})]],
-    constant uint& Q3 [[buffer({buf_idx + 3})]],
-    constant uint& K2 [[buffer({buf_idx + 4})]],
-    constant uint& K3 [[buffer({buf_idx + 5})]],
-    constant uint& W [[buffer({buf_idx + 6})]],
-    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
-    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
-    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
-    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]
-) {{
-    constexpr uint DP = {dp};
-    constexpr uint BQ = {bq};
-    constexpr uint BK = {bk};
-    constexpr bool SequenceMajor = {_msl_bool(sequence_major)};
-    constexpr bool HasMask = {_msl_bool(has_mask)};
-    constexpr bool RegisterQ = {_msl_bool(register_q)};
-    const uint q_shape[5] = {{B, N, Q2, Q3, W}};
-    const uint k_shape[5] = {{B, N, K2, K3, W}};
-{ATTENTION}
-}}
-"""
-    return torch.mps.compile_shader(src).hpf_attention
+    decls = (
+        f"constexpr uint DP = {dp};",
+        f"constexpr uint BQ = {bq};",
+        f"constexpr uint BK = {bk};",
+        f"constexpr bool SequenceMajor = {_msl_bool(sequence_major)};",
+        f"constexpr bool HasMask = {_msl_bool(has_mask)};",
+        f"constexpr bool RegisterQ = {_msl_bool(register_q)};",
+        *_ATTN_SHAPES,
+    )
+    return _compile_msl(
+        "hpf_attention",
+        ATTENTION,
+        bufs,
+        _ATTN_ATTRS,
+        decls,
+        simd=True,
+        header="#define HPF_OUTPUT_ONLY 1\n" if not stats else "",
+        preamble=f"\nusing T = {dtype_name};\n",
+    )
 
 
-@cache
+def _compile_attn_bwd(
+    name: str,
+    body: str,
+    bufs: tuple[str, ...],
+    dtype_name: str,
+    sequence_major: bool,
+    has_mask: bool,
+    additive_mask: bool,
+    *,
+    prefix_decls: tuple[str, ...] = (),
+    suffix_decl: str,
+) -> Any:
+    decls = (*prefix_decls, *_attn_bwd_decls(sequence_major, has_mask, additive_mask, suffix_decl))
+    return _compile_msl(name, body, bufs, _ATTN_ATTRS, decls, simd=True, preamble=f"\nusing T = {dtype_name};\n")
+
+
 def _compile_attention_bwd_dq(
     dtype_name: str,
     dp: int,
@@ -128,53 +206,19 @@ def _compile_attention_bwd_dq(
     additive_mask: bool,
     register_q: bool,
 ) -> Any:
-    src = f"""
-#include <metal_stdlib>
-#include <metal_simdgroup_matrix>
-using namespace metal;
-
-using T = {dtype_name};
-
-kernel void hpf_attention_bwd_dq(
-    device const T* q [[buffer(0)]],
-    device const T* k [[buffer(1)]],
-    device const T* v [[buffer(2)]],
-    device const float* bias [[buffer(3)]],
-    device const float* lse [[buffer(4)]],
-    device const float* delta [[buffer(5)]],
-    device const T* dout [[buffer(6)]],
-    device const bool* keep [[buffer(7)]],
-    device const bool* any_mask [[buffer(8)]],
-    constant float& scale [[buffer(9)]],
-    device T* dq [[buffer(10)]],
-    constant uint& B [[buffer(11)]],
-    constant uint& N [[buffer(12)]],
-    constant uint& Q2 [[buffer(13)]],
-    constant uint& Q3 [[buffer(14)]],
-    constant uint& K2 [[buffer(15)]],
-    constant uint& K3 [[buffer(16)]],
-    constant uint& W [[buffer(17)]],
-    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
-    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
-    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
-    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]
-) {{
-    constexpr uint DP = {dp};
-    constexpr uint BQ = {bq};
-    constexpr uint BK = {bk};
-    constexpr bool SequenceMajor = {_msl_bool(sequence_major)};
-    constexpr bool HasMask = {_msl_bool(has_mask)};
-    constexpr bool AdditiveMask = {_msl_bool(additive_mask)};
-    constexpr bool RegisterQ = {_msl_bool(register_q)};
-    const uint q_shape[5] = {{B, N, Q2, Q3, W}};
-    const uint k_shape[5] = {{B, N, K2, K3, W}};
-{ATTENTION_BWD_DQ}
-}}
-"""
-    return torch.mps.compile_shader(src).hpf_attention_bwd_dq
+    return _compile_attn_bwd(
+        "hpf_attention_bwd_dq",
+        ATTENTION_BWD_DQ,
+        _ATTN_BWD_DQ_BUFS,
+        dtype_name,
+        sequence_major,
+        has_mask,
+        additive_mask,
+        prefix_decls=(f"constexpr uint DP = {dp};", f"constexpr uint BQ = {bq};", f"constexpr uint BK = {bk};"),
+        suffix_decl=f"constexpr bool RegisterQ = {_msl_bool(register_q)};",
+    )
 
 
-@cache
 def _compile_attention_bwd_dkdv(
     dtype_name: str,
     dp: int,
@@ -185,645 +229,332 @@ def _compile_attention_bwd_dkdv(
     additive_mask: bool,
     register_kv: bool,
 ) -> Any:
-    src = f"""
-#include <metal_stdlib>
-#include <metal_simdgroup_matrix>
-using namespace metal;
-
-using T = {dtype_name};
-
-kernel void hpf_attention_bwd_dkdv(
-    device const T* q [[buffer(0)]],
-    device const T* k [[buffer(1)]],
-    device const T* v [[buffer(2)]],
-    device const float* bias [[buffer(3)]],
-    device const float* lse [[buffer(4)]],
-    device const float* delta [[buffer(5)]],
-    device const T* dout [[buffer(6)]],
-    device const bool* keep [[buffer(7)]],
-    device const bool* any_mask [[buffer(8)]],
-    constant float& scale [[buffer(9)]],
-    constant uint& groups [[buffer(10)]],
-    device T* dk [[buffer(11)]],
-    device T* dv [[buffer(12)]],
-    device float* db [[buffer(13)]],
-    constant uint& B [[buffer(14)]],
-    constant uint& N [[buffer(15)]],
-    constant uint& Q2 [[buffer(16)]],
-    constant uint& Q3 [[buffer(17)]],
-    constant uint& K2 [[buffer(18)]],
-    constant uint& K3 [[buffer(19)]],
-    constant uint& W [[buffer(20)]],
-    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
-    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
-    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
-    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]
-) {{
-    constexpr uint DP = {dp};
-    constexpr uint BQ = {bq};
-    constexpr uint BK = {bk};
-    constexpr bool SequenceMajor = {_msl_bool(sequence_major)};
-    constexpr bool HasMask = {_msl_bool(has_mask)};
-    constexpr bool AdditiveMask = {_msl_bool(additive_mask)};
-    constexpr bool RegisterKV = {_msl_bool(register_kv)};
-    const uint q_shape[5] = {{B, N, Q2, Q3, W}};
-    const uint k_shape[5] = {{B, N, K2, K3, W}};
-{ATTENTION_BWD_DKDV}
-}}
-"""
-    return torch.mps.compile_shader(src).hpf_attention_bwd_dkdv
+    return _compile_attn_bwd(
+        "hpf_attention_bwd_dkdv",
+        ATTENTION_BWD_DKDV,
+        _ATTN_BWD_DKDV_BUFS,
+        dtype_name,
+        sequence_major,
+        has_mask,
+        additive_mask,
+        prefix_decls=(f"constexpr uint DP = {dp};", f"constexpr uint BQ = {bq};", f"constexpr uint BK = {bk};"),
+        suffix_decl=f"constexpr bool RegisterKV = {_msl_bool(register_kv)};",
+    )
 
 
-@cache
 def _compile_attention_bwd_delta(dtype_name: str, sequence_major: bool, d32: bool) -> Any:
-    src = f"""
-#include <metal_stdlib>
-using namespace metal;
-
-using T = {dtype_name};
-
-kernel void hpf_attention_bwd_delta(
-    device const T* out [[buffer(0)]],
-    device const T* dout [[buffer(1)]],
-    device float* delta [[buffer(2)]],
-    constant uint& B [[buffer(3)]],
-    constant uint& N [[buffer(4)]],
-    constant uint& Q2 [[buffer(5)]],
-    constant uint& Q3 [[buffer(6)]],
-    constant uint& W [[buffer(7)]],
-    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
-    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
-    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]
-) {{
-    constexpr bool SequenceMajor = {_msl_bool(sequence_major)};
-    constexpr bool D32 = {_msl_bool(d32)};
-    const uint out_shape[5] = {{B, N, Q2, Q3, W}};
-{ATTENTION_BWD_DELTA}
-}}
-"""
-    return torch.mps.compile_shader(src).hpf_attention_bwd_delta
+    bufs = ("device const T* out", "device const T* dout", "device float* delta", *_ATTN_5D_DIMS[:4], _ATTN_5D_DIMS[-1])
+    decls = (
+        f"constexpr bool SequenceMajor = {_msl_bool(sequence_major)};",
+        f"constexpr bool D32 = {_msl_bool(d32)};",
+        "const uint out_shape[5] = {B, N, Q2, Q3, W};",
+    )
+    return _compile_msl(
+        "hpf_attention_bwd_delta",
+        ATTENTION_BWD_DELTA,
+        bufs,
+        (_ATTR_SIMD, _ATTR_LANE, _ATTR_TGID),
+        decls,
+        preamble=f"\nusing T = {dtype_name};\n",
+    )
 
 
-@cache
 def _compile_attention_bwd_dq_d32(
-    dtype_name: str,
-    sequence_major: bool,
-    has_mask: bool,
-    additive_mask: bool,
-    full_tiles: bool,
+    dtype_name: str, sequence_major: bool, has_mask: bool, additive_mask: bool, full_tiles: bool
 ) -> Any:
-    src = f"""
-#include <metal_stdlib>
-#include <metal_simdgroup_matrix>
-using namespace metal;
-
-using T = {dtype_name};
-
-kernel void hpf_attention_bwd_dq_d32(
-    device const T* q [[buffer(0)]],
-    device const T* k [[buffer(1)]],
-    device const T* v [[buffer(2)]],
-    device const float* bias [[buffer(3)]],
-    device const float* lse [[buffer(4)]],
-    device const float* delta [[buffer(5)]],
-    device const T* dout [[buffer(6)]],
-    device const bool* keep [[buffer(7)]],
-    device const bool* any_mask [[buffer(8)]],
-    constant float& scale [[buffer(9)]],
-    device T* dq [[buffer(10)]],
-    constant uint& B [[buffer(11)]],
-    constant uint& N [[buffer(12)]],
-    constant uint& Q2 [[buffer(13)]],
-    constant uint& Q3 [[buffer(14)]],
-    constant uint& K2 [[buffer(15)]],
-    constant uint& K3 [[buffer(16)]],
-    constant uint& W [[buffer(17)]],
-    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
-    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
-    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
-    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]
-) {{
-    constexpr bool SequenceMajor = {_msl_bool(sequence_major)};
-    constexpr bool HasMask = {_msl_bool(has_mask)};
-    constexpr bool AdditiveMask = {_msl_bool(additive_mask)};
-    constexpr bool FullTiles = {_msl_bool(full_tiles)};
-    const uint q_shape[5] = {{B, N, Q2, Q3, W}};
-    const uint k_shape[5] = {{B, N, K2, K3, W}};
-{ATTENTION_BWD_DQ_D32}
-}}
-"""
-    return torch.mps.compile_shader(src).hpf_attention_bwd_dq_d32
+    return _compile_attn_bwd(
+        "hpf_attention_bwd_dq_d32",
+        ATTENTION_BWD_DQ_D32,
+        _ATTN_BWD_DQ_BUFS,
+        dtype_name,
+        sequence_major,
+        has_mask,
+        additive_mask,
+        suffix_decl=f"constexpr bool FullTiles = {_msl_bool(full_tiles)};",
+    )
 
 
-@cache
 def _compile_attention_bwd_dq_d64(
-    dtype_name: str,
-    sequence_major: bool,
-    has_mask: bool,
-    additive_mask: bool,
-    full_tiles: bool,
+    dtype_name: str, sequence_major: bool, has_mask: bool, additive_mask: bool, full_tiles: bool
 ) -> Any:
-    src = f"""
-#include <metal_stdlib>
-#include <metal_simdgroup_matrix>
-using namespace metal;
-
-using T = {dtype_name};
-
-kernel void hpf_attention_bwd_dq_d64(
-    device const T* q [[buffer(0)]],
-    device const T* k [[buffer(1)]],
-    device const T* v [[buffer(2)]],
-    device const float* bias [[buffer(3)]],
-    device const float* lse [[buffer(4)]],
-    device const float* delta [[buffer(5)]],
-    device const T* dout [[buffer(6)]],
-    device const bool* keep [[buffer(7)]],
-    device const bool* any_mask [[buffer(8)]],
-    constant float& scale [[buffer(9)]],
-    device T* dq [[buffer(10)]],
-    constant uint& B [[buffer(11)]],
-    constant uint& N [[buffer(12)]],
-    constant uint& Q2 [[buffer(13)]],
-    constant uint& Q3 [[buffer(14)]],
-    constant uint& K2 [[buffer(15)]],
-    constant uint& K3 [[buffer(16)]],
-    constant uint& W [[buffer(17)]],
-    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
-    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
-    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
-    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]
-) {{
-    constexpr bool SequenceMajor = {_msl_bool(sequence_major)};
-    constexpr bool HasMask = {_msl_bool(has_mask)};
-    constexpr bool AdditiveMask = {_msl_bool(additive_mask)};
-    constexpr bool FullTiles = {_msl_bool(full_tiles)};
-    const uint q_shape[5] = {{B, N, Q2, Q3, W}};
-    const uint k_shape[5] = {{B, N, K2, K3, W}};
-{ATTENTION_BWD_DQ_D64}
-}}
-"""
-    return torch.mps.compile_shader(src).hpf_attention_bwd_dq_d64
+    return _compile_attn_bwd(
+        "hpf_attention_bwd_dq_d64",
+        ATTENTION_BWD_DQ_D64,
+        _ATTN_BWD_DQ_BUFS,
+        dtype_name,
+        sequence_major,
+        has_mask,
+        additive_mask,
+        suffix_decl=f"constexpr bool FullTiles = {_msl_bool(full_tiles)};",
+    )
 
 
-@cache
 def _compile_attention_bwd_dkdv_d32(
-    dtype_name: str,
-    bq: int,
-    sequence_major: bool,
-    has_mask: bool,
-    additive_mask: bool,
-    full_tiles: bool,
+    dtype_name: str, bq: int, sequence_major: bool, has_mask: bool, additive_mask: bool, full_tiles: bool
 ) -> Any:
-    src = f"""
-#include <metal_stdlib>
-#include <metal_simdgroup_matrix>
-using namespace metal;
-
-using T = {dtype_name};
-
-kernel void hpf_attention_bwd_dkdv_d32(
-    device const T* q [[buffer(0)]],
-    device const T* k [[buffer(1)]],
-    device const T* v [[buffer(2)]],
-    device const float* bias [[buffer(3)]],
-    device const float* lse [[buffer(4)]],
-    device const float* delta [[buffer(5)]],
-    device const T* dout [[buffer(6)]],
-    device const bool* keep [[buffer(7)]],
-    device const bool* any_mask [[buffer(8)]],
-    constant float& scale [[buffer(9)]],
-    constant uint& groups [[buffer(10)]],
-    device T* dk [[buffer(11)]],
-    device T* dv [[buffer(12)]],
-    device float* db [[buffer(13)]],
-    constant uint& B [[buffer(14)]],
-    constant uint& N [[buffer(15)]],
-    constant uint& Q2 [[buffer(16)]],
-    constant uint& Q3 [[buffer(17)]],
-    constant uint& K2 [[buffer(18)]],
-    constant uint& K3 [[buffer(19)]],
-    constant uint& W [[buffer(20)]],
-    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
-    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
-    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
-    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]
-) {{
-    constexpr uint BQ = {bq};
-    constexpr bool SequenceMajor = {_msl_bool(sequence_major)};
-    constexpr bool HasMask = {_msl_bool(has_mask)};
-    constexpr bool AdditiveMask = {_msl_bool(additive_mask)};
-    constexpr bool FullTiles = {_msl_bool(full_tiles)};
-    const uint q_shape[5] = {{B, N, Q2, Q3, W}};
-    const uint k_shape[5] = {{B, N, K2, K3, W}};
-{ATTENTION_BWD_DKDV_D32}
-}}
-"""
-    return torch.mps.compile_shader(src).hpf_attention_bwd_dkdv_d32
+    return _compile_attn_bwd(
+        "hpf_attention_bwd_dkdv_d32",
+        ATTENTION_BWD_DKDV_D32,
+        _ATTN_BWD_DKDV_BUFS,
+        dtype_name,
+        sequence_major,
+        has_mask,
+        additive_mask,
+        prefix_decls=(f"constexpr uint BQ = {bq};",),
+        suffix_decl=f"constexpr bool FullTiles = {_msl_bool(full_tiles)};",
+    )
 
 
-@cache
 def _compile_attention_bwd_dkdv_d64(
-    dtype_name: str,
-    sequence_major: bool,
-    has_mask: bool,
-    additive_mask: bool,
-    full_tiles: bool,
+    dtype_name: str, sequence_major: bool, has_mask: bool, additive_mask: bool, full_tiles: bool
 ) -> Any:
-    src = f"""
-#include <metal_stdlib>
-#include <metal_simdgroup_matrix>
-using namespace metal;
-
-using T = {dtype_name};
-
-kernel void hpf_attention_bwd_dkdv_d64(
-    device const T* q [[buffer(0)]],
-    device const T* k [[buffer(1)]],
-    device const T* v [[buffer(2)]],
-    device const float* bias [[buffer(3)]],
-    device const float* lse [[buffer(4)]],
-    device const float* delta [[buffer(5)]],
-    device const T* dout [[buffer(6)]],
-    device const bool* keep [[buffer(7)]],
-    device const bool* any_mask [[buffer(8)]],
-    constant float& scale [[buffer(9)]],
-    constant uint& groups [[buffer(10)]],
-    device T* dk [[buffer(11)]],
-    device T* dv [[buffer(12)]],
-    device float* db [[buffer(13)]],
-    constant uint& B [[buffer(14)]],
-    constant uint& N [[buffer(15)]],
-    constant uint& Q2 [[buffer(16)]],
-    constant uint& Q3 [[buffer(17)]],
-    constant uint& K2 [[buffer(18)]],
-    constant uint& K3 [[buffer(19)]],
-    constant uint& W [[buffer(20)]],
-    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
-    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
-    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
-    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]
-) {{
-    constexpr bool SequenceMajor = {_msl_bool(sequence_major)};
-    constexpr bool HasMask = {_msl_bool(has_mask)};
-    constexpr bool AdditiveMask = {_msl_bool(additive_mask)};
-    constexpr bool FullTiles = {_msl_bool(full_tiles)};
-    const uint q_shape[5] = {{B, N, Q2, Q3, W}};
-    const uint k_shape[5] = {{B, N, K2, K3, W}};
-{ATTENTION_BWD_DKDV_D64}
-}}
-"""
-    return torch.mps.compile_shader(src).hpf_attention_bwd_dkdv_d64
+    return _compile_attn_bwd(
+        "hpf_attention_bwd_dkdv_d64",
+        ATTENTION_BWD_DKDV_D64,
+        _ATTN_BWD_DKDV_BUFS,
+        dtype_name,
+        sequence_major,
+        has_mask,
+        additive_mask,
+        suffix_decl=f"constexpr bool FullTiles = {_msl_bool(full_tiles)};",
+    )
 
 
-@cache
 def _compile_ln_half(in_dtype_name: str, c: int, has_update: bool, *, stats: bool = False) -> Any:
-    stats_def = "#define HPF_LN_STATS 1\n" if stats else ""
-    stats_bufs = (
-        "    device float* mean_out [[buffer(5)]],\n    device float* rstd_out [[buffer(6)]],\n" if stats else ""
+    bufs = (
+        f"device const {in_dtype_name}* x",
+        f"device const {in_dtype_name}* update",
+        "device const float* nw",
+        "device const float* nb",
+        "device half* out",
+        *(("device float* mean_out", "device float* rstd_out") if stats else ()),
+        "constant uint& M_dim",
+        "constant float& eps_val",
     )
-    m_buf, eps_buf = (7, 8) if stats else (5, 6)
-    src = f"""
-#include <metal_stdlib>
-using namespace metal;
-{stats_def}
-kernel void hpf_ln_half(
-    device const {in_dtype_name}* x [[buffer(0)]],
-    device const {in_dtype_name}* update [[buffer(1)]],
-    device const float* nw [[buffer(2)]],
-    device const float* nb [[buffer(3)]],
-    device half* out [[buffer(4)]],
-{stats_bufs}    constant uint& M_dim [[buffer({m_buf})]],
-    constant float& eps_val [[buffer({eps_buf})]],
-    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
-    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
-    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]
-) {{
-    constexpr uint C = {c};
-    constexpr bool HasUpdate = {_msl_bool(has_update)};
-    using O = half;
-    const uint x_shape[2] = {{M_dim, C}};
-    const float eps[1] = {{eps_val}};
-{LN_HALF}
-}}
-"""
-    return torch.mps.compile_shader(src).hpf_ln_half
+    decls = (
+        f"constexpr uint C = {c};",
+        f"constexpr bool HasUpdate = {_msl_bool(has_update)};",
+        "using O = half;",
+        "const uint x_shape[2] = {M_dim, C};",
+        "const float eps[1] = {eps_val};",
+    )
+    return _compile_msl(
+        "hpf_ln_half",
+        LN_HALF,
+        bufs,
+        (_ATTR_SIMD, _ATTR_LANE, _ATTR_TGID),
+        decls,
+        preamble="#define HPF_LN_STATS 1\n" if stats else "",
+    )
 
 
-@cache
 def _compile_ln_bwd(stream_dtype_name: str, c: int, has_update: bool, has_residual: bool) -> Any:
-    src = f"""
-#include <metal_stdlib>
-using namespace metal;
-
-kernel void hpf_ln_bwd(
-    device const {stream_dtype_name}* x [[buffer(0)]],
-    device const {stream_dtype_name}* update [[buffer(1)]],
-    device const float* mean [[buffer(2)]],
-    device const float* rstd [[buffer(3)]],
-    device const float* nw [[buffer(4)]],
-    device const half* dxn [[buffer(5)]],
-    device const {stream_dtype_name}* dout [[buffer(6)]],
-    device {stream_dtype_name}* dx [[buffer(7)]],
-    device float* dnw_partial [[buffer(8)]],
-    device float* dnb_partial [[buffer(9)]],
-    constant uint& M_dim [[buffer(10)]],
-    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
-    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
-    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
-    uint3 threadgroups_per_grid [[threadgroups_per_grid]]
-) {{
-    constexpr uint C = {c};
-    constexpr bool HasUpdate = {_msl_bool(has_update)};
-    constexpr bool HasResidual = {_msl_bool(has_residual)};
-    using T = {stream_dtype_name};
-    const uint x_shape[2] = {{M_dim, C}};
-{LN_BWD}
-}}
-"""
-    return torch.mps.compile_shader(src).hpf_ln_bwd
-
-
-@cache
-def _compile_swiglu_gate_bwd(vec4: bool) -> Any:
-    src = f"""
-#include <metal_stdlib>
-using namespace metal;
-#define HPF_SAVE_G 1
-
-kernel void hpf_swiglu_gate_bwd(
-    device const half* ab [[buffer(0)]],
-    device const half* dg [[buffer(1)]],
-    device half* dab [[buffer(2)]],
-    device half* g_out [[buffer(3)]],
-    constant uint& M_dim [[buffer(4)]],
-    constant uint& H_dim [[buffer(5)]],
-    uint3 thread_position_in_grid [[thread_position_in_grid]]
-) {{
-    constexpr bool Vec4 = {_msl_bool(vec4)};
-    using T = half;
-    const uint dg_shape[2] = {{M_dim, H_dim}};
-{SWIGLU_GATE_BWD}
-}}
-"""
-    return torch.mps.compile_shader(src).hpf_swiglu_gate_bwd
-
-
-@cache
-def _compile_ln_chfirst_half(c: int, *, stats: bool = False) -> Any:
-    stats_def = "#define HPF_LN_STATS 1\n" if stats else ""
-    stats_bufs = (
-        "    device float* mean_out [[buffer(4)]],\n    device float* rstd_out [[buffer(5)]],\n" if stats else ""
+    bufs = (
+        f"device const {stream_dtype_name}* x",
+        f"device const {stream_dtype_name}* update",
+        "device const float* mean",
+        "device const float* rstd",
+        "device const float* nw",
+        "device const half* dxn",
+        f"device const {stream_dtype_name}* dout",
+        f"device {stream_dtype_name}* dx",
+        "device float* dnw_partial",
+        "device float* dnb_partial",
+        "constant uint& M_dim",
     )
-    m_buf, eps_buf = (6, 7) if stats else (4, 5)
-    src = f"""
-#include <metal_stdlib>
-using namespace metal;
-{stats_def}
-kernel void hpf_ln_chfirst_half(
-    device const float* x [[buffer(0)]],
-    device const float* nw [[buffer(1)]],
-    device const float* nb [[buffer(2)]],
-    device half* out [[buffer(3)]],
-{stats_bufs}    constant uint& M_dim [[buffer({m_buf})]],
-    constant float& eps_val [[buffer({eps_buf})]],
-    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
-    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]]
-) {{
-    constexpr uint C = {c};
-    using T = half;
-    const uint x_shape[2] = {{C, M_dim}};
-    const float eps[1] = {{eps_val}};
-{LN_CHFIRST_HALF}
-}}
-"""
-    return torch.mps.compile_shader(src).hpf_ln_chfirst_half
+    decls = (
+        f"constexpr uint C = {c};",
+        f"constexpr bool HasUpdate = {_msl_bool(has_update)};",
+        f"constexpr bool HasResidual = {_msl_bool(has_residual)};",
+        f"using T = {stream_dtype_name};",
+        "const uint x_shape[2] = {M_dim, C};",
+    )
+    return _compile_msl("hpf_ln_bwd", LN_BWD, bufs, (_ATTR_SIMD, _ATTR_LANE, _ATTR_TGID, _ATTR_NTG), decls)
 
 
-@cache
+def _compile_swiglu_gate_bwd(vec4: bool) -> Any:
+    bufs = (
+        "device const half* ab",
+        "device const half* dg",
+        "device half* dab",
+        "device half* g_out",
+        "constant uint& M_dim",
+        "constant uint& H_dim",
+    )
+    decls = (f"constexpr bool Vec4 = {_msl_bool(vec4)};", "using T = half;", "const uint dg_shape[2] = {M_dim, H_dim};")
+    return _compile_msl(
+        "hpf_swiglu_gate_bwd", SWIGLU_GATE_BWD, bufs, (_ATTR_TPOS,), decls, preamble="#define HPF_SAVE_G 1\n"
+    )
+
+
+def _compile_ln_chfirst_half(c: int, *, stats: bool = False) -> Any:
+    bufs = (
+        "device const float* x",
+        "device const float* nw",
+        "device const float* nb",
+        "device half* out",
+        *(("device float* mean_out", "device float* rstd_out") if stats else ()),
+        "constant uint& M_dim",
+        "constant float& eps_val",
+    )
+    decls = (
+        f"constexpr uint C = {c};",
+        "using T = half;",
+        "const uint x_shape[2] = {C, M_dim};",
+        "const float eps[1] = {eps_val};",
+    )
+    return _compile_msl(
+        "hpf_ln_chfirst_half",
+        LN_CHFIRST_HALF,
+        bufs,
+        (_ATTR_TGID, _ATTR_LTID),
+        decls,
+        preamble="#define HPF_LN_STATS 1\n" if stats else "",
+    )
+
+
 def _compile_ln_chfirst_bwd(c: int) -> Any:
-    src = f"""
-#include <metal_stdlib>
-using namespace metal;
-
-kernel void hpf_ln_chfirst_bwd(
-    device const float* x [[buffer(0)]],
-    device const float* mean [[buffer(1)]],
-    device const float* rstd [[buffer(2)]],
-    device const float* nw [[buffer(3)]],
-    device const half* dmn [[buffer(4)]],
-    device half* dx [[buffer(5)]],
-    device float* dnw_partial [[buffer(6)]],
-    device float* dnb_partial [[buffer(7)]],
-    constant uint& M_dim [[buffer(8)]],
-    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
-    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
-    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
-    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
-    uint3 threadgroups_per_grid [[threadgroups_per_grid]]
-) {{
-    constexpr uint C = {c};
-    using InT = float;
-    using T = half;
-    using OutT = half;
-    const uint x_shape[2] = {{C, M_dim}};
-{LN_CHFIRST_BWD}
-}}
-"""
-    return torch.mps.compile_shader(src).hpf_ln_chfirst_bwd
+    bufs = (
+        "device const float* x",
+        "device const float* mean",
+        "device const float* rstd",
+        "device const float* nw",
+        "device const half* dmn",
+        "device half* dx",
+        "device float* dnw_partial",
+        "device float* dnb_partial",
+        "constant uint& M_dim",
+    )
+    decls = (
+        f"constexpr uint C = {c};",
+        "using InT = float;",
+        "using T = half;",
+        "using OutT = half;",
+        "const uint x_shape[2] = {C, M_dim};",
+    )
+    return _compile_msl(
+        "hpf_ln_chfirst_bwd", LN_CHFIRST_BWD, bufs, (_ATTR_TID, _ATTR_SIMD, _ATTR_LANE, _ATTR_TGID, _ATTR_NTG), decls
+    )
 
 
-@cache
 def _compile_trimul_out_gate_bwd_from_out() -> Any:
-    src = f"""
-#include <metal_stdlib>
-using namespace metal;
-
-kernel void hpf_trimul_out_gate_bwd_from_out(
-    device const half* out_no_res [[buffer(0)]],
-    device const half* g_out [[buffer(1)]],
-    device const half* dout [[buffer(2)]],
-    device half* dp_out [[buffer(3)]],
-    device half* dg_out [[buffer(4)]],
-    constant uint& M_dim [[buffer(5)]],
-    constant uint& C_dim [[buffer(6)]],
-    uint3 thread_position_in_grid [[thread_position_in_grid]]
-) {{
-    using T = half;
-    const uint dout_shape[2] = {{M_dim, C_dim}};
-{TRIMUL_OUT_GATE_BWD_FROM_OUT}
-}}
-"""
-    return torch.mps.compile_shader(src).hpf_trimul_out_gate_bwd_from_out
+    bufs = (
+        "device const half* out_no_res",
+        "device const half* g_out",
+        "device const half* dout",
+        "device half* dp_out",
+        "device half* dg_out",
+        "constant uint& M_dim",
+        "constant uint& C_dim",
+    )
+    return _compile_msl(
+        "hpf_trimul_out_gate_bwd_from_out",
+        TRIMUL_OUT_GATE_BWD_FROM_OUT,
+        bufs,
+        (_ATTR_TPOS,),
+        ("using T = half;", "const uint dout_shape[2] = {M_dim, C_dim};"),
+    )
 
 
-@cache
 def _compile_trimul_in_gate_bwd_from_ab(has_mask: bool) -> Any:
-    src = f"""
-#include <metal_stdlib>
-using namespace metal;
-
-kernel void hpf_trimul_in_gate_bwd_from_ab(
-    device const half* da [[buffer(0)]],
-    device const half* db [[buffer(1)]],
-    device const half* packed [[buffer(2)]],
-    device const half* g_in [[buffer(3)]],
-    device const half* mask [[buffer(4)]],
-    device half* dpg_in [[buffer(5)]],
-    constant uint& M_dim [[buffer(6)]],
-    constant uint& C2_dim [[buffer(7)]],
-    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
-    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]
-) {{
-    constexpr bool HasMask = {_msl_bool(has_mask)};
-    using T = half;
-    const uint g_in_shape[2] = {{M_dim, C2_dim}};
-{TRIMUL_IN_GATE_BWD_FROM_AB}
-}}
-"""
-    return torch.mps.compile_shader(src).hpf_trimul_in_gate_bwd_from_ab
+    bufs = (
+        "device const half* da",
+        "device const half* db",
+        "device const half* packed",
+        "device const half* g_in",
+        "device const half* mask",
+        "device half* dpg_in",
+        "constant uint& M_dim",
+        "constant uint& C2_dim",
+    )
+    decls = (
+        f"constexpr bool HasMask = {_msl_bool(has_mask)};",
+        "using T = half;",
+        "const uint g_in_shape[2] = {M_dim, C2_dim};",
+    )
+    return _compile_msl(
+        "hpf_trimul_in_gate_bwd_from_ab", TRIMUL_IN_GATE_BWD_FROM_AB, bufs, (_ATTR_TID, _ATTR_TGID), decls
+    )
 
 
-@cache
 def _compile_trimul_in_pack(k_dim: int, has_mask: bool) -> Any:
-    src = f"""
-#include <metal_stdlib>
-#include <metal_simdgroup_matrix>
-using namespace metal;
-
-kernel void hpf_trimul_in_pack(
-    device const half* X [[buffer(0)]],
-    device const half* Wp [[buffer(1)]],
-    device const half* Wg [[buffer(2)]],
-    device const half* mask [[buffer(3)]],
-    device half* packed [[buffer(4)]],
-    constant uint& M_dim [[buffer(5)]],
-    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
-    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
-    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]
-) {{
-    constexpr uint K_DIM = {k_dim};
-    constexpr bool HasMask = {_msl_bool(has_mask)};
-    constexpr bool NativeTile = true;
-    using T = half;
-    const uint X_shape[2] = {{M_dim, K_DIM}};
-{TRIMUL_IN_PACK_FP16}
-}}
-"""
-    return torch.mps.compile_shader(src).hpf_trimul_in_pack
+    bufs = (
+        "device const half* X",
+        "device const half* Wp",
+        "device const half* Wg",
+        "device const half* mask",
+        "device half* packed",
+        "constant uint& M_dim",
+    )
+    decls = (
+        f"constexpr uint K_DIM = {k_dim};",
+        f"constexpr bool HasMask = {_msl_bool(has_mask)};",
+        "constexpr bool NativeTile = true;",
+        "using T = half;",
+        "const uint X_shape[2] = {M_dim, K_DIM};",
+    )
+    return _compile_msl("hpf_trimul_in_pack", TRIMUL_IN_PACK_FP16, bufs, _GEMM_ATTRS, decls, simd=True)
 
 
-@cache
 def _compile_trimul_bmm(outgoing: bool) -> Any:
-    src = f"""
-#include <metal_stdlib>
-#include <metal_simdgroup_matrix>
-using namespace metal;
-
-kernel void hpf_trimul_bmm(
-    device const half* packed [[buffer(0)]],
-    device float* out [[buffer(1)]],
-    constant uint& C2_dim [[buffer(2)]],
-    constant uint& N_dim [[buffer(3)]],
-    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
-    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
-    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]
-) {{
-    constexpr bool Outgoing = {_msl_bool(outgoing)};
-    using T = half;
-    using OutT = float;
-    const uint packed_shape[3] = {{C2_dim, N_dim, N_dim}};
-{TRIMUL_BMM_FP16_TO_FP32}
-}}
-"""
-    return torch.mps.compile_shader(src).hpf_trimul_bmm
+    bufs = ("device const half* packed", "device float* out", "constant uint& C2_dim", "constant uint& N_dim")
+    decls = (
+        f"constexpr bool Outgoing = {_msl_bool(outgoing)};",
+        "using T = half;",
+        "using OutT = float;",
+        "const uint packed_shape[3] = {C2_dim, N_dim, N_dim};",
+    )
+    return _compile_msl("hpf_trimul_bmm", TRIMUL_BMM_FP16_TO_FP32, bufs, _GEMM_ATTRS, decls, simd=True)
 
 
-@cache
 def _compile_trimul_out_gate(k_dim: int, has_residual: bool) -> Any:
-    src = f"""
-#include <metal_stdlib>
-#include <metal_simdgroup_matrix>
-using namespace metal;
-
-kernel void hpf_trimul_out_gate(
-    device const half* Mn [[buffer(0)]],
-    device const half* Xn [[buffer(1)]],
-    device const half* Wp [[buffer(2)]],
-    device const half* Wg [[buffer(3)]],
-    device const half* X_res [[buffer(4)]],
-    device half* out [[buffer(5)]],
-    constant uint& M_dim [[buffer(6)]],
-    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
-    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
-    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
-    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]
-) {{
-    constexpr uint K_DIM = {k_dim};
-    constexpr bool HasResidual = {_msl_bool(has_residual)};
-    using T = half;
-    const uint Mn_shape[2] = {{M_dim, K_DIM}};
-{TRIMUL_OUT_GATE_FP16}
-}}
-"""
-    return torch.mps.compile_shader(src).hpf_trimul_out_gate
+    bufs = (
+        "device const half* Mn",
+        "device const half* Xn",
+        "device const half* Wp",
+        "device const half* Wg",
+        "device const half* X_res",
+        "device half* out",
+        "constant uint& M_dim",
+    )
+    decls = (
+        f"constexpr uint K_DIM = {k_dim};",
+        f"constexpr bool HasResidual = {_msl_bool(has_residual)};",
+        "using T = half;",
+        "const uint Mn_shape[2] = {M_dim, K_DIM};",
+    )
+    return _compile_msl("hpf_trimul_out_gate", TRIMUL_OUT_GATE_FP16, bufs, _GEMM_LANE_ATTRS, decls, simd=True)
 
 
-@cache
 def _compile_swiglu_up_gate(k_dim: int, h_dim: int) -> Any:
-    src = f"""
-#include <metal_stdlib>
-#include <metal_simdgroup_matrix>
-using namespace metal;
-
-kernel void hpf_swiglu_up_gate(
-    device const half* X [[buffer(0)]],
-    device const half* W12 [[buffer(1)]],
-    device half* G [[buffer(2)]],
-    constant uint& M_dim [[buffer(3)]],
-    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
-    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
-    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]
-) {{
-    constexpr uint K_DIM = {k_dim};
-    constexpr uint H_DIM = {h_dim};
-    constexpr bool NativeTile = true;
-    using T = half;
-    const uint X_shape[2] = {{M_dim, K_DIM}};
-{SWIGLU_UP_GATE_FP16}
-}}
-"""
-    return torch.mps.compile_shader(src).hpf_swiglu_up_gate
+    bufs = ("device const half* X", "device const half* W12", "device half* G", "constant uint& M_dim")
+    decls = (
+        f"constexpr uint K_DIM = {k_dim};",
+        f"constexpr uint H_DIM = {h_dim};",
+        "constexpr bool NativeTile = true;",
+        "using T = half;",
+        "const uint X_shape[2] = {M_dim, K_DIM};",
+    )
+    return _compile_msl("hpf_swiglu_up_gate", SWIGLU_UP_GATE_FP16, bufs, _GEMM_ATTRS, decls, simd=True)
 
 
-@cache
 def _compile_gemm_residual(k_dim: int, n_dim: int, has_residual: bool, has_update: bool) -> Any:
-    src = f"""
-#include <metal_stdlib>
-#include <metal_simdgroup_matrix>
-using namespace metal;
-
-kernel void hpf_gemm_residual(
-    device const half* G [[buffer(0)]],
-    device const half* W [[buffer(1)]],
-    device const half* X_res [[buffer(2)]],
-    device const half* U_res [[buffer(3)]],
-    device half* Out [[buffer(4)]],
-    constant uint& M_dim [[buffer(5)]],
-    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
-    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
-    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
-    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]
-) {{
-    constexpr uint K_DIM = {k_dim};
-    constexpr uint N_DIM = {n_dim};
-    constexpr bool HasResidual = {_msl_bool(has_residual)};
-    constexpr bool HasUpdate = {_msl_bool(has_update)};
-    const uint G_shape[2] = {{M_dim, K_DIM}};
-{GEMM_RESIDUAL_FP16}
-}}
-"""
-    return torch.mps.compile_shader(src).hpf_gemm_residual
+    bufs = (
+        "device const half* G",
+        "device const half* W",
+        "device const half* X_res",
+        "device const half* U_res",
+        "device half* Out",
+        "constant uint& M_dim",
+    )
+    decls = (
+        f"constexpr uint K_DIM = {k_dim};",
+        f"constexpr uint N_DIM = {n_dim};",
+        f"constexpr bool HasResidual = {_msl_bool(has_residual)};",
+        f"constexpr bool HasUpdate = {_msl_bool(has_update)};",
+        "const uint G_shape[2] = {M_dim, K_DIM};",
+    )
+    return _compile_msl("hpf_gemm_residual", GEMM_RESIDUAL_FP16, bufs, _GEMM_LANE_ATTRS, decls, simd=True)
 
 
 def mps_attention_forward(
@@ -934,40 +665,27 @@ def mps_attention_backward(
     db_partial = torch.empty((batch, groups, heads, sq, sk), device=q.device, dtype=torch.float32)
 
     if d32:
-        dq_full_tiles = sq % 64 == 0 and sk % 32 == 0
-        _compile_attention_bwd_dq_d32(dtype_name, sequence_major, has_mask, additive_mask, dq_full_tiles)(
-            q, k, v, bias_f, lse_f, delta, dout_t, keep_b, any_mask, float(scale), dq,
-            batch, rows, q2, q3, k2, k3, width,
-            threads=(128 * ((sq + 63) // 64), batch * rows, heads),
-            group_size=(128, 1, 1),
+        dq_bq, dq_threads = 64, 128
+        dq_kernel = _compile_attention_bwd_dq_d32(
+            dtype_name, sequence_major, has_mask, additive_mask, sq % 64 == 0 and sk % 32 == 0
         )
         dkdv_bq = 32 if q.dtype == torch.float16 else 16
-        dkdv_full_tiles = sq % dkdv_bq == 0 and sk % 64 == 0
-        _compile_attention_bwd_dkdv_d32(dtype_name, dkdv_bq, sequence_major, has_mask, additive_mask, dkdv_full_tiles)(
-            q, k, v, bias_f, lse_f, delta, dout_t, keep_b, any_mask, float(scale), groups, dk, dv, db_partial,
-            batch, rows, q2, q3, k2, k3, width,
-            threads=(128 * ((sk + 63) // 64), batch * groups, heads),
-            group_size=(128, 1, 1),
+        dkdv_bk, dkdv_threads = 64, 128
+        dkdv_kernel = _compile_attention_bwd_dkdv_d32(
+            dtype_name, dkdv_bq, sequence_major, has_mask, additive_mask, sq % dkdv_bq == 0 and sk % 64 == 0
         )
     elif width == 64:
-        dq_full_tiles = sq % 32 == 0 and sk % 16 == 0
-        _compile_attention_bwd_dq_d64(dtype_name, sequence_major, has_mask, additive_mask, dq_full_tiles)(
-            q, k, v, bias_f, lse_f, delta, dout_t, keep_b, any_mask, float(scale), dq,
-            batch, rows, q2, q3, k2, k3, width,
-            threads=(128 * ((sq + 31) // 32), batch * rows, heads),
-            group_size=(128, 1, 1),
+        dq_bq, dq_threads = 32, 128
+        dq_kernel = _compile_attention_bwd_dq_d64(
+            dtype_name, sequence_major, has_mask, additive_mask, sq % 32 == 0 and sk % 16 == 0
         )
-        dkdv_full_tiles = sq % 16 == 0 and sk % 32 == 0
-        _compile_attention_bwd_dkdv_d64(dtype_name, sequence_major, has_mask, additive_mask, dkdv_full_tiles)(
-            q, k, v, bias_f, lse_f, delta, dout_t, keep_b, any_mask, float(scale), groups, dk, dv, db_partial,
-            batch, rows, q2, q3, k2, k3, width,
-            threads=(128 * ((sk + 31) // 32), batch * groups, heads),
-            group_size=(128, 1, 1),
+        dkdv_bk, dkdv_threads = 32, 128
+        dkdv_kernel = _compile_attention_bwd_dkdv_d64(
+            dtype_name, sequence_major, has_mask, additive_mask, sq % 16 == 0 and sk % 32 == 0
         )
     else:
         dq_tile = simd_attention_bwd_dq_tile(width)
-        dq_bq = dq_tile.queries_per_tile
-        dq_threads = dq_tile.simdgroups_per_threadgroup * 32
+        dq_bq, dq_threads = dq_tile.queries_per_tile, dq_tile.simdgroups_per_threadgroup * 32
         dq_kernel = _compile_attention_bwd_dq(
             dtype_name,
             dq_tile.padded_head_width,
@@ -978,16 +696,8 @@ def mps_attention_backward(
             additive_mask,
             dq_tile.register_tile,
         )
-        dq_kernel(
-            q, k, v, bias_f, lse_f, delta, dout_t, keep_b, any_mask, float(scale), dq,
-            batch, rows, q2, q3, k2, k3, width,
-            threads=(dq_threads * ((sq + dq_bq - 1) // dq_bq), batch * rows, heads),
-            group_size=(dq_threads, 1, 1),
-        )
-
         dkdv_tile = simd_attention_bwd_dkdv_tile(width, dtype_name)
-        dkdv_bk = dkdv_tile.keys_per_tile
-        dkdv_threads = dkdv_tile.simdgroups_per_threadgroup * 32
+        dkdv_bk, dkdv_threads = dkdv_tile.keys_per_tile, dkdv_tile.simdgroups_per_threadgroup * 32
         dkdv_kernel = _compile_attention_bwd_dkdv(
             dtype_name,
             dkdv_tile.padded_head_width,
@@ -998,14 +708,91 @@ def mps_attention_backward(
             additive_mask,
             dkdv_tile.register_tile,
         )
-        dkdv_kernel(
-            q, k, v, bias_f, lse_f, delta, dout_t, keep_b, any_mask, float(scale), groups, dk, dv, db_partial,
-            batch, rows, q2, q3, k2, k3, width,
-            threads=(dkdv_threads * ((sk + dkdv_bk - 1) // dkdv_bk), batch * groups, heads),
-            group_size=(dkdv_threads, 1, 1),
-        )
+
+    common_in = (q, k, v, bias_f, lse_f, delta, dout_t, keep_b, any_mask, float(scale))
+    dims_5d = (batch, rows, q2, q3, k2, k3, width)
+    dq_kernel(
+        *common_in, dq, *dims_5d,
+        threads=(dq_threads * ((sq + dq_bq - 1) // dq_bq), batch * rows, heads),
+        group_size=(dq_threads, 1, 1),
+    )
+    dkdv_kernel(
+        *common_in, groups, dk, dv, db_partial, *dims_5d,
+        threads=(dkdv_threads * ((sk + dkdv_bk - 1) // dkdv_bk), batch * groups, heads),
+        group_size=(dkdv_threads, 1, 1),
+    )
     db = db_partial.sum(dim=1).to(dtype=bias.dtype)
     return dq, dk, dv, db
+
+
+def _mps_trimul_fp16_trunk(
+    x: torch.Tensor,
+    mask: torch.Tensor | None,
+    nw_in: torch.Tensor,
+    nb_in: torch.Tensor,
+    wp_in: torch.Tensor,
+    wg_in: torch.Tensor,
+    nw_out: torch.Tensor,
+    nb_out: torch.Tensor,
+    wp_out: torch.Tensor,
+    wg_out: torch.Tensor,
+    eps: float,
+    *,
+    outgoing: bool,
+    save_stats: bool,
+) -> tuple[Any, ...]:
+    n, _, c = x.shape
+    rows = n * n
+    dev = x.device
+    x2d = x.reshape(rows, c).to(dtype=torch.float16).contiguous()
+    dummy = torch.zeros((1,), device=dev, dtype=torch.float16)
+    nw_in_f, nb_in_f, nw_out_f, nb_out_f = (
+        t.to(dtype=torch.float32).contiguous() for t in (nw_in, nb_in, nw_out, nb_out)
+    )
+    wp_in_h, wg_in_h, wp_out_h, wg_out_h = (
+        t.to(dtype=torch.float16).contiguous() for t in (wp_in, wg_in, wp_out, wg_out)
+    )
+    has_mask = mask is not None
+    mask_h = mask.reshape(rows).to(dtype=torch.float16).contiguous() if mask is not None else dummy
+
+    xn = torch.empty((rows, c), device=dev, dtype=torch.float16)
+    in_stats = (
+        (torch.empty((rows,), device=dev, dtype=torch.float32), torch.empty((rows,), device=dev, dtype=torch.float32))
+        if save_stats
+        else ()
+    )
+    _compile_ln_half("half", c, False, stats=save_stats)(
+        x2d, dummy, nw_in_f, nb_in_f, xn, *in_stats, rows, float(eps),
+        threads=(128, (rows + 3) // 4, 1),
+        group_size=(128, 1, 1),
+    )
+
+    packed = torch.empty((2 * c, n, n), device=dev, dtype=torch.float16)
+    _compile_trimul_in_pack(c, has_mask)(
+        xn, wp_in_h, wg_in_h, mask_h, packed, rows,
+        threads=(128 * ((rows + 63) // 64), 2 * c // 32, 1),
+        group_size=(128, 1, 1),
+    )
+
+    mixed = torch.empty((c, n, n), device=dev, dtype=torch.float32)
+    _compile_trimul_bmm(outgoing)(
+        packed, mixed, 2 * c, n,
+        threads=(128 * ((n + 63) // 64), (n + 63) // 64, c),
+        group_size=(128, 1, 1),
+    )
+
+    mn = torch.empty((rows, c), device=dev, dtype=torch.float16)
+    out_stats = (
+        (torch.empty((rows,), device=dev, dtype=torch.float32), torch.empty((rows,), device=dev, dtype=torch.float32))
+        if save_stats
+        else ()
+    )
+    _compile_ln_chfirst_half(c, stats=save_stats)(
+        mixed.reshape(c, rows), nw_out_f, nb_out_f, mn, *out_stats, rows, float(eps),
+        threads=(((rows + 31) // 32) * 32, 4, 1),
+        group_size=(32, 4, 1),
+    )
+    return n, c, rows, dev, x2d, dummy, wp_out_h, wg_out_h, xn, in_stats, packed, mixed, mn, out_stats
 
 
 def mps_fused_fp16_trimul_forward(
@@ -1029,48 +816,9 @@ def mps_fused_fp16_trimul_forward(
     The triangle contraction accumulates and stores in FP32 before the
     channel-first LayerNorm so sums over N cannot overflow FP16.
     """
-    n, _, c = x.shape
-    rows = n * n
-    dev = x.device
-    x2d = x.reshape(rows, c).to(dtype=torch.float16).contiguous()
-    dummy = torch.zeros((1,), device=dev, dtype=torch.float16)
-    nw_in_f, nb_in_f, nw_out_f, nb_out_f = (
-        t.to(dtype=torch.float32).contiguous() for t in (nw_in, nb_in, nw_out, nb_out)
+    n, c, rows, dev, x2d, dummy, wp_out_h, wg_out_h, xn, _, _, _, mn, _ = _mps_trimul_fp16_trunk(
+        x, mask, nw_in, nb_in, wp_in, wg_in, nw_out, nb_out, wp_out, wg_out, eps, outgoing=outgoing, save_stats=False
     )
-    wp_in_h, wg_in_h, wp_out_h, wg_out_h = (
-        t.to(dtype=torch.float16).contiguous() for t in (wp_in, wg_in, wp_out, wg_out)
-    )
-    has_mask = mask is not None
-    mask_h = mask.reshape(rows).to(dtype=torch.float16).contiguous() if mask is not None else dummy
-
-    xn = torch.empty((rows, c), device=dev, dtype=torch.float16)
-    _compile_ln_half("half", c, False)(
-        x2d, dummy, nw_in_f, nb_in_f, xn, rows, float(eps),
-        threads=(128, (rows + 3) // 4, 1),
-        group_size=(128, 1, 1),
-    )
-
-    packed = torch.empty((2 * c, n, n), device=dev, dtype=torch.float16)
-    _compile_trimul_in_pack(c, has_mask)(
-        xn, wp_in_h, wg_in_h, mask_h, packed, rows,
-        threads=(128 * ((rows + 63) // 64), 2 * c // 32, 1),
-        group_size=(128, 1, 1),
-    )
-
-    mixed = torch.empty((c, n, n), device=dev, dtype=torch.float32)
-    _compile_trimul_bmm(outgoing)(
-        packed, mixed, 2 * c, n,
-        threads=(128 * ((n + 63) // 64), (n + 63) // 64, c),
-        group_size=(128, 1, 1),
-    )
-
-    mn = torch.empty((rows, c), device=dev, dtype=torch.float16)
-    _compile_ln_chfirst_half(c)(
-        mixed.reshape(c, rows), nw_out_f, nb_out_f, mn, rows, float(eps),
-        threads=(((rows + 31) // 32) * 32, 4, 1),
-        group_size=(32, 4, 1),
-    )
-
     out = torch.empty((rows, c), device=dev, dtype=torch.float16)
     _compile_trimul_out_gate(c, residual)(
         mn, xn, wp_out_h, wg_out_h, x2d if residual else dummy, out, rows,
@@ -1097,52 +845,11 @@ def mps_fused_fp16_trimul_forward_with_states(
     residual: bool,
 ) -> tuple[torch.Tensor, ...]:
     """Run fused FP16 TriMul forward and return intermediate states for zero-recompute backward."""
-    n, _, c = x.shape
-    rows = n * n
-    dev = x.device
-    x2d = x.reshape(rows, c).to(dtype=torch.float16).contiguous()
-    dummy = torch.zeros((1,), device=dev, dtype=torch.float16)
-    nw_in_f, nb_in_f, nw_out_f, nb_out_f = (
-        t.to(dtype=torch.float32).contiguous() for t in (nw_in, nb_in, nw_out, nb_out)
+    n, c, _, _, x2d, _, wp_out_h, wg_out_h, xn, in_stats, packed, mixed, mn, out_stats = _mps_trimul_fp16_trunk(
+        x, mask, nw_in, nb_in, wp_in, wg_in, nw_out, nb_out, wp_out, wg_out, eps, outgoing=outgoing, save_stats=True
     )
-    wp_in_h, wg_in_h, wp_out_h, wg_out_h = (
-        t.to(dtype=torch.float16).contiguous() for t in (wp_in, wg_in, wp_out, wg_out)
-    )
-    has_mask = mask is not None
-    mask_h = mask.reshape(rows).to(dtype=torch.float16).contiguous() if mask is not None else dummy
-
-    xn = torch.empty((rows, c), device=dev, dtype=torch.float16)
-    mean_in = torch.empty((rows,), device=dev, dtype=torch.float32)
-    rstd_in = torch.empty((rows,), device=dev, dtype=torch.float32)
-    _compile_ln_half("half", c, False, stats=True)(
-        x2d, dummy, nw_in_f, nb_in_f, xn, mean_in, rstd_in, rows, float(eps),
-        threads=(128, (rows + 3) // 4, 1),
-        group_size=(128, 1, 1),
-    )
-
-    packed = torch.empty((2 * c, n, n), device=dev, dtype=torch.float16)
-    _compile_trimul_in_pack(c, has_mask)(
-        xn, wp_in_h, wg_in_h, mask_h, packed, rows,
-        threads=(128 * ((rows + 63) // 64), 2 * c // 32, 1),
-        group_size=(128, 1, 1),
-    )
-
-    mixed = torch.empty((c, n, n), device=dev, dtype=torch.float32)
-    _compile_trimul_bmm(outgoing)(
-        packed, mixed, 2 * c, n,
-        threads=(128 * ((n + 63) // 64), (n + 63) // 64, c),
-        group_size=(128, 1, 1),
-    )
-
-    mn = torch.empty((rows, c), device=dev, dtype=torch.float16)
-    mean_out = torch.empty((rows,), device=dev, dtype=torch.float32)
-    rstd_out = torch.empty((rows,), device=dev, dtype=torch.float32)
-    _compile_ln_chfirst_half(c, stats=True)(
-        mixed.reshape(c, rows), nw_out_f, nb_out_f, mn, mean_out, rstd_out, rows, float(eps),
-        threads=(((rows + 31) // 32) * 32, 4, 1),
-        group_size=(32, 4, 1),
-    )
-
+    mean_in, rstd_in = in_stats
+    mean_out, rstd_out = out_stats
     p_out = torch.mm(mn, wp_out_h.t())
     g_out = torch.mm(xn, wg_out_h.t()).contiguous()
     out_no_res = (p_out * torch.sigmoid(g_out)).contiguous()

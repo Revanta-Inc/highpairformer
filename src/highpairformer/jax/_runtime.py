@@ -45,6 +45,7 @@ __all__ = [
     "is_stage_array",
     "is_stage_backend",
     "is_stage_tracing",
+    "is_vmap_tracing",
     "jit",
     "preferred_bias_dtype",
     "register_stage_runtime",
@@ -96,6 +97,19 @@ def is_differentiating() -> bool:
     trace = core.trace_ctx.trace
     while trace is not None:
         if isinstance(trace, (ad.JVPTrace, ad.LinearizeTrace)):
+            return True
+        trace = getattr(trace, "parent_trace", None)
+    return False
+
+
+def is_vmap_tracing() -> bool:
+    """Whether execution is currently inside a JAX ``vmap`` trace."""
+    from jax._src import core
+    from jax._src.interpreters import batching
+
+    trace = core.trace_ctx.trace
+    while trace is not None:
+        if isinstance(trace, batching.BatchTrace):
             return True
         trace = getattr(trace, "parent_trace", None)
     return False
