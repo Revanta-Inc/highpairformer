@@ -89,30 +89,29 @@ def register_stage_runtime(name: str, runtime: Any) -> None:
     _STAGE_RUNTIMES[name] = runtime
 
 
-def is_differentiating() -> bool:
-    """Whether execution is currently inside a JAX forward/reverse AD trace."""
+def _has_trace(trace_types: type | tuple[type, ...]) -> bool:
     from jax._src import core
-    from jax._src.interpreters import ad
 
     trace = core.trace_ctx.trace
     while trace is not None:
-        if isinstance(trace, (ad.JVPTrace, ad.LinearizeTrace)):
+        if isinstance(trace, trace_types):
             return True
         trace = getattr(trace, "parent_trace", None)
     return False
+
+
+def is_differentiating() -> bool:
+    """Whether execution is currently inside a JAX forward/reverse AD trace."""
+    from jax._src.interpreters import ad
+
+    return _has_trace((ad.JVPTrace, ad.LinearizeTrace))
 
 
 def is_vmap_tracing() -> bool:
     """Whether execution is currently inside a JAX ``vmap`` trace."""
-    from jax._src import core
     from jax._src.interpreters import batching
 
-    trace = core.trace_ctx.trace
-    while trace is not None:
-        if isinstance(trace, batching.BatchTrace):
-            return True
-        trace = getattr(trace, "parent_trace", None)
-    return False
+    return _has_trace(batching.BatchTrace)
 
 
 @contextlib.contextmanager
@@ -160,11 +159,11 @@ def is_stage_array(x: Any) -> bool:
 
 
 def _is_convertible_stage_leaf(leaf: Any) -> bool:
-    if is_stage_array(leaf):
-        return True
-    if leaf is None or isinstance(leaf, (jax.Array, np.ndarray, np.generic, bool, int, float, str, bytes)):
-        return False
-    return callable(getattr(leaf, "to_numpy", None))
+    return is_stage_array(leaf) or (
+        leaf is not None
+        and not isinstance(leaf, (jax.Array, np.ndarray, np.generic, bool, int, float, str, bytes))
+        and callable(getattr(leaf, "to_numpy", None))
+    )
 
 
 def _map_stage_leaves(tree: Any, convert: Callable[[Any], Any]) -> Any:
@@ -205,9 +204,6 @@ def _to_jax_leaf(leaf: Any) -> Any:
 def to_jax(tree: Any) -> Any:
     """Convert any stage-array leaves in ``tree`` to ``jax.Array`` (no-op when none are present)."""
     return _map_stage_leaves(tree, _to_jax_leaf)
-
-
-_materialize_jax = to_jax
 
 
 def _to_numpy_leaf(leaf: Any) -> Any:
@@ -388,6 +384,11 @@ def tensorferry_backend() -> Any | None:
     return fn() if callable(fn) else None
 
 
+def _loaded_stage_runtimes() -> list[Any]:
+    mlx = sys.modules.get("highpairformer.jax._mlx")
+    return ([mlx] if mlx is not None else []) + list(_STAGE_RUNTIMES.values())
+
+
 def is_mlx_tracing() -> bool:
     """Whether a stage is currently being traced into a Jaxpr for MLX execution."""
     mlx = sys.modules.get("highpairformer.jax._mlx")
@@ -396,29 +397,20 @@ def is_mlx_tracing() -> bool:
 
 def is_stage_tracing() -> bool:
     """Whether a stage is currently being traced into a Jaxpr for stage-backend execution."""
-    if is_mlx_tracing():
-        return True
-    return any(bool(rt.is_tracing()) for rt in _STAGE_RUNTIMES.values())
+    return any(bool(rt.is_tracing()) for rt in _loaded_stage_runtimes())
 
 
 def evict_cached_arrays(tree: Any) -> int:
     """Evict cached backend mirrors for leaves in ``tree`` and return total device bytes evicted."""
-    evicted = 0
-    mlx = sys.modules.get("highpairformer.jax._mlx")
-    if mlx is not None:
-        evicted += int(mlx.evict_cached_arrays(tree))
-    for rt in _STAGE_RUNTIMES.values():
-        fn = getattr(rt, "evict_cached_arrays", None)
-        if callable(fn):
-            evicted += int(fn(tree))
-    return evicted
+    return sum(
+        int(fn(tree)) for rt in _loaded_stage_runtimes() if callable(fn := getattr(rt, "evict_cached_arrays", None))
+    )
 
 
 def evict_stage_graphs() -> None:
     """Release captured backend stage graphs while preserving cached weights (no-op when unused)."""
-    for rt in _STAGE_RUNTIMES.values():
-        fn = getattr(rt, "evict_stage_graphs", None)
-        if callable(fn):
+    for rt in _loaded_stage_runtimes():
+        if callable(fn := getattr(rt, "evict_stage_graphs", None)):
             fn()
 
 
@@ -573,106 +565,6 @@ def _run_cached(
     return runner(dyn)
 
 
-def _lower_partitioned(
-    target: Callable[..., Any],
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
-    partition: Callable[[Any], tuple[Any, Any]],
-    combine: Callable[[Any, Any], Any],
-    xla_jit: Callable[[Callable[..., Any]], Any],
-) -> Any:
-    dyn, static = partition((args, kwargs))
-    dyn_abs = to_abstract(dyn)
-
-    def call_flat(dynamic_part: Any) -> Any:
-        c_args, c_kwargs = combine(dynamic_part, static)
-        return target(*c_args, **c_kwargs)
-
-    return xla_jit(call_flat).lower(dyn_abs)
-
-
-def filter_jit(
-    fn: Callable[..., Any] | None = None,
-    *,
-    compiler_options: Any = None,
-    materialize_jax: bool = True,
-) -> Any:
-    """Equinox-compatible JIT that runs on the active GPU backend when available.
-
-    Supports ``materialize_jax=False`` with the same stage-array semantics as :func:`jit`.
-    """
-    import equinox as eqx
-
-    def is_dynamic(leaf: Any) -> bool:
-        return eqx.is_array(leaf) or is_stage_array(leaf)
-
-    def is_lower_dynamic(leaf: Any) -> bool:
-        return eqx.is_array(leaf) or isinstance(leaf, jax.ShapeDtypeStruct) or is_stage_array(leaf)
-
-    xla_jit = (
-        functools.partial(jax.jit, compiler_options=compiler_options) if compiler_options is not None else jax.jit
-    )
-
-    def decorate(target: Callable[..., Any]) -> Callable[..., Any]:
-        def _eqx_target(_fp8: bool, *a: Any, **kw: Any) -> Any:
-            return target(*a, **kw)
-
-        eqx_jitted = (
-            eqx.filter_jit(compiler_options=compiler_options)(_eqx_target)  # ty: ignore[no-matching-overload]
-            if compiler_options is not None
-            else eqx.filter_jit(_eqx_target)
-        )
-        compiled_cache: dict[tuple[Any, ...], tuple[Any, Callable[..., Any]]] = {}
-
-        def _invoke(args_box: list[Any], kw: dict[str, Any], *, consuming: bool) -> Any:
-            args_tuple = tuple(args_box)
-            if consuming:
-                args_box.clear()
-            stage = _stage_backend()
-            if (
-                stage is None
-                or stage.is_tracing()
-                or bool(jax.config.jax_disable_jit)
-                or _has_any_tracer((args_tuple, kw))
-            ):
-                args_tuple, kw = to_jax((args_tuple, kw))
-                return eqx_jitted(fp8_allowed(), *args_tuple, **kw)
-            dyn, static = eqx.partition((args_tuple, kw), is_dynamic)
-            args_tuple = ()
-            kw = {}
-            dyn_box = [dyn]
-            dyn = None
-            return _run_cached(
-                compiled_cache,
-                target,
-                eqx.combine,
-                lambda fn_: stage.compile_stage(fn_, (dyn_box[0],)),
-                dyn_box,
-                static,
-                consuming=consuming,
-                materialize_jax=materialize_jax,
-            )
-
-        @functools.wraps(target)
-        def wrapped(*args: Any, **kwargs: Any) -> Any:
-            return _invoke(list(args), kwargs, consuming=False)
-
-        def call_consuming(args_list: list[Any], kwargs: dict[str, Any] | None = None) -> Any:
-            return _invoke(args_list, {} if kwargs is None else kwargs, consuming=True)
-
-        def lower(*args: Any, **kwargs: Any) -> Any:
-            return _lower_partitioned(
-                target, args, kwargs, lambda t: eqx.partition(t, is_lower_dynamic), eqx.combine, xla_jit
-            )
-
-        wrapped_fn: Any = wrapped
-        wrapped_fn.call_consuming = call_consuming
-        wrapped_fn.lower = lower
-        return wrapped_fn
-
-    return decorate if fn is None else decorate(fn)
-
-
 def _is_array_leaf(x: Any) -> bool:
     return isinstance(x, (jax.Array, np.ndarray, jax.ShapeDtypeStruct)) or is_stage_array(x)
 
@@ -694,46 +586,54 @@ def _dispatch_jit(
     compiler_options: Any = None,
     force_no_fp8: bool = False,
     materialize_jax: bool = True,
+    partition: Callable[[Any], tuple[Any, Any]] = _partition_arrays,
+    lower_partition: Callable[[Any], tuple[Any, Any]] | None = None,
+    combine: Callable[[Any, Any], Any] = _combine_arrays,
+    xla_fallback: Callable[..., Any] | None = None,
 ) -> Callable[..., Any]:
-    """Pure-JAX JIT that compiles for the active stage runtime or delegates to ``jax.jit``."""
+    """Compile and run ``target`` on the active stage runtime or delegate to JAX/XLA."""
     compiled_cache: dict[tuple[Any, ...], tuple[Any, Callable[..., Any]]] = {}
     fallback_cache: dict[tuple[Any, ...], tuple[Any, Callable[..., Any]]] = {}
-    xla_jit = (
-        functools.partial(jax.jit, compiler_options=compiler_options) if compiler_options is not None else jax.jit
+    xla_jit = functools.partial(jax.jit, compiler_options=compiler_options) if compiler_options is not None else jax.jit
+    plain_jitted = (
+        xla_jit(lambda _fp8, *a, **kw: target(*a, **kw), static_argnums=(0,)) if xla_fallback is None else None
     )
-    plain_jitted = xla_jit(lambda _fp8, *a, **kw: target(*a, **kw), static_argnums=(0,))
+
+    def _fp8_cm() -> contextlib.AbstractContextManager[Any]:
+        return allow_fp8(False) if (force_no_fp8 and _ALLOW_FP8.get() is None) else contextlib.nullcontext()
 
     def _invoke(args_box: list[Any], kw: dict[str, Any], *, consuming: bool) -> Any:
-        cm = allow_fp8(False) if (force_no_fp8 and _ALLOW_FP8.get() is None) else contextlib.nullcontext()
-        with cm:
+        with _fp8_cm():
             args_tuple = tuple(args_box)
             if consuming:
                 args_box.clear()
             stage = _stage_backend()
+            if (stage is not None and stage.is_tracing()) or is_stage_tracing():
+                args_tuple, kw = to_jax((args_tuple, kw))
+                return target(*args_tuple, **kw)
             use_stage = (
-                stage is not None
-                and not stage.is_tracing()
-                and not bool(jax.config.jax_disable_jit)
-                and not _has_any_tracer((args_tuple, kw))
+                stage is not None and not bool(jax.config.jax_disable_jit) and not _has_any_tracer((args_tuple, kw))
             )
             if not use_stage:
                 args_tuple, kw = to_jax((args_tuple, kw))
+                if xla_fallback is not None:
+                    return xla_fallback(fp8_allowed(), *args_tuple, **kw)
                 if bool(jax.config.jax_disable_jit):
                     return target(*args_tuple, **kw)
-                leaves = jax.tree.leaves((args_tuple, kw))
-                if all(isinstance(leaf, (jax.Array, np.ndarray)) for leaf in leaves):
+                if plain_jitted is not None and all(
+                    isinstance(leaf, (jax.Array, np.ndarray)) for leaf in jax.tree.leaves((args_tuple, kw))
+                ):
                     return plain_jitted(fp8_allowed(), *args_tuple, **kw)
-            dyn, static = _partition_arrays((args_tuple, kw))
+            dyn, static = partition((args_tuple, kw))
             args_tuple = ()
             kw = {}
-            cache = compiled_cache if use_stage else fallback_cache
             dyn_box = [dyn]
             dyn = None
             compile_fn = (lambda fn_: stage.compile_stage(fn_, (dyn_box[0],))) if use_stage else xla_jit
             return _run_cached(
-                cache,
+                compiled_cache if use_stage else fallback_cache,
                 target,
-                _combine_arrays,
+                combine,
                 compile_fn,
                 dyn_box,
                 static,
@@ -749,14 +649,59 @@ def _dispatch_jit(
         return _invoke(args_list, {} if kwargs is None else kwargs, consuming=True)
 
     def lower(*args: Any, **kwargs: Any) -> Any:
-        cm = allow_fp8(False) if (force_no_fp8 and _ALLOW_FP8.get() is None) else contextlib.nullcontext()
-        with cm:
-            return _lower_partitioned(target, args, kwargs, _partition_arrays, _combine_arrays, xla_jit)
+        with _fp8_cm():
+            dyn, static = (lower_partition or partition)((args, kwargs))
+
+            def call_flat(dynamic_part: Any) -> Any:
+                c_args, c_kwargs = combine(dynamic_part, static)
+                return target(*c_args, **c_kwargs)
+
+            return xla_jit(call_flat).lower(to_abstract(dyn))
 
     wrapped_fn: Any = wrapped
     wrapped_fn.call_consuming = call_consuming
     wrapped_fn.lower = lower
     return wrapped_fn
+
+
+def filter_jit(
+    fn: Callable[..., Any] | None = None,
+    *,
+    compiler_options: Any = None,
+    materialize_jax: bool = True,
+) -> Any:
+    """Equinox-compatible JIT that runs on the active GPU backend when available.
+
+    Supports ``materialize_jax=False`` with the same stage-array semantics as :func:`jit`.
+    """
+    import equinox as eqx
+
+    def is_dynamic(leaf: Any) -> bool:
+        return eqx.is_array(leaf) or is_stage_array(leaf)
+
+    def is_lower_dynamic(leaf: Any) -> bool:
+        return is_dynamic(leaf) or isinstance(leaf, jax.ShapeDtypeStruct)
+
+    def decorate(target: Callable[..., Any]) -> Callable[..., Any]:
+        def _eqx_target(_fp8: bool, *a: Any, **kw: Any) -> Any:
+            return target(*a, **kw)
+
+        eqx_jitted = (
+            eqx.filter_jit(compiler_options=compiler_options)(_eqx_target)  # ty: ignore[no-matching-overload]
+            if compiler_options is not None
+            else eqx.filter_jit(_eqx_target)
+        )
+        return _dispatch_jit(
+            target,
+            compiler_options=compiler_options,
+            materialize_jax=materialize_jax,
+            partition=lambda t: eqx.partition(t, is_dynamic),
+            lower_partition=lambda t: eqx.partition(t, is_lower_dynamic),
+            combine=eqx.combine,
+            xla_fallback=eqx_jitted,
+        )
+
+    return decorate if fn is None else decorate(fn)
 
 
 def jit(fn: Callable[..., Any] | None = None, *, compiler_options: Any = None, materialize_jax: bool = True) -> Any:

@@ -4154,3 +4154,121 @@ def test_vmap_tracing_and_mlx_marker_safety(monkeypatch: pytest.MonkeyPatch) -> 
         for e in closed_nl.jaxpr.eqns
     )
 
+
+def test_nested_stage_jit_and_filter_jit_inline_during_stage_tracing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Nested ``hpf_jax.jit`` / ``filter_jit`` / ``value_and_grad`` inline during stage tracing without nested pjit."""
+    import equinox as eqx
+
+    opts = {"xla_gpu_enable_triton_gemm": False}
+
+    class Scale(eqx.Module):
+        w: Any
+
+        def __call__(self, x: jax.Array) -> jax.Array:
+            return jnp.tanh(x * self.w)
+
+    def _make_nested_fns() -> tuple[Any, Any, Any, list[bool]]:
+        seen_fp8_in_vg: list[bool] = []
+
+        @hpf_jax.filter_jit(compiler_options=opts)
+        def inner_eqx(mod: Scale, x: jax.Array) -> jax.Array:
+            return mod(x)
+
+        @hpf_jax.jit(compiler_options=opts)
+        def inner_jit(x: jax.Array) -> jax.Array:
+            return x * 2.0 + 1.0
+
+        def _inner_loss(x: jax.Array) -> jax.Array:
+            seen_fp8_in_vg.append(hpf_jax.fp8_allowed())
+            return jnp.sum(inner_jit(x) ** 2)
+
+        inner_vg = hpf_jax.value_and_grad(_inner_loss)
+
+        @hpf_jax.filter_jit(compiler_options=opts)
+        def outer_eqx(mod: Scale, x: jax.Array) -> tuple[jax.Array, jax.Array]:
+            return jax.value_and_grad(lambda a: jnp.sum(inner_jit(inner_eqx(mod, a))))(x)
+
+        @hpf_jax.jit(compiler_options=opts)
+        def outer_jit(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+            return inner_vg(x)
+
+        return inner_eqx, outer_eqx, outer_jit, seen_fp8_in_vg
+
+    seen_jaxprs: list[Any] = []
+    tracing_flag = [False]
+
+    def _compile_stage(fn: Any, args: tuple[Any, ...]) -> Any:
+        tracing_flag[0] = True
+        try:
+            closed, out_struct = jax.make_jaxpr(fn, return_shape=True)(*args)
+        finally:
+            tracing_flag[0] = False
+        seen_jaxprs.append(closed.jaxpr)
+        return lambda *a: jax.tree.unflatten(
+            jax.tree.structure(out_struct),
+            jax.core.eval_jaxpr(closed.jaxpr, closed.consts, *jax.tree.leaves(a)),
+        )
+
+    mock_stage = types.SimpleNamespace(is_tracing=lambda: tracing_flag[0], compile_stage=_compile_stage)
+    monkeypatch.setattr(_runtime, "_stage_backend", lambda: mock_stage)
+
+    inner_eqx, outer_eqx, outer_jit, seen_fp8_in_vg = _make_nested_fns()
+    mod = Scale(jnp.asarray([0.5, -0.3, 0.8, 1.2], dtype=jnp.float32))
+    x = jnp.asarray([0.2, 0.4, -0.1, 0.7], dtype=jnp.float32)
+
+    val, grad = outer_eqx(mod, x)
+    want_val, want_grad = jax.value_and_grad(lambda a: jnp.sum(jnp.tanh(a * mod.w) * 2.0 + 1.0))(x)
+    np.testing.assert_allclose(np.asarray(val), np.asarray(want_val), rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(grad), np.asarray(want_grad), rtol=1e-5, atol=1e-6)
+
+    val2, grad2 = outer_jit(x)
+    want_v2, want_g2 = jax.value_and_grad(lambda a: jnp.sum((a * 2.0 + 1.0) ** 2))(x)
+    np.testing.assert_allclose(np.asarray(val2), np.asarray(want_v2), rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(grad2), np.asarray(want_g2), rtol=1e-5, atol=1e-6)
+
+    assert len(seen_jaxprs) == 2  # Only outer stages compiled; inner wrappers inlined directly.
+    assert seen_fp8_in_vg == [False]  # Inner hpf_jax.value_and_grad still enforces allow_fp8(False).
+    for jp in seen_jaxprs:
+        assert not any(e.primitive.name in ("jit", "pjit") for e in jp.eqns)
+
+    # Outside stage tracing (XLA), nesting compiler_options inside jax.jit still raises JAX's ValueError.
+    monkeypatch.setattr(_runtime, "_stage_backend", lambda: None)
+    with pytest.raises(ValueError, match="compiler_options"):
+        jax.jit(lambda a: inner_eqx(mod, a))(x)
+
+    # Also verify live end-to-end execution on MLX (including fresh caches and closed-over mx.array leaves).
+    if _mlx.available():
+        import mlx.core as mx
+
+        monkeypatch.undo()
+        assert hpf_jax.active_backend() == "mlx"
+        mlx_compiles = [0]
+        orig_compile = _mlx.compile_stage
+
+        def _spy_compile(fn: Any, args: tuple[Any, ...]) -> Any:
+            mlx_compiles[0] += 1
+            return orig_compile(fn, args)
+
+        monkeypatch.setattr(_mlx, "compile_stage", _spy_compile)
+        inner_eqx_mx, outer_eqx_mx, outer_jit_mx, seen_fp8_mx = _make_nested_fns()
+
+        v_mx, g_mx = outer_eqx_mx(mod, x)
+        np.testing.assert_allclose(np.asarray(v_mx), np.asarray(want_val), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(np.asarray(g_mx), np.asarray(want_grad), rtol=1e-5, atol=1e-5)
+
+        v2_mx, g2_mx = outer_jit_mx(x)
+        np.testing.assert_allclose(np.asarray(v2_mx), np.asarray(want_v2), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(np.asarray(g2_mx), np.asarray(want_g2), rtol=1e-5, atol=1e-5)
+
+        mod_mx = Scale(mx.array(np.asarray(mod.w)))
+        mx.eval(mod_mx.w)
+
+        @hpf_jax.filter_jit(compiler_options=opts)
+        def outer_closed_mx(a: jax.Array) -> tuple[jax.Array, jax.Array]:
+            return jax.value_and_grad(lambda z: jnp.sum(inner_eqx_mx(mod_mx, z) * 2.0 + 1.0))(a)
+
+        vc_mx, gc_mx = outer_closed_mx(x)
+        np.testing.assert_allclose(np.asarray(vc_mx), np.asarray(want_val), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(np.asarray(gc_mx), np.asarray(want_grad), rtol=1e-5, atol=1e-5)
+        assert mlx_compiles[0] == 3
+        assert seen_fp8_mx == [False]
