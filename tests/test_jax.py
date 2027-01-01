@@ -3757,7 +3757,7 @@ def test_mlx_folding_ops_dispatch_and_grad(monkeypatch: pytest.MonkeyPatch) -> N
     assert opm_calls[0] == 1
     np.testing.assert_allclose(np.asarray(got_opm, np.float32), np.asarray(ref_opm, np.float32), atol=4e-2, rtol=4e-2)
 
-    # Vmapped 4D outer_product_mean falls back cleanly instead of crashing on 3D unpack.
+    # Vmapped 4D outer_product_mean unbatches via custom_vmap and still dispatches the fused Metal kernel cleanly.
     a_v, b_v, d_v = f32((2, 6, 8, 4)), f32((2, 6, 8, 4)), jnp.ones((2, 8, 8), jnp.float32)
     wp_v = f32((8, 16))
     got_opm_v = hpf_jax.jit(
@@ -3768,7 +3768,7 @@ def test_mlx_folding_ops_dispatch_and_grad(monkeypatch: pytest.MonkeyPatch) -> N
     ref_opm_v = jax.vmap(lambda ai, bi, di: hpf_jax.outer_product_mean(ai, bi, di, proj_weight=wp_v, fallback=True))(
         a_v, b_v, d_v
     )
-    assert opm_calls[0] == 1
+    assert opm_calls[0] >= 2
     np.testing.assert_allclose(np.asarray(got_opm_v), np.asarray(ref_opm_v), atol=1e-4, rtol=1e-4)
 
     # 2. token_atom_mean + grad guard (purely linear -> tests AD transpose safety)
@@ -4061,3 +4061,96 @@ def test_mlx_fusion_boundary_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     for k, v in counts.items():
         expected = 2 if k == "rmsnorm_rope_3d_qkvg" else 1  # swa_atom_pre also calls rmsnorm_rope_3d_qkvg
         assert v[0] == expected, f"{k} expected {expected} Metal dispatch(es), got {v[0]}"
+
+
+def test_vmap_tracing_and_mlx_marker_safety(monkeypatch: pytest.MonkeyPatch) -> None:
+    from highpairformer.jax import _runtime
+
+    seen: list[bool] = []
+
+    def _probe(x: jax.Array) -> jax.Array:
+        seen.append(_runtime.is_vmap_tracing())
+        return x + 1.0
+
+    jax.make_jaxpr(_probe)(jnp.ones((2, 3), dtype=jnp.float32))
+    jax.make_jaxpr(jax.vmap(_probe))(jnp.ones((2, 3), dtype=jnp.float32))
+    assert seen == [False, True]
+
+    rng = np.random.default_rng(771)
+    pw = jnp.asarray(rng.standard_normal((16, 64)).astype(np.float32) * 0.1)
+
+    def _walk_opm_markers(j: Any) -> list[tuple[tuple[int, ...], ...]]:
+        found: list[tuple[tuple[int, ...], ...]] = []
+        for e in j.eqns:
+            if e.primitive.name == "jit" and e.params.get("name", "").startswith("hpf_mlx_opm_"):
+                found.append(tuple(tuple(v.aval.shape) for v in e.invars))
+            for v in e.params.values():
+                if hasattr(v, "jaxpr"):
+                    found.extend(_walk_opm_markers(v.jaxpr))
+                elif hasattr(v, "eqns"):
+                    found.extend(_walk_opm_markers(v))
+        return found
+
+    # Fixed-rank OPM marker preserves fused unbatched dispatch under vmap(B=1), vmap(B=2), and lax.map(batch_size=1).
+    for b_dim in (1, 2):
+        a = jnp.asarray(rng.standard_normal((b_dim, 4, 6, 8)).astype(np.float32))
+        b = jnp.asarray(rng.standard_normal((b_dim, 4, 6, 8)).astype(np.float32))
+        denom = jnp.ones((b_dim, 6, 6), dtype=jnp.float32) * 4.0
+        vfn = jax.vmap(lambda aa, bb, dd: hpf_jax.outer_product_mean(aa, bb, dd, pw))
+        with _mlx.tracing():
+            closed = jax.make_jaxpr(vfn)(a, b, denom)
+        markers = _walk_opm_markers(closed.jaxpr)
+        assert markers == [((4, 6, 8), (4, 6, 8), (6, 6), (16, 64))]
+        if _mlx.available():
+            from highpairformer.mlx import folding_ops
+
+            calls = _count_calls(monkeypatch, folding_ops, "outer_product_mean")
+            got = hpf_jax.jit(vfn)(a, b, denom)
+            ref = jax.vmap(lambda aa, bb, dd: hpf_jax.outer_product_mean(aa, bb, dd, pw, fallback=True))(a, b, denom)
+            assert calls[0] >= 1
+            np.testing.assert_allclose(np.asarray(got), np.asarray(ref), atol=2e-3, rtol=2e-3)
+
+    # lax.map(batch_size=1) and grad(vmap(...)) both work without bypassing fused inference or breaking AD.
+    a2 = jnp.asarray(rng.standard_normal((2, 4, 6, 8)).astype(np.float32))
+    b2 = jnp.asarray(rng.standard_normal((2, 4, 6, 8)).astype(np.float32))
+    d2 = jnp.ones((2, 6, 6), dtype=jnp.float32) * 4.0
+    mfn = lambda xs: jax.lax.map(  # noqa: E731
+        lambda item: hpf_jax.outer_product_mean(item[0], item[1], item[2], pw), xs, batch_size=1
+    )
+    with _mlx.tracing():
+        closed_map = jax.make_jaxpr(mfn)((a2, b2, d2))
+    assert _walk_opm_markers(closed_map.jaxpr) == [((4, 6, 8), (4, 6, 8), (6, 6), (16, 64))]
+    if _mlx.available():
+        from highpairformer.mlx import folding_ops
+
+        calls = _count_calls(monkeypatch, folding_ops, "outer_product_mean")
+        got_m = hpf_jax.jit(mfn)((a2, b2, d2))
+        ref_m = jax.vmap(lambda aa, bb, dd: hpf_jax.outer_product_mean(aa, bb, dd, pw, fallback=True))(a2, b2, d2)
+        assert calls[0] >= 1
+        np.testing.assert_allclose(np.asarray(got_m), np.asarray(ref_m), atol=2e-3, rtol=2e-3)
+
+        g_got = hpf_jax.jit(
+            jax.grad(lambda aa: jnp.sum(jax.vmap(lambda x, y, z: hpf_jax.outer_product_mean(x, y, z, pw))(aa, b2, d2)))
+        )(a2)
+        g_ref = jax.grad(
+            lambda aa: jnp.sum(
+                jax.vmap(lambda x, y, z: hpf_jax.outer_product_mean(x, y, z, pw, fallback=True))(aa, b2, d2)
+            )
+        )(a2)
+        np.testing.assert_allclose(np.asarray(g_got), np.asarray(g_ref), atol=2e-3, rtol=2e-3)
+
+    # Non-leading vmap axis bypasses allow_vmap=True _named_jit so markers expecting leading batch dims stay safe.
+    seen_nl = [0]
+
+    def _ref(x: jax.Array) -> jax.Array:
+        seen_nl[0] += 1
+        return x * 2.0
+
+    marked = _mlx._named_jit("hpf_mlx_nonleading_vmap_test", _ref)
+    closed_nl = jax.make_jaxpr(jax.vmap(marked, in_axes=1, out_axes=1))(jnp.ones((3, 2, 4), dtype=jnp.float32))
+    assert seen_nl[0] == 1
+    assert not any(
+        e.primitive.name == "jit" and e.params.get("name") == "hpf_mlx_nonleading_vmap_test"
+        for e in closed_nl.jaxpr.eqns
+    )
+

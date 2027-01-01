@@ -749,9 +749,8 @@ TRIMUL_BMM_FP16_TO_FP32 = """
     }
 """
 
-# Fused 16-bit SwiGLU up-projection + SiLU*gate (strict FP32 accumulation).
-# Computes G[M, H] = silu(X @ W1^T) * (X @ W2^T) without materializing [M, 2H].
-SWIGLU_UP_GATE_FP16 = """
+# Shared prologue + K-loop for 16-bit SwiGLU up-projection (forward and recompute-backward).
+_SWIGLU_UP_PROLOGUE = """
     const uint tid = thread_index_in_threadgroup;
     const uint sg = simdgroup_index_in_threadgroup;
     const uint tg_m = threadgroup_position_in_grid.y * 64;
@@ -768,10 +767,9 @@ SWIGLU_UP_GATE_FP16 = """
         TileT W1s[32 * PITCH];
         TileT W2s[32 * PITCH];
     };
-    union SharedMem {
-        TileBufs tiles;
-        TileT out_buf[64 * 32];
-    };
+"""
+
+_SWIGLU_UP_KLOOP = """
     alignas(16) threadgroup SharedMem smem;
 
     simdgroup_matrix<float, 8, 8> acc_a[4][2];
@@ -827,7 +825,18 @@ SWIGLU_UP_GATE_FP16 = """
                 }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+    }"""
+
+# Fused 16-bit SwiGLU up-projection + SiLU*gate (strict FP32 accumulation).
+# Computes G[M, H] = silu(X @ W1^T) * (X @ W2^T) without materializing [M, 2H].
+SWIGLU_UP_GATE_FP16 = (
+    _SWIGLU_UP_PROLOGUE
+    + """    union SharedMem {
+        TileBufs tiles;
+        TileT out_buf[64 * 32];
+    };"""
+    + _SWIGLU_UP_KLOOP
+    + """
 
     if constexpr (NativeTile) {
         if (tg_m + 64 <= M) {
@@ -870,87 +879,19 @@ SWIGLU_UP_GATE_FP16 = """
         }
     }
 """
+)
 
 # Fused 16-bit SwiGLU up-projection recompute + gate backward (strict FP32 accumulation).
 # Recomputes (a, b) = X @ W12^T in registers without materializing [M, 2H], then writes
 # dAB [M, 2H] (and optionally G [M, H] when HPF_SAVE_G is defined).
-SWIGLU_BWD_UP_GATE_FP16 = """
-    const uint tid = thread_index_in_threadgroup;
-    const uint sg = simdgroup_index_in_threadgroup;
-    const uint tg_m = threadgroup_position_in_grid.y * 64;
-    const uint tg_h = threadgroup_position_in_grid.x * 32;
-    const uint M = X_shape[0];
-    const uint sg_r = (sg / 2) * 32;
-    const uint sg_c = (sg % 2) * 16;
-
-    using TileT = conditional_t<NativeTile, T, float>;
-    constexpr uint BK = NativeTile ? 32 : 16;
-    constexpr uint PITCH = NativeTile ? 40 : 20;
-    struct TileBufs {
-        TileT As[64 * PITCH];
-        TileT W1s[32 * PITCH];
-        TileT W2s[32 * PITCH];
-    };
-    union SharedMem {
+SWIGLU_BWD_UP_GATE_FP16 = (
+    _SWIGLU_UP_PROLOGUE
+    + """    union SharedMem {
         TileBufs tiles;
         TileT buf[64 * 32];
-    };
-    alignas(16) threadgroup SharedMem smem;
-
-    simdgroup_matrix<float, 8, 8> acc_a[4][2];
-    simdgroup_matrix<float, 8, 8> acc_b[4][2];
-    #pragma clang loop unroll(full)
-    for (int i = 0; i < 4; ++i)
-        for (int j = 0; j < 2; ++j) {
-            acc_a[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            acc_b[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        }
-
-    constexpr uint A_ITERS = (64 * BK) / 512;
-    constexpr uint W_ITERS = (32 * BK) / 512;
-
-    for (uint k = 0; k < K_DIM; k += BK) {
-        #pragma clang loop unroll(full)
-        for (uint t = 0; t < A_ITERS; ++t) {
-            uint idx = (tid + t * 128) * 4;
-            uint r = idx / BK, c = idx % BK;
-            ulong gr = tg_m + r;
-            vec<T, 4> xv = gr < M
-                ? *reinterpret_cast<const device vec<T, 4>*>(X + gr * K_DIM + k + c)
-                : vec<T, 4>(0);
-            *reinterpret_cast<threadgroup vec<TileT, 4>*>(smem.tiles.As + r * PITCH + c) = vec<TileT, 4>(xv);
-        }
-        #pragma clang loop unroll(full)
-        for (uint t = 0; t < W_ITERS; ++t) {
-            uint idx = (tid + t * 128) * 4;
-            uint r = idx / BK, c = idx % BK;
-            vec<T, 4> w1v = *reinterpret_cast<const device vec<T, 4>*>(W12 + ulong(tg_h + r) * K_DIM + k + c);
-            vec<T, 4> w2v = *reinterpret_cast<const device vec<T, 4>*>(W12 + ulong(H_DIM + tg_h + r) * K_DIM + k + c);
-            *reinterpret_cast<threadgroup vec<TileT, 4>*>(smem.tiles.W1s + r * PITCH + c) = vec<TileT, 4>(w1v);
-            *reinterpret_cast<threadgroup vec<TileT, 4>*>(smem.tiles.W2s + r * PITCH + c) = vec<TileT, 4>(w2v);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        #pragma clang loop unroll(full)
-        for (uint kk = 0; kk < BK; kk += 8) {
-            simdgroup_matrix<TileT, 8, 8> x_m[4], w1_m[2], w2_m[2];
-            #pragma clang loop unroll(full)
-            for (int i = 0; i < 4; ++i)
-                simdgroup_load(x_m[i], smem.tiles.As + (sg_r + i * 8) * PITCH + kk, PITCH);
-            #pragma clang loop unroll(full)
-            for (int j = 0; j < 2; ++j) {
-                simdgroup_load(w1_m[j], smem.tiles.W1s + (sg_c + j * 8) * PITCH + kk, PITCH, ulong2(0), true);
-                simdgroup_load(w2_m[j], smem.tiles.W2s + (sg_c + j * 8) * PITCH + kk, PITCH, ulong2(0), true);
-            }
-            #pragma clang loop unroll(full)
-            for (int i = 0; i < 4; ++i)
-                for (int j = 0; j < 2; ++j) {
-                    simdgroup_multiply_accumulate(acc_a[i][j], x_m[i], w1_m[j], acc_a[i][j]);
-                    simdgroup_multiply_accumulate(acc_b[i][j], x_m[i], w2_m[j], acc_b[i][j]);
-                }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+    };"""
+    + _SWIGLU_UP_KLOOP
+    + """
 
     if constexpr (NativeTile) {
         if (tg_m + 64 <= M) {
@@ -1053,6 +994,7 @@ SWIGLU_BWD_UP_GATE_FP16 = """
 #endif
     #undef HPF_FLUSH_TILE
 """
+)
 
 # Fast FP16 NT GEMM (strict FP32 accumulation) with optional fused residual (+ update) epilogue.
 GEMM_RESIDUAL_FP16 = """

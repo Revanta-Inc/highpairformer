@@ -17,10 +17,29 @@ import jax.core
 import jax.numpy as jnp
 import numpy as np
 from jax.custom_derivatives import SymbolicZero
-from jax.extend.core import ClosedJaxpr, Jaxpr, Literal, Primitive, Var
-from jax.interpreters import ad as jax_ad
-from jax.interpreters import batching as jax_batching
-from jax.interpreters import mlir as jax_mlir
+from jax.extend.core import ClosedJaxpr, Jaxpr, Literal, Var
+
+from highpairformer.jax import _ad_call
+from highpairformer.jax._ad_call import _has_ad_tracer as _has_ad_tracer
+from highpairformer.jax._ad_call import _resolve_platform_index
+from highpairformer.jax._jax_common import (
+    _can_broadcast_to,
+    _get_var_def,
+    _is_ad_eqn,
+    _is_key_var,
+    _is_primal_builtin,
+    _match_layer_norm_core,
+    _pack_optional_args,
+    _scalar_literal,
+    _single_var_use,
+    _subjaxpr_has_prim,
+    _unpack_optional_args,
+    _unpack_scan_inputs,
+    _unwrap_subjaxpr,
+    _valid_factored_swiglu_gather_shapes,
+    _valid_weighted_rigid_align_shapes,
+    _valid_windowed_attn_shapes,
+)
 
 mx: Any
 try:
@@ -105,217 +124,12 @@ def _register_custom(name: str, handler: Callable[..., Any], *, nin: int, nout: 
     _CUSTOM_HANDLERS[name] = (nin, nout, handler)
 
 
-@functools.cache
-def _ad_tracer_types() -> tuple[type, ...]:
-    from jax.interpreters import ad as public_ad
-
-    types: list[type] = [public_ad.JVPTracer]
-    linearize = getattr(public_ad, "LinearizeTracer", None)
-    if linearize is None:
-        try:
-            from jax._src.interpreters import ad as src_ad
-
-            linearize = getattr(src_ad, "LinearizeTracer", None)
-        except ImportError:
-            linearize = None
-    if isinstance(linearize, type) and linearize not in types:
-        types.append(linearize)
-    return tuple(types)
-
-
-def _has_ad_tracer(args: Sequence[Any]) -> bool:
-    """True when any argument is a JAX forward/reverse AD tracer (possibly inside vmap)."""
-    ad_types = _ad_tracer_types()
-    for arg in args:
-        cur = arg
-        while isinstance(cur, jax.core.Tracer):
-            if isinstance(cur, ad_types):
-                return True
-            cur = getattr(cur, "val", None)
-    return False
-
-
-def _eval_closed_jaxpr(cjaxpr: ClosedJaxpr, args: Sequence[Any]) -> list[Any]:
-    return list(jax.core.eval_jaxpr(cjaxpr.jaxpr, cjaxpr.consts, *args))
-
-
-def _to_structs(xs: Sequence[Any]) -> tuple[jax.ShapeDtypeStruct, ...]:
-    return tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in xs)
-
-
-_hpf_linear_call_p = Primitive("hpf_linear_call")
-_hpf_linear_call_p.multiple_results = True
-
-
-def _hpf_linear_call_impl(
-    *args: Any,
-    callee: ClosedJaxpr,
-    transpose_thunk: Callable[[tuple[bool, ...]], ClosedJaxpr],
-    num_res: int,
-) -> list[Any]:
-    del transpose_thunk, num_res
-    return _eval_closed_jaxpr(callee, args)
-
-
-def _hpf_linear_call_abstract_eval(
-    *avals: Any,
-    callee: ClosedJaxpr,
-    transpose_thunk: Callable[[tuple[bool, ...]], ClosedJaxpr],
-    num_res: int,
-) -> list[Any]:
-    del avals, transpose_thunk, num_res
-    return list(callee.out_avals)
-
-
-def _hpf_linear_call_jvp(
-    primals: Sequence[Any],
-    tangents: Sequence[Any],
-    *,
-    callee: ClosedJaxpr,
-    transpose_thunk: Callable[[tuple[bool, ...]], ClosedJaxpr],
-    num_res: int,
-) -> tuple[list[Any], list[Any]]:
-    res_p, lin_p = primals[:num_res], primals[num_res:]
-    res_t, lin_t = tangents[:num_res], tangents[num_res:]
-    if not all(type(t) is jax_ad.Zero for t in res_t):
-        raise NotImplementedError("Differentiating through fused linear_call residuals is not supported")
-    primals_out = _hpf_linear_call_p.bind(
-        *res_p, *lin_p, callee=callee, transpose_thunk=transpose_thunk, num_res=num_res
-    )
-    if all(type(t) is jax_ad.Zero for t in lin_t):
-        tangents_out: list[Any] = [jax_ad.Zero(a) for a in callee.out_avals]
-    else:
-        lin_t_vals = [jax_ad.instantiate_zeros(t) for t in lin_t]
-        tangents_out = _hpf_linear_call_p.bind(
-            *res_p, *lin_t_vals, callee=callee, transpose_thunk=transpose_thunk, num_res=num_res
-        )
-    return list(primals_out), list(tangents_out)
-
-
-def _hpf_linear_call_transpose(
-    cts: Sequence[Any],
-    *args: Any,
-    callee: ClosedJaxpr,
-    transpose_thunk: Callable[[tuple[bool, ...]], ClosedJaxpr],
-    num_res: int,
-) -> list[Any]:
-    nz_mask = tuple(type(ct) is not jax_ad.Zero for ct in cts)
-    if not any(nz_mask):
-        return [None] * len(args)
-    res_args = args[:num_res]
-    active_cts = [ct for ct, nz in zip(cts, nz_mask, strict=True) if nz]
-    t_callee = transpose_thunk(nz_mask)
-
-    @functools.cache
-    def rev_thunk(rev_nz_mask: tuple[bool, ...]) -> ClosedJaxpr:
-        lin_avals = callee.in_avals[num_res:]
-        active_lin = [a for a, nz in zip(lin_avals, rev_nz_mask, strict=True) if nz]
-
-        def _rev(*xs: Any) -> tuple[Any, ...]:
-            lin_iter = iter(xs[num_res:])
-            lin_full = [
-                next(lin_iter) if nz else jnp.zeros(a.shape, a.dtype)
-                for a, nz in zip(lin_avals, rev_nz_mask, strict=True)
-            ]
-            outs = _eval_closed_jaxpr(callee, (*xs[:num_res], *lin_full))
-            return tuple(o for o, nz in zip(outs, nz_mask, strict=True) if nz)
-
-        return jax.make_jaxpr(_rev)(*_to_structs(callee.in_avals[:num_res]), *_to_structs(active_lin))
-
-    cts_out = _hpf_linear_call_p.bind(
-        *res_args, *active_cts, callee=t_callee, transpose_thunk=rev_thunk, num_res=num_res
-    )
-    return [None] * num_res + list(cts_out)
-
-
-def _hpf_linear_call_vmap(
-    batched_args: Sequence[Any],
-    batch_dims: Sequence[int | None],
-    *,
-    callee: ClosedJaxpr,
-    transpose_thunk: Callable[[tuple[bool, ...]], ClosedJaxpr],
-    num_res: int,
-) -> tuple[list[Any], tuple[int, ...]]:
-    args_m = [
-        jnp.moveaxis(x, d, 0) if d is not None and d != 0 else x
-        for x, d in zip(batched_args, batch_dims, strict=True)
-    ]
-    in_axes = tuple(0 if d is not None else None for d in batch_dims)
-    res_axes, lin_axes = in_axes[:num_res], in_axes[num_res:]
-    res_args, lin_args = args_m[:num_res], args_m[num_res:]
-    res_structs = _to_structs(res_args)
-    batched_callee = jax.make_jaxpr(
-        jax.vmap(lambda *xs: tuple(_eval_closed_jaxpr(callee, xs)), in_axes=in_axes, out_axes=0)
-    )(*res_structs, *_to_structs(lin_args))
-    out_structs = _to_structs(batched_callee.out_avals)
-
-    @functools.cache
-    def batched_transpose_thunk(nz_mask: tuple[bool, ...]) -> ClosedJaxpr:
-        t_callee = transpose_thunk(nz_mask)
-        active_out = tuple(s for s, nz in zip(out_structs, nz_mask, strict=True) if nz)
-        t_in_axes = res_axes + (0,) * len(active_out)
-
-        def _batched_t(*xs: Any) -> tuple[Any, ...]:
-            raw = jax.vmap(lambda *ys: tuple(_eval_closed_jaxpr(t_callee, ys)), in_axes=t_in_axes, out_axes=0)(*xs)
-            return tuple(r if ax is not None else jnp.sum(r, axis=0) for r, ax in zip(raw, lin_axes, strict=True))
-
-        return jax.make_jaxpr(_batched_t)(*res_structs, *active_out)
-
-    outs = _hpf_linear_call_p.bind(
-        *res_args, *lin_args, callee=batched_callee, transpose_thunk=batched_transpose_thunk, num_res=num_res
-    )
-    return list(outs), (0,) * len(outs)
-
-
-_hpf_linear_call_p.def_impl(_hpf_linear_call_impl)
-_hpf_linear_call_p.def_abstract_eval(_hpf_linear_call_abstract_eval)
-jax_ad.primitive_jvps[_hpf_linear_call_p] = _hpf_linear_call_jvp
-jax_ad.primitive_transposes[_hpf_linear_call_p] = _hpf_linear_call_transpose
-jax_batching.primitive_batchers[_hpf_linear_call_p] = _hpf_linear_call_vmap
-jax_mlir.register_lowering(_hpf_linear_call_p, jax_mlir.lower_fun(_hpf_linear_call_impl, multiple_results=True))
-
-
-def _hpf_linear_call(
-    fun: Callable[[Any, Any], Any],
-    fun_transpose: Callable[[Any, Any], Any],
-    res_args: Any,
-    lin_args: Any,
-) -> Any:
-    """Linear call with custom transpose and full vmap + SymbolicZero support."""
-    res_flat, res_tree = jax.tree_util.tree_flatten(res_args)
-    lin_flat, lin_tree = jax.tree_util.tree_flatten(lin_args)
-    res_structs = _to_structs(res_flat)
-    n_res = len(res_flat)
-
-    def _flat_fun(*xs: Any) -> Any:
-        r = jax.tree_util.tree_unflatten(res_tree, xs[:n_res])
-        lin = jax.tree_util.tree_unflatten(lin_tree, xs[n_res:])
-        return fun(r, lin)
-
-    callee, out_shape = jax.make_jaxpr(_flat_fun, return_shape=True)(*res_structs, *_to_structs(lin_flat))
-    out_tree = jax.tree_util.tree_structure(out_shape)
-    out_avals = callee.out_avals
-
-    @functools.cache
-    def transpose_thunk(nz_mask: tuple[bool, ...]) -> ClosedJaxpr:
-        active_ct = [a for a, nz in zip(out_avals, nz_mask, strict=True) if nz]
-
-        def _flat_t(*xs: Any) -> tuple[Any, ...]:
-            r = jax.tree_util.tree_unflatten(res_tree, xs[:n_res])
-            ct_iter = iter(xs[n_res:])
-            ct_flat = [next(ct_iter) if nz else SymbolicZero(a) for a, nz in zip(out_avals, nz_mask, strict=True)]
-            lin_ct = fun_transpose(r, jax.tree_util.tree_unflatten(out_tree, ct_flat))
-            lin_ct_flat, lin_ct_tree = jax.tree_util.tree_flatten(lin_ct)
-            if lin_ct_tree != lin_tree:
-                raise TypeError(f"transpose output pytree {lin_ct_tree} != linear input pytree {lin_tree}")
-            return tuple(lin_ct_flat)
-
-        return jax.make_jaxpr(_flat_t)(*res_structs, *_to_structs(active_ct))
-
-    outs = _hpf_linear_call_p.bind(
-        *res_flat, *lin_flat, callee=callee, transpose_thunk=transpose_thunk, num_res=n_res
-    )
-    return jax.tree_util.tree_unflatten(out_tree, outs)
+def _call_untraced(fn: Callable[..., Any], *args: Any) -> Any:
+    token = _TRACING.set(False)
+    try:
+        return fn(*args)
+    finally:
+        _TRACING.reset(token)
 
 
 def _call_fused_ad(
@@ -328,71 +142,38 @@ def _call_fused_ad(
     diff_count: int,
 ) -> Any:
     """Emit a ``custom_jvp`` fused op whose tangent is a vmap-safe linear call to plain JVP / fused backward."""
-
-    @jax.custom_jvp
-    def _op(*xs: Any) -> Any:
-        return primal_fn(*xs)
-
-    def _op_jvp(primals: tuple[Any, ...], tangents: tuple[Any, ...]) -> tuple[Any, Any]:
-        out, extra_res = fwd_with_extra(*primals)
-        active_idx = tuple(
-            i
-            for i in range(diff_count)
-            if not isinstance(tangents[i], SymbolicZero)
-            and jnp.issubdtype(primals[i].dtype, jnp.inexact)
-            and getattr(tangents[i], "dtype", None) != jax.dtypes.float0
-        )
-        if not active_idx:
-            return out, jax.tree_util.tree_map(lambda o: SymbolicZero(o.aval), out)
-
-        def _jvp_lin(res: tuple[tuple[Any, ...], tuple[Any, ...]], active_t: tuple[Any, ...]) -> Any:
-            p_all, _ = res
-            active_p = tuple(p_all[i] for i in active_idx)
-
-            def _active_ref(*a_p: Any) -> Any:
-                full_p = list(p_all)
-                for idx, val in zip(active_idx, a_p, strict=True):
-                    full_p[idx] = val
-                return _call_untraced(ref_fn, *full_p)
-
-            _, tout = jax.jvp(_active_ref, active_p, active_t)
-            return tout
-
-        def _bwd_lin(res: tuple[tuple[Any, ...], tuple[Any, ...]], ct: Any) -> tuple[Any, ...]:
-            p_all, extra = res
-            grads = bwd_fn(p_all, extra, ct)
-            return tuple(grads[i] for i in active_idx)
-
-        tout = _hpf_linear_call(_jvp_lin, _bwd_lin, (primals, extra_res), tuple(tangents[i] for i in active_idx))
-        return out, tout
-
-    _op.defjvp(_op_jvp, symbolic_zeros=True)
-    return _op(*args)
+    return _ad_call._call_fused_ad(
+        primal_fn, ref_fn, fwd_with_extra, bwd_fn, args, diff_count=diff_count, call_untraced=_call_untraced
+    )
 
 
-def _call_untraced(fn: Callable[..., Any], *args: Any) -> Any:
-    token = _TRACING.set(False)
-    try:
-        return fn(*args)
-    finally:
-        _TRACING.reset(token)
+def _named_jit(name: str, fn: Callable[..., Any], *, allow_vmap: bool = True) -> Callable[..., Any]:
+    return _ad_call._make_named_jit(name, fn, call_untraced=_call_untraced, allow_vmap=allow_vmap)
 
 
-def _named_jit(name: str, fn: Callable[..., Any]) -> Callable[..., Any]:
-    def raw_call(*args: Any) -> Any:
-        return _call_untraced(fn, *args)
+def _dispatch_marker(
+    name: str,
+    args: Sequence[Any],
+    fallback: Callable[..., Any],
+    make_handler: Callable[[], Callable[..., Any]],
+    *,
+    nout: int = 1,
+    nin: int | None = None,
+    allow_vmap: bool = True,
+) -> Any:
+    if name not in _CUSTOM_HANDLERS:
+        handler = make_handler()
+        if not allow_vmap:
+            expected_ndims = tuple(a.ndim for a in args)
 
-    raw_call.__name__ = name
-    jitted = jax.jit(raw_call, inline=False)
+            def _checked(*cargs: Any, _fn: Callable[..., Any] = handler, _nd: tuple[int, ...] = expected_ndims) -> Any:
+                if any(c.ndim != n for c, n in zip(cargs, _nd, strict=True)):
+                    return None
+                return _fn(*cargs)
 
-    def dispatch(*args: Any) -> Any:
-        # Let JAX differentiate through the pure fallback body during grad/VJP/JVP
-        # while still firing fused Metal kernels on non-differentiated calls.
-        if _has_ad_tracer(args):
-            return raw_call(*args)
-        return jitted(*args)
-
-    return dispatch
+            handler = _checked
+        _register_custom(name, handler, nin=len(args) if nin is None else nin, nout=nout)
+    return _named_jit(name, fallback, allow_vmap=allow_vmap)(*args)
 
 
 # ---------------------------------------------------------------------------
@@ -1268,109 +1049,11 @@ def mark_windowed_attention(
     )
 
 
-def _valid_windowed_attn_shapes(
-    q: Any,
-    k: Any,
-    v: Any,
-    bias: Any,
-    mask: Any | None,
-    q_bias: Any | None,
-    gate: Any | None,
-    *,
-    window_queries: int,
-    window_keys: int,
-) -> bool:
-    if (
-        q is None
-        or k is None
-        or v is None
-        or bias is None
-        or q.ndim < 3
-        or k.shape != q.shape
-        or v.shape != q.shape
-        or q.shape[-1] != 32
-        or q.size == 0
-    ):
-        return False
-    batch = q.shape[:-3]
-    n_atoms, heads, width = q.shape[-3:]
-    if (
-        window_queries < 2
-        or window_queries % 2
-        or window_keys < window_queries
-        or window_keys % 2
-        or n_atoms <= 0
-        or n_atoms % window_queries
-    ):
-        return False
-    nw = n_atoms // window_queries
-    if (
-        bias.ndim < 4
-        or bias.ndim > len(batch) + 4
-        or bias.shape[-4:] != (nw, heads, window_queries, window_keys)
-        or not _can_broadcast_to(bias.shape, (*batch, nw, heads, window_queries, window_keys))
-    ):
-        return False
-    if mask is not None and (
-        mask.ndim < 1 or mask.shape[-1] != n_atoms or not _can_broadcast_to(mask.shape, (*batch, n_atoms))
-    ):
-        return False
-    if q_bias is not None and (q_bias.ndim > 2 or q_bias.size != heads * width):
-        return False
-    return gate is None or _can_broadcast_to(gate.shape, q.shape)
-
-
-def _valid_factored_swiglu_gather_shapes(
-    a: Any, b: Any, c: Any, hq: Any, ca: Any, cb: Any, ids: Any
-) -> bool:
-    if any(x is None for x in (a, b, c, hq, ca, cb, ids)):
-        return False
-    if hq.ndim < 2 or hq.size == 0 or hq.shape[-1] <= 0 or hq.shape[-1] % 2 != 0:
-        return False
-    batch = hq.shape[:-2]
-    n_atoms, two_h = hq.shape[-2:]
-    if ids.ndim != 1 or ids.shape != (n_atoms,):
-        return False
-    if a.ndim < 2 or a.shape[-2] <= 0 or a.shape != (*batch, a.shape[-2], two_h):
-        return False
-    t1 = a.shape[-2]
-    if b.ndim < 2 or c.shape != b.shape or b.shape[-2:] != (t1, two_h):
-        return False
-    b_prefix = b.shape[:-2]
-    if b_prefix != batch and not all(d == 1 for d in b_prefix):
-        return False
-    return ca.shape == (*batch, n_atoms) and cb.shape == (*batch, n_atoms)
-
-
-def _valid_weighted_rigid_align_shapes(src: Any, dst: Any, weights: Any) -> bool:
-    if (
-        src is None
-        or dst is None
-        or weights is None
-        or src.ndim < 2
-        or dst.shape != src.shape
-        or src.shape[-1] != 3
-        or src.size == 0
-    ):
-        return False
-    return (
-        1 <= weights.ndim <= src.ndim - 1
-        and weights.shape[-1] == src.shape[-2]
-        and _can_broadcast_to(weights.shape, src.shape[:-1])
-    )
-
-
 def _unpack_win_attn_args(
     args: Sequence[Any], *, has_mask: bool, has_q_bias: bool, has_gate: bool
 ) -> tuple[Any, Any, Any, Any, Any | None, Any | None, Any | None]:
-    q, k, v, bias = args[:4]
-    idx = 4
-    q_bias = args[idx] if has_q_bias else None
-    idx += int(has_q_bias)
-    gate = args[idx] if has_gate else None
-    idx += int(has_gate)
-    mask = args[idx] if has_mask else None
-    return q, k, v, bias, mask, q_bias, gate
+    q_bias, gate, mask = _unpack_optional_args(args, 4, (has_q_bias, has_gate, has_mask))
+    return args[0], args[1], args[2], args[3], mask, q_bias, gate
 
 
 def _register_windowed_attention_handler(
@@ -1491,30 +1174,24 @@ def mark_factored_swiglu_gather(
     fallback: Callable[..., Any],
 ) -> Any:
     """Emit a named ``jit`` node for fused token-to-atom gather + combine + SwiGLU on MLX."""
-    odt = jnp.dtype(out_dtype)
-    scale_f = float(inv_scale)
-    name = f"hpf_mlx_factored_swiglu_gather_{odt.name}_{_encode_eps(scale_f)}"
-    if name not in _CUSTOM_HANDLERS:
-        _register_factored_swiglu_gather_handler(name, inv_scale=scale_f, out_dtype_name=odt.name)
+    odt_name, scale_f = jnp.dtype(out_dtype).name, float(inv_scale)
 
-    return _named_jit(name, fallback)(a, b, c, hq, ca, cb, ids)
+    def _make() -> Callable[..., Any]:
+        def handler(*args: Any, _sc: float = scale_f, _dt: str = odt_name) -> Any:
+            from highpairformer import mlx as hpf
 
+            if not _valid_factored_swiglu_gather_shapes(*args) or (odt := getattr(mx, _dt, None)) is None:
+                return None
+            return hpf.factored_swiglu_gather(*args, inv_scale=_sc, out_dtype=odt)
 
-def _register_factored_swiglu_gather_handler(name: str, *, inv_scale: float, out_dtype_name: str) -> None:
-    def handler(*args: Any) -> Any:
-        from highpairformer import mlx as hpf
+        return handler
 
-        a, b, c, hq, ca, cb, ids = args
-        if not _valid_factored_swiglu_gather_shapes(a, b, c, hq, ca, cb, ids):
-            return None
-        odt = getattr(mx, out_dtype_name, None)
-        if odt is None:
-            return None
-        return hpf.factored_swiglu_gather(
-            a, b, c, hq, ca, cb, ids, inv_scale=inv_scale, out_dtype=odt
-        )
-
-    _register_custom(name, handler, nin=7, nout=1)
+    return _dispatch_marker(
+        f"hpf_mlx_factored_swiglu_gather_{odt_name}_{_encode_eps(scale_f)}",
+        (a, b, c, hq, ca, cb, ids),
+        fallback,
+        _make,
+    )
 
 
 def mark_weighted_rigid_align(
@@ -1527,23 +1204,18 @@ def mark_weighted_rigid_align(
 ) -> Any:
     """Emit a named ``jit`` node for single-kernel Metal weighted Kabsch rigid alignment on MLX."""
     mw = float(min_weight)
-    name = f"hpf_mlx_weighted_rigid_align_{_encode_eps(mw)}"
-    if name not in _CUSTOM_HANDLERS:
-        _register_weighted_rigid_align_handler(name, min_weight=mw)
 
-    return _named_jit(name, fallback)(src, dst, weights)
+    def _make() -> Callable[..., Any]:
+        def handler(s: Any, d: Any, w: Any, _mw: float = mw) -> Any:
+            from highpairformer import mlx as hpf
 
+            if not _valid_weighted_rigid_align_shapes(s, d, w):
+                return None
+            return hpf.weighted_rigid_align(s, d, w, min_weight=_mw)
 
-def _register_weighted_rigid_align_handler(name: str, *, min_weight: float) -> None:
-    def handler(*args: Any) -> Any:
-        from highpairformer import mlx as hpf
+        return handler
 
-        src, dst, weights = args
-        if not _valid_weighted_rigid_align_shapes(src, dst, weights):
-            return None
-        return hpf.weighted_rigid_align(src, dst, weights, min_weight=min_weight)
-
-    _register_custom(name, handler, nin=3, nout=1)
+    return _dispatch_marker(f"hpf_mlx_weighted_rigid_align_{_encode_eps(mw)}", (src, dst, weights), fallback, _make)
 
 
 def mark_token_atom_mean(
@@ -1556,19 +1228,18 @@ def mark_token_atom_mean(
 ) -> Any:
     """Emit a named ``jit`` node for single-pass Metal masked gather-mean on MLX."""
     eps_f = float(eps)
-    name = f"hpf_mlx_token_atom_mean_{_encode_eps(eps_f)}"
-    if name not in _CUSTOM_HANDLERS:
 
-        def handler(*args: Any, _eps: float = eps_f) -> Any:
+    def _make() -> Callable[..., Any]:
+        def handler(qa: Any, idxa: Any, mska: Any, _eps: float = eps_f) -> Any:
             from highpairformer.mlx import folding_ops
 
-            qa, idxa, mska = args
             if qa.ndim < 2 or idxa.ndim != 2 or mska.shape != idxa.shape:
                 return None
             return folding_ops.token_atom_mean(qa, idxa, mska, eps=_eps)
 
-        _register_custom(name, handler, nin=3, nout=1)
-    return _named_jit(name, fallback)(q, index, mask)
+        return handler
+
+    return _dispatch_marker(f"hpf_mlx_token_atom_mean_{_encode_eps(eps_f)}", (q, index, mask), fallback, _make)
 
 
 def mark_outer_product_mean(
@@ -1585,54 +1256,31 @@ def mark_outer_product_mean(
     fallback: Callable[..., Any],
 ) -> Any:
     """Emit a named ``jit`` node for chunked-GEMM + Metal epilogue OPM on MLX (no scan/DUS)."""
-    has_w = proj_weight is not None
-    has_b = proj_bias is not None
-    has_add = add_to is not None
-    has_sc = scale is not None
+    opt_vals = (proj_weight, proj_bias, add_to, scale)
+    opt_flags = tuple(x is not None for x in opt_vals)
     cs = 0 if chunk_size is None else int(chunk_size)
-    name = f"hpf_mlx_opm_{int(has_w)}_{int(has_b)}_{int(bias_div_num)}_{int(has_add)}_{int(has_sc)}_{cs}"
-    opt_flags = (has_w, has_b, has_add, has_sc)
-    if name not in _CUSTOM_HANDLERS:
+    tag = f"{int(opt_flags[0])}_{int(opt_flags[1])}_{int(bias_div_num)}_{int(opt_flags[2])}_{int(opt_flags[3])}_{cs}"
 
+    def _make() -> Callable[..., Any]:
         def handler(*args: Any, _flags: tuple[bool, ...] = opt_flags, _bdn: bool = bias_div_num, _cs: int = cs) -> Any:
             from highpairformer.mlx import folding_ops
 
-            aa, ba, da = args[0], args[1], args[2]
+            aa, ba, da = args[:3]
             if aa.ndim != 3 or ba.ndim != 3 or da.ndim != 2:
                 return None
-            it = iter(args[3:])
-            pw = next(it) if _flags[0] else None
-            pb = next(it) if _flags[1] else None
-            ad = next(it) if _flags[2] else None
-            sc = next(it) if _flags[3] else None
+            pw, pb, ad, sc = _unpack_optional_args(args, 3, _flags)
             return folding_ops.outer_product_mean(
-                aa,
-                ba,
-                da,
-                pw,
-                pb,
-                bias_div_num=_bdn,
-                add_to=ad,
-                scale=sc,
-                chunk_size=_cs if _cs > 0 else None,
+                aa, ba, da, pw, pb, bias_div_num=_bdn, add_to=ad, scale=sc, chunk_size=_cs if _cs > 0 else None
             )
 
-        _register_custom(name, handler, nin=3 + sum(opt_flags), nout=1)
-
-    packed: list[Any] = [a, b, denom]
-    for flag, val in zip(opt_flags, (proj_weight, proj_bias, add_to, scale), strict=True):
-        if flag:
-            packed.append(val)
+        return handler
 
     def _ref(*xs: Any) -> Any:
-        it = iter(xs[3:])
-        pw = next(it) if has_w else None
-        pb = next(it) if has_b else None
-        ad = next(it) if has_add else None
-        sc = next(it) if has_sc else None
-        return fallback(xs[0], xs[1], xs[2], pw, pb, ad, sc)
+        return fallback(*xs[:3], *_unpack_optional_args(xs, 3, opt_flags))
 
-    return _named_jit(name, _ref)(*packed)
+    return _dispatch_marker(
+        f"hpf_mlx_opm_{tag}", _pack_optional_args((a, b, denom), *opt_vals), _ref, _make, allow_vmap=False
+    )
 
 
 def mark_triattn(
@@ -1816,7 +1464,15 @@ _SCATTER_KINDS: dict[str, str] = {
 }
 _CUSTOM_AD_CALL_PRIMS = ("custom_jvp_call", "custom_vjp_call")
 _CUSTOM_DISPATCH_PRIMS = ("jit", *_CUSTOM_AD_CALL_PRIMS)
-_WRAPPER_PRIMS = (*_CUSTOM_AD_CALL_PRIMS, "remat2", "eval_jaxpr", "closed_call", "linear_call", "hpf_linear_call")
+_WRAPPER_PRIMS = (
+    *_CUSTOM_AD_CALL_PRIMS,
+    "custom_vmap_call",
+    "remat2",
+    "eval_jaxpr",
+    "closed_call",
+    "linear_call",
+    "hpf_linear_call",
+)
 _HEAVY_CUSTOM_PREFIXES = ("hpf_mlx_trimul_", "hpf_mlx_triattn_", "hpf_mlx_swiglu_")
 # A heavy custom op's outputs this large are evaluated eagerly so the lazy graph does not hold them.
 _FLUSH_BYTES = 16 << 20
@@ -2311,11 +1967,6 @@ def _dot_general(lhs: Any, rhs: Any, *, dimension_numbers: Any, preferred_elemen
     if out.dtype != target_dtype:
         out = out.astype(target_dtype)
     return out
-
-
-def _is_key_var(atom: Any) -> bool:
-    aval = getattr(atom, "aval", None)
-    return aval is not None and jax.dtypes.issubdtype(aval.dtype, jax.dtypes.prng_key)
 
 
 def _broadcast_in_dim(
@@ -2924,13 +2575,6 @@ _BUILTIN_JIT_OVERRIDES: dict[str, Callable[..., Any]] = {
 # Core Jaxpr evaluator
 
 
-def _unwrap_subjaxpr(eqn: Any) -> tuple[Jaxpr | None, Sequence[Any]]:
-    sub = eqn.params.get("call_jaxpr") or eqn.params.get("jaxpr") or eqn.params.get("callee")
-    if isinstance(sub, ClosedJaxpr):
-        return sub.jaxpr, sub.consts
-    return sub, ()
-
-
 def _eval_eqn(
     eqn: Any,
     vals: list[Any],
@@ -3273,14 +2917,7 @@ def _eval_eqn(
         return _eval_scan(p, vals, scan_depth=scan_depth, in_compile=in_compile, cache=cache, pending=pending)
 
     if name == "platform_index":
-        platforms = p["platforms"]
-        if "cpu" in platforms:
-            idx = platforms.index("cpu")
-        elif "default" in platforms:
-            idx = platforms.index("default")
-        else:
-            idx = len(platforms) - 1
-        return [mx.array(idx, dtype=mx.int32)]
+        return [mx.array(_resolve_platform_index(p["platforms"]), dtype=mx.int32)]
 
     if name == "cond":
         branches = p["branches"]
@@ -3352,53 +2989,12 @@ class _ExecCache:
         return self.constants[key]
 
 
-def _unpack_scan_vars(params: dict[str, Any], seq: Sequence[Any]) -> tuple[list[Any], list[Any], list[Any]]:
-    if "ft_in" in params:
-        consts_t, carry_t, xs_t = params["ft_in"].update(seq).unpack()
-        return list(consts_t), list(carry_t), list(xs_t)
-    num_consts = params["num_consts"]
-    num_carry = params["num_carry"]
-    return list(seq[:num_consts]), list(seq[num_consts : num_consts + num_carry]), list(seq[num_consts + num_carry :])
-
-
-def _subjaxpr_has_prim(jaxpr: Jaxpr, prim_name: str) -> bool:
-    for e in jaxpr.eqns:
-        n = e.primitive.name
-        if n == prim_name:
-            return True
-        if n in _CUSTOM_DISPATCH_PRIMS or n in _WRAPPER_PRIMS:
-            callee, _ = _unwrap_subjaxpr(e)
-            if callee is not None and _subjaxpr_has_prim(callee, prim_name):
-                return True
-        elif n == "scan" and _subjaxpr_has_prim(e.params["jaxpr"].jaxpr, prim_name):
-            return True
-    return False
-
-
-def _is_primal_builtin(jit_name: str, eqn: Any) -> bool:
-    sub = eqn.params["jaxpr"].jaxpr
-    if jit_name == "silu":
-        return _subjaxpr_has_prim(sub, "logistic")
-    if jit_name == "relu":
-        return _subjaxpr_has_prim(sub, "max")
-    if jit_name == "softplus":
-        return _subjaxpr_has_prim(sub, "log1p") or _subjaxpr_has_prim(sub, "exp") or _subjaxpr_has_prim(sub, "log")
-    return False
-
-
 def _is_channel_vec(aval: Any, channels: int) -> bool:
-    return (
-        aval is not None
-        and getattr(aval, "ndim", -1) >= 1
-        and aval.size == channels
-        and aval.shape[-1] == channels
-    )
+    return aval is not None and getattr(aval, "ndim", -1) >= 1 and aval.size == channels and aval.shape[-1] == channels
 
 
-def _can_broadcast_to(src: tuple[int, ...], dst: tuple[int, ...]) -> bool:
-    if len(src) > len(dst):
-        return False
-    return all(s == 1 or s == d for s, d in zip(src, dst[len(dst) - len(src) :], strict=True))
+def _avals(seq: Sequence[Any]) -> tuple[Any, ...]:
+    return tuple(getattr(v, "aval", None) for v in seq)
 
 
 def _validate_biased_attn_avals(
@@ -3450,14 +3046,21 @@ def _validate_triattn_avals(
     return lead, n, h, sq, sk
 
 
+def _bcast_grad_ok(src_a: Any, grad_a: Any, full_shape: tuple[int, ...]) -> bool:
+    return (
+        src_a is not None
+        and grad_a is not None
+        and grad_a.dtype == src_a.dtype
+        and _can_broadcast_to(src_a.shape, grad_a.shape)
+        and _can_broadcast_to(grad_a.shape, full_shape)
+    )
+
+
 def _matches_attention_custom(jname: str, eqn: Any, sub: Jaxpr) -> str | None:
-    q_aval, k_aval, v_aval, bias_aval = (getattr(v, "aval", None) for v in eqn.invars[:4])
+    q_aval, k_aval, v_aval, bias_aval = _avals(eqn.invars[:4])
     out_aval = getattr(eqn.outvars[0], "aval", None)
     if (
-        q_aval is None
-        or k_aval is None
-        or v_aval is None
-        or bias_aval is None
+        any(a is None for a in (q_aval, k_aval, v_aval, bias_aval))
         or out_aval != q_aval
         or q_aval.dtype not in (jnp.float16, jnp.bfloat16, jnp.float32)
         or k_aval.shape != v_aval.shape
@@ -3470,10 +3073,7 @@ def _matches_attention_custom(jname: str, eqn: Any, sub: Jaxpr) -> str | None:
         if dims is None:
             return None
         lead, h, sq, _ = dims
-        if len(eqn.outvars) == 2:
-            lse_aval = getattr(eqn.outvars[1], "aval", None)
-            if lse_aval is None or lse_aval.shape != (*lead, h, sq, 1) or lse_aval.dtype != jnp.float32:
-                return None
+        stat_shape: tuple[int, ...] = (*lead, h, sq, 1)
     else:
         parts = jname.split("_")
         dims = _validate_triattn_avals(
@@ -3482,23 +3082,17 @@ def _matches_attention_custom(jname: str, eqn: Any, sub: Jaxpr) -> str | None:
         if dims is None:
             return None
         lead, n, h, sq, _ = dims
-        if len(eqn.outvars) in (2, 3):
-            stat_shape = (*lead, n, h, sq, 1)
-            for stat_var in eqn.outvars[1:]:
-                s_aval = getattr(stat_var, "aval", None)
-                if s_aval is None or s_aval.shape != stat_shape or s_aval.dtype != jnp.float32:
-                    return None
+        stat_shape = (*lead, n, h, sq, 1)
+    if any(s is None or s.shape != stat_shape or s.dtype != jnp.float32 for s in _avals(eqn.outvars[1:])):
+        return None
     return jname if _subjaxpr_has_prim(sub, "exp") else None
 
 
 def _matches_attention_bwd_custom(jname: str, eqn: Any) -> str | None:
-    q_aval, k_aval, v_aval, bias_aval = (getattr(v, "aval", None) for v in eqn.invars[:4])
-    out_avals = tuple(getattr(v, "aval", None) for v in eqn.outvars)
+    q_aval, k_aval, v_aval, bias_aval, out_in_aval, lse_aval, dout_aval = _avals(eqn.invars[:7])
+    out_avals = _avals(eqn.outvars)
     if (
-        q_aval is None
-        or k_aval is None
-        or v_aval is None
-        or bias_aval is None
+        any(a is None for a in (q_aval, k_aval, v_aval, bias_aval, lse_aval))
         or len(out_avals) != 4
         or out_avals[:3] != (q_aval, k_aval, v_aval)
         or out_avals[3] is None
@@ -3506,14 +3100,12 @@ def _matches_attention_bwd_custom(jname: str, eqn: Any) -> str | None:
         or not _can_broadcast_to(bias_aval.shape, out_avals[3].shape)
         or q_aval.dtype not in (jnp.float16, jnp.bfloat16, jnp.float32)
         or k_aval.shape != v_aval.shape
+        or out_in_aval != q_aval
+        or dout_aval != q_aval
+        or lse_aval.dtype != jnp.float32
     ):
         return None
     db_out_aval = out_avals[3]
-    out_in_aval = getattr(eqn.invars[4], "aval", None)
-    lse_aval = getattr(eqn.invars[5], "aval", None)
-    dout_aval = getattr(eqn.invars[6], "aval", None)
-    if out_in_aval != q_aval or dout_aval != q_aval or lse_aval is None or lse_aval.dtype != jnp.float32:
-        return None
     if jname.startswith("hpf_mlx_biased_attn_bwd_"):
         has_mask = len(eqn.invars) == 8
         mask_aval = getattr(eqn.invars[7], "aval", None) if has_mask else None
@@ -3548,25 +3140,13 @@ def _matches_attention_bwd_custom(jname: str, eqn: Any) -> str | None:
 
 def _matches_swiglu_bwd_custom(jname: str, eqn: Any) -> str | None:
     has_update = len(eqn.invars) == 7
-    x_aval = getattr(eqn.invars[0], "aval", None)
-    u_aval = getattr(eqn.invars[1], "aval", None) if has_update else None
-    nw_idx = 2 if has_update else 1
-    nw_aval = getattr(eqn.invars[nw_idx], "aval", None)
-    nb_aval = getattr(eqn.invars[nw_idx + 1], "aval", None)
-    w12_aval = getattr(eqn.invars[-3], "aval", None)
-    w3_aval = getattr(eqn.invars[-2], "aval", None)
-    dout_aval = getattr(eqn.invars[-1], "aval", None)
-    out_avals = tuple(getattr(v, "aval", None) for v in eqn.outvars)
-    if (
-        x_aval is None
-        or nw_aval is None
-        or nb_aval is None
-        or w12_aval is None
-        or w3_aval is None
-        or dout_aval is None
-        or any(a is None for a in out_avals)
-    ):
+    in_avals, out_avals = _avals(eqn.invars), _avals(eqn.outvars)
+    if any(a is None for a in in_avals) or any(a is None for a in out_avals):
         return None
+    x_aval = in_avals[0]
+    u_aval, nw_aval, nb_aval, w12_aval, w3_aval, dout_aval = _unpack_optional_args(
+        in_avals, 1, (has_update, True, True, True, True, True)
+    )
     supported = (jnp.float16, jnp.bfloat16, jnp.float32)
     if (
         x_aval.ndim < 2
@@ -3574,14 +3154,10 @@ def _matches_swiglu_bwd_custom(jname: str, eqn: Any) -> str | None:
         or dout_aval.shape != x_aval.shape
         or dout_aval.dtype not in supported
         or out_avals[0] != x_aval
-    ):
-        return None
-    if has_update and (
-        u_aval is None or u_aval.shape != x_aval.shape or u_aval.dtype not in supported or out_avals[1] != u_aval
+        or (has_update and (u_aval.shape != x_aval.shape or u_aval.dtype not in supported or out_avals[1] != u_aval))
     ):
         return None
     dnw_aval, dnb_aval, dw12_aval, dw3_aval = out_avals[-4:]
-    assert dnw_aval is not None and dnb_aval is not None and dw12_aval is not None and dw3_aval is not None
     if dw3_aval.ndim < 2 or dw12_aval.ndim != dw3_aval.ndim:
         return None
     vlead = dw3_aval.shape[:-2]
@@ -3599,15 +3175,12 @@ def _matches_swiglu_bwd_custom(jname: str, eqn: Any) -> str | None:
     ):
         return None
     nbatch = math.prod(vlead) if vlead else 1
-    if not _valid_bwd_norm_avals(((nw_aval, dnw_aval), (nb_aval, dnb_aval)), c, nbatch):
-        return None
-    return jname
+    return jname if _valid_bwd_norm_avals(((nw_aval, dnw_aval), (nb_aval, dnb_aval)), c, nbatch) else None
 
 
 def _matches_trimul_bwd_custom(jname: str, eqn: Any) -> str | None:
     has_mask = len(eqn.invars) == 21
-    in_avals = [getattr(v, "aval", None) for v in eqn.invars]
-    out_avals = [getattr(v, "aval", None) for v in eqn.outvars]
+    in_avals, out_avals = _avals(eqn.invars), _avals(eqn.outvars)
     if any(a is None for a in in_avals) or any(a is None for a in out_avals):
         return None
     z_aval = in_avals[0]
@@ -3615,15 +3188,8 @@ def _matches_trimul_bwd_custom(jname: str, eqn: Any) -> str | None:
     out_a, xn_a, mean_in_a, rstd_in_a, packed_a, mixed_a, mn_a, mean_out_a, rstd_out_a, g_out_a = in_avals[9:19]
     dout_aval = in_avals[19]
     dz_a, dnw_in_a, dnb_in_a, dwp_in_a, dwg_in_a, dnw_out_a, dnb_out_a, dwp_out_a, dwg_out_a = out_avals
-    assert z_aval is not None and dout_aval is not None and dz_a is not None
-    assert wp_in_a is not None and wg_in_a is not None and wp_out_a is not None and wg_out_a is not None
-    assert dwp_in_a is not None and dwg_in_a is not None and dwp_out_a is not None and dwg_out_a is not None
-    assert out_a is not None and xn_a is not None and mean_in_a is not None and rstd_in_a is not None
-    assert packed_a is not None and mixed_a is not None and mn_a is not None
-    assert mean_out_a is not None and rstd_out_a is not None and g_out_a is not None
-    supported = (jnp.float32, jnp.float16, jnp.bfloat16)
     if (
-        z_aval.dtype not in supported
+        z_aval.dtype not in (jnp.float32, jnp.float16, jnp.bfloat16)
         or dout_aval.shape != z_aval.shape
         or dz_a.shape != z_aval.shape
         or dz_a.dtype != z_aval.dtype
@@ -3638,23 +3204,22 @@ def _matches_trimul_bwd_custom(jname: str, eqn: Any) -> str | None:
     if n != n2 or n <= 0 or not (0 < c <= 512):
         return None
     rows = n * n
-    if (
-        out_a.shape != z_aval.shape
-        or xn_a.shape != (*vlead, rows, c)
-        or mean_in_a.shape != (*vlead, rows)
-        or rstd_in_a.shape != (*vlead, rows)
-        or packed_a.shape != (*vlead, 2 * c, n, n)
-        or mixed_a.shape != (*vlead, c, n, n)
-        or mn_a.shape != (*vlead, rows, c)
-        or mean_out_a.shape != (*vlead, rows)
-        or rstd_out_a.shape != (*vlead, rows)
-        or g_out_a.shape != (*vlead, rows, c)
-    ):
+    expected_saved = (
+        (out_a, z_aval.shape),
+        (xn_a, (*vlead, rows, c)),
+        (mean_in_a, (*vlead, rows)),
+        (rstd_in_a, (*vlead, rows)),
+        (packed_a, (*vlead, 2 * c, n, n)),
+        (mixed_a, (*vlead, c, n, n)),
+        (mn_a, (*vlead, rows, c)),
+        (mean_out_a, (*vlead, rows)),
+        (rstd_out_a, (*vlead, rows)),
+        (g_out_a, (*vlead, rows, c)),
+    )
+    if any(a.shape != shp for a, shp in expected_saved):
         return None
-    if has_mask:
-        mask_a = in_avals[20]
-        if mask_a is None or mask_a.shape not in ((n, n), (*vlead, n, n)):
-            return None
+    if has_mask and in_avals[20].shape not in ((n, n), (*vlead, n, n)):
+        return None
     for w_a, dw_a, tail in (
         (wp_in_a, dwp_in_a, (2 * c, c)),
         (wg_in_a, dwg_in_a, (2 * c, c)),
@@ -3664,11 +3229,8 @@ def _matches_trimul_bwd_custom(jname: str, eqn: Any) -> str | None:
         if dw_a.shape != (*vlead, *tail) or dw_a.dtype != w_a.dtype or w_a.shape not in (tail, (*vlead, *tail)):
             return None
     nbatch = math.prod(vlead) if vlead else 1
-    if not _valid_bwd_norm_avals(
-        ((nw_in_a, dnw_in_a), (nb_in_a, dnb_in_a), (nw_out_a, dnw_out_a), (nb_out_a, dnb_out_a)), c, nbatch
-    ):
-        return None
-    return jname
+    norms = ((nw_in_a, dnw_in_a), (nb_in_a, dnb_in_a), (nw_out_a, dnw_out_a), (nb_out_a, dnb_out_a))
+    return jname if _valid_bwd_norm_avals(norms, c, nbatch) else None
 
 
 def _unwrap_passthrough_custom_ad(eqn: Any) -> Any:
@@ -3804,8 +3366,8 @@ def _matches_custom(eqn: Any) -> str | None:
         ):
             return None
         if is_bwd:
-            out_in, lse_in, dout_in = (getattr(eqn.invars[n_prim + i], "aval", None) for i in range(3))
-            out_avals = tuple(getattr(v, "aval", None) for v in eqn.outvars)
+            out_in, lse_in, dout_in = _avals(eqn.invars[n_prim : n_prim + 3])
+            out_avals = _avals(eqn.outvars)
             if (
                 out_in != q_aval
                 or dout_in != q_aval
@@ -3816,39 +3378,15 @@ def _matches_custom(eqn: Any) -> str | None:
                 or out_avals[:3] != (q_aval, k_aval, v_aval)
             ):
                 return None
-            db_a = out_avals[3]
             batch = q_aval.shape[:-3]
             nw, h_dim = q_aval.shape[-3] // wq, q_aval.shape[-2]
-            if (
-                db_a is None
-                or bias_aval is None
-                or db_a.dtype != bias_aval.dtype
-                or not _can_broadcast_to(bias_aval.shape, db_a.shape)
-                or not _can_broadcast_to(db_a.shape, (*batch, nw, h_dim, wq, wk))
-            ):
+            dqb_a, dg_a = _unpack_optional_args(out_avals, 4, (has_q_bias, has_gate))
+            if not _bcast_grad_ok(bias_aval, out_avals[3], (*batch, nw, h_dim, wq, wk)):
                 return None
-            o_idx = 4
-            if has_q_bias:
-                dqb_a = out_avals[o_idx]
-                o_idx += 1
-                if (
-                    dqb_a is None
-                    or qb_aval is None
-                    or dqb_a.dtype != qb_aval.dtype
-                    or not _can_broadcast_to(qb_aval.shape, dqb_a.shape)
-                    or not _can_broadcast_to(dqb_a.shape, (*batch, h_dim, 32))
-                ):
-                    return None
-            if has_gate:
-                dg_a = out_avals[o_idx]
-                if (
-                    dg_a is None
-                    or gate_aval is None
-                    or dg_a.dtype != gate_aval.dtype
-                    or not _can_broadcast_to(gate_aval.shape, dg_a.shape)
-                    or not _can_broadcast_to(dg_a.shape, q_aval.shape)
-                ):
-                    return None
+            if has_q_bias and not _bcast_grad_ok(qb_aval, dqb_a, (*batch, h_dim, 32)):
+                return None
+            if has_gate and not _bcast_grad_ok(gate_aval, dg_a, q_aval.shape):
+                return None
             return jname
         out_aval = getattr(eqn.outvars[0], "aval", None)
         if out_aval != q_aval:
@@ -3860,7 +3398,7 @@ def _matches_custom(eqn: Any) -> str | None:
         return jname if _subjaxpr_has_prim(sub, "exp") else None
     if jname.startswith("hpf_mlx_factored_swiglu_gather_"):
         odt_name = jname.removeprefix("hpf_mlx_factored_swiglu_gather_").split("_", 1)[0]
-        a_aval, b_aval, c_aval, hq_aval, ca_aval, cb_aval, ids_aval = (getattr(v, "aval", None) for v in eqn.invars)
+        a_aval, b_aval, c_aval, hq_aval, ca_aval, cb_aval, ids_aval = _avals(eqn.invars)
         out_aval = getattr(eqn.outvars[0], "aval", None)
         if (
             out_aval is None
@@ -3872,7 +3410,7 @@ def _matches_custom(eqn: Any) -> str | None:
             return None
         return jname if _subjaxpr_has_prim(sub, "logistic") else None
     if jname.startswith("hpf_mlx_weighted_rigid_align_"):
-        src_aval, dst_aval, w_aval = (getattr(v, "aval", None) for v in eqn.invars)
+        src_aval, dst_aval, w_aval = _avals(eqn.invars)
         out_aval = getattr(eqn.outvars[0], "aval", None)
         if (
             src_aval is None
@@ -3883,17 +3421,13 @@ def _matches_custom(eqn: Any) -> str | None:
             return None
         return jname if (_subjaxpr_has_prim(sub, "eigh") or _subjaxpr_has_prim(sub, "scan")) else None
     if jname.startswith("hpf_mlx_token_atom_mean_"):
-        from highpairformer.jax import _mlx_fusion
-
-        if _mlx_fusion._is_ad_eqn(eqn):
+        if _is_ad_eqn(eqn):
             return None
-        q_a, idx_a, msk_a = (getattr(v, "aval", None) for v in eqn.invars)
+        q_a, idx_a, msk_a = _avals(eqn.invars)
         out_a = getattr(eqn.outvars[0], "aval", None)
         if (
-            q_a is None
-            or idx_a is None
-            or msk_a is None
-            or out_a is None
+            out_a is None
+            or any(a is None for a in (q_a, idx_a, msk_a))
             or q_a.ndim < 2
             or idx_a.ndim != 2
             or msk_a.shape != idx_a.shape
@@ -3903,21 +3437,18 @@ def _matches_custom(eqn: Any) -> str | None:
             return None
         return jname
     if jname.startswith("hpf_mlx_opm_"):
-        from highpairformer.jax import _mlx_fusion
-
-        if _mlx_fusion._is_ad_eqn(eqn):
+        if _is_ad_eqn(eqn):
             return None
         parts = jname.removeprefix("hpf_mlx_opm_").split("_")
         if len(parts) < 6:
             return None
         has_w, has_b, has_add, has_sc = parts[0] == "1", parts[1] == "1", parts[3] == "1", parts[4] == "1"
-        a_a, b_a, d_a = (getattr(v, "aval", None) for v in eqn.invars[:3])
+        in_avals = _avals(eqn.invars)
+        a_a, b_a, d_a = in_avals[:3]
         out_a = getattr(eqn.outvars[0], "aval", None)
         if (
-            a_a is None
-            or b_a is None
-            or d_a is None
-            or out_a is None
+            out_a is None
+            or any(a is None for a in (a_a, b_a, d_a))
             or a_a.ndim != 3
             or b_a.ndim != 3
             or d_a.ndim != 2
@@ -3925,25 +3456,18 @@ def _matches_custom(eqn: Any) -> str | None:
             or d_a.shape != (a_a.shape[1], b_a.shape[1])
         ):
             return None
-        it = iter(getattr(v, "aval", None) for v in eqn.invars[3:])
-        pw_a = next(it) if has_w else None
-        pb_a = next(it) if has_b else None
-        ad_a = next(it) if has_add else None
-        sc_a = next(it) if has_sc else None
+        pw_a, pb_a, ad_a, sc_a = _unpack_optional_args(in_avals, 3, (has_w, has_b, has_add, has_sc))
         cd = a_a.shape[2] * b_a.shape[2]
         c_out = pw_a.shape[0] if (pw_a is not None and pw_a.ndim == 2) else cd
-        if has_w and (pw_a is None or pw_a.ndim != 2 or pw_a.shape[1] != cd):
-            return None
-        if has_b and (pb_a is None or pb_a.shape != (c_out,)):
-            return None
-        if has_add and (ad_a is None or ad_a.shape != (a_a.shape[1], b_a.shape[1], c_out)):
-            return None
-        if has_sc and (sc_a is None or math.prod(sc_a.shape) != 1):
+        if (
+            (has_w and (pw_a is None or pw_a.ndim != 2 or pw_a.shape[1] != cd))
+            or (has_b and (pb_a is None or pb_a.shape != (c_out,)))
+            or (has_add and (ad_a is None or ad_a.shape != (a_a.shape[1], b_a.shape[1], c_out)))
+            or (has_sc and (sc_a is None or math.prod(sc_a.shape) != 1))
+        ):
             return None
         want_dt = ad_a.dtype if ad_a is not None else a_a.dtype
-        if out_a.shape != (a_a.shape[1], b_a.shape[1], c_out) or out_a.dtype != want_dt:
-            return None
-        return jname
+        return jname if (out_a.shape == (a_a.shape[1], b_a.shape[1], c_out) and out_a.dtype == want_dt) else None
     return jname
 
 
@@ -4000,16 +3524,6 @@ def _register_ln_handler(name: str, *, has_weight: bool, has_bias: bool, out_dty
     _register_custom(name, handler, nin=1 + int(has_weight) + int(has_bias), nout=1)
 
 
-def _scalar_literal(atom: Any) -> float | None:
-    if not isinstance(atom, Literal):
-        return None
-    arr = np.asarray(atom.val)
-    if arr.ndim != 0 or not np.issubdtype(arr.dtype, np.floating):
-        return None
-    val = float(arr.item())
-    return val if math.isfinite(val) else None
-
-
 def _fuse_layer_norms(
     eqns: Sequence[Any],
     uses: dict[Var, list[tuple[int, int]]],
@@ -4018,24 +3532,7 @@ def _fuse_layer_norms(
     overrides: dict[int, tuple[str, list[Any], list[Var]]],
 ) -> None:
     """Fuse unfused last-axis LayerNorm subgraphs into ``LN_HALF`` / ``mx.fast.layer_norm``."""
-    defs: dict[Var, int] = {
-        v: idx for idx, eqn in enumerate(eqns) for v in eqn.outvars if isinstance(v, Var)
-    }
-
-    def get_def(v: Any, expected_uses: int = 1) -> tuple[int, Any] | None:
-        if not isinstance(v, Var) or v in outvar_set or len(uses.get(v, ())) != expected_uses:
-            return None
-        idx = defs.get(v)
-        return None if idx is None else (idx, eqns[idx])
-
-    def is_square(eqn: Any) -> bool:
-        return eqn.primitive.name == "square" or (eqn.primitive.name == "integer_pow" and eqn.params.get("y") == 2)
-
-    def single_use(v: Var) -> tuple[int, int, Any] | None:
-        if v in outvar_set or len(uses.get(v, ())) != 1:
-            return None
-        u_idx, u_slot = uses[v][0]
-        return u_idx, u_slot, eqns[u_idx]
+    defs: dict[Var, int] = {v: idx for idx, eqn in enumerate(eqns) for v in eqn.outvars if isinstance(v, Var)}
 
     def unwrap_1d_param(atom: Any, ndim: int, channels: int) -> tuple[Var, list[int]] | None:
         if not isinstance(atom, Var):
@@ -4056,9 +3553,8 @@ def _fuse_layer_norms(
             if not isinstance(src, Var):
                 return None
             pname = deqn.primitive.name
-            ok = (
-                (pname == "broadcast_in_dim" and tuple(deqn.params["broadcast_dimensions"]) == (ndim - 1,))
-                or (pname == "convert_element_type" and jnp.issubdtype(src.aval.dtype, jnp.floating))
+            ok = (pname == "broadcast_in_dim" and tuple(deqn.params["broadcast_dimensions"]) == (ndim - 1,)) or (
+                pname == "convert_element_type" and jnp.issubdtype(src.aval.dtype, jnp.floating)
             )
             if not ok:
                 return None
@@ -4067,68 +3563,14 @@ def _fuse_layer_norms(
             cur = src
         return None
 
-    def is_mean_last_axis(var: Any, expected_in: Var, ndim: int, c: int, *, root_uses: int = 1) -> list[int] | None:
-        """Check `mean(expected_in, axis=-1, keepdims=True)` in `div(bcast(sum))` or `bcast(div(sum))` form."""
-
-        def unwrap_scale(v: Any, max_uses: int = 1) -> tuple[Any, int] | None:
-            hit = get_def(v, max_uses)
-            if hit is None:
-                return None
-            idx, eqn = hit
-            if eqn.primitive.name == "div":
-                scale = _scalar_literal(eqn.invars[1])
-                if scale is not None and abs(scale - float(c)) <= 1e-6 * max(1.0, float(c)):
-                    return eqn.invars[0], idx
-            elif eqn.primitive.name == "mul":
-                inv_c = 1.0 / float(c)
-                for slot in (1, 0):
-                    s = _scalar_literal(eqn.invars[slot])
-                    if s is not None and abs(s - inv_c) <= 1e-5 * inv_c:
-                        return eqn.invars[1 - slot], idx
-            return None
-
-        def unwrap_bcast(v: Any, max_uses: int = 1) -> tuple[Any, int] | None:
-            hit = get_def(v, max_uses)
-            if hit is None:
-                return None
-            idx, eqn = hit
-            if eqn.primitive.name == "broadcast_in_dim" and tuple(eqn.params["broadcast_dimensions"]) == tuple(
-                range(ndim - 1)
-            ):
-                return eqn.invars[0], idx
-            return None
-
-        for first, second in ((unwrap_scale, unwrap_bcast), (unwrap_bcast, unwrap_scale)):
-            s1 = first(var, root_uses)
-            if s1 is None:
-                continue
-            s2 = second(s1[0], 1)
-            if s2 is None:
-                continue
-            red = get_def(s2[0])
-            if red is None:
-                return None
-            red_idx, red_eqn = red
-            if (
-                red_eqn.primitive.name == "reduce_sum"
-                and tuple(red_eqn.params["axes"]) == (ndim - 1,)
-                and red_eqn.invars[0] is expected_in
-            ):
-                return [red_idx, s2[1], s1[1]]
-            return None
-        return None
-
     for rsqrt_idx, rsqrt_eqn in enumerate(eqns):
         if rsqrt_eqn.primitive.name != "rsqrt" or rsqrt_idx in skip or rsqrt_idx in overrides:
             continue
-        mul_hit = single_use(rsqrt_eqn.outvars[0])
-        add_hit = get_def(rsqrt_eqn.invars[0])
-        if mul_hit is None or add_hit is None:
+        mul_hit = _single_var_use(rsqrt_eqn.outvars[0], eqns, uses, outvar_set)
+        add_hit = _get_var_def(rsqrt_eqn.invars[0], eqns, defs, uses, outvar_set)
+        if mul_hit is None or add_hit is None or add_hit[1].primitive.name != "add":
             continue
-
         add_eps_idx, add_eps_eqn = add_hit
-        if add_eps_eqn.primitive.name != "add":
-            continue
         eps_pair = next(
             (
                 (add_eps_eqn.invars[1 - slot], val)
@@ -4137,79 +3579,30 @@ def _fuse_layer_norms(
             ),
             None,
         )
-        if eps_pair is None:
+        mul_norm_idx, mul_norm_slot, mul_norm_eqn = mul_hit
+        if eps_pair is None or mul_norm_eqn.primitive.name != "mul":
             continue
         var_var, eps_val = eps_pair
-
-        mul_norm_idx, mul_norm_slot, mul_norm_eqn = mul_hit
-        if mul_norm_eqn.primitive.name != "mul":
-            continue
         centered_var = mul_norm_eqn.invars[1 - mul_norm_slot]
-        if not isinstance(centered_var, Var) or centered_var in outvar_set:
-            continue
-        centered_uses = uses.get(centered_var, ())
-        c_aval = getattr(centered_var, "aval", None)
-        if c_aval is None or c_aval.ndim < 1 or c_aval.dtype != jnp.float32:
+        if (
+            not isinstance(centered_var, Var)
+            or (c_aval := getattr(centered_var, "aval", None)) is None
+            or c_aval.ndim < 1
+            or c_aval.dtype != jnp.float32
+        ):
             continue
         ndim, channels = c_aval.ndim, int(c_aval.shape[-1])
         if channels <= 0:
             continue
 
-        sub_idx = defs.get(centered_var)
-        if sub_idx is None or eqns[sub_idx].primitive.name != "sub":
-            continue
-        x32_var, mean_var = eqns[sub_idx].invars
-        if not isinstance(x32_var, Var):
-            continue
-
-        # Support both shared `centered = x - mean` (2 uses) and duplicated
-        # `sub(x, mean)` (e.g. `var = mean((x - mean)**2); (x - mean) * rsqrt(...)`).
-        extra_sub_idx: int | None = None
-        if len(centered_uses) == 2:
-            sq_candidates = [u_idx for u_idx, _ in centered_uses if u_idx != mul_norm_idx]
-            if len(sq_candidates) != 1:
-                continue
-            sq_idx = sq_candidates[0]
-        elif len(centered_uses) == 1:
-            sq_idx = -1
-            for u_idx, u_slot in uses.get(x32_var, ()):
-                if u_idx == sub_idx or u_slot != 0:
-                    continue
-                cand_eqn = eqns[u_idx]
-                if cand_eqn.primitive.name != "sub" or cand_eqn.invars[1] is not mean_var:
-                    continue
-                c2_hit = single_use(cand_eqn.outvars[0])
-                if c2_hit is not None and is_square(c2_hit[2]):
-                    extra_sub_idx = u_idx
-                    sq_idx = c2_hit[0]
-                    break
-            if sq_idx < 0:
-                continue
-        else:
-            continue
-
-        mean_idxs = is_mean_last_axis(
-            mean_var, x32_var, ndim, channels, root_uses=2 if extra_sub_idx is not None else 1
+        core = _match_layer_norm_core(
+            centered_var, var_var, mul_norm_idx, add_eps_idx, rsqrt_idx, ndim, channels, eqns, defs, uses, outvar_set
         )
-        if mean_idxs is None:
+        if core is None:
             continue
-
-        sq_eqn = eqns[sq_idx]
-        if not is_square(sq_eqn):
-            continue
-        sq_var = sq_eqn.outvars[0]
-        if sq_var in outvar_set or len(uses.get(sq_var, ())) != 1:
-            continue
-        var_mean_idxs = is_mean_last_axis(var_var, sq_var, ndim, channels)
-        if var_mean_idxs is None:
-            continue
-
-        matched_idxs: list[int] = [*mean_idxs, sub_idx, sq_idx, *var_mean_idxs, add_eps_idx, rsqrt_idx, mul_norm_idx]
-        if extra_sub_idx is not None:
-            matched_idxs.append(extra_sub_idx)
+        matched_idxs, x32_var, expected_x32_uses = core
 
         x_orig: Var = x32_var
-        expected_x32_uses = 3 if extra_sub_idx is not None else 2
         if (
             x32_var not in outvar_set
             and len(uses.get(x32_var, ())) == expected_x32_uses
@@ -4224,13 +3617,12 @@ def _fuse_layer_norms(
                 x_orig = cast_in_eqn.invars[0]
                 matched_idxs.append(cast_in_idx)
 
-        cur_var = mul_norm_eqn.outvars[0]
-        end_idx = mul_norm_idx
+        cur_var, end_idx = mul_norm_eqn.outvars[0], mul_norm_idx
         w_var: Var | None = None
         b_var: Var | None = None
 
         for op_name, is_weight in (("mul", True), ("add", False)):
-            hit = single_use(cur_var)
+            hit = _single_var_use(cur_var, eqns, uses, outvar_set)
             if hit is not None and hit[2].primitive.name == op_name:
                 u_idx, u_slot, u_eqn = hit
                 res = unwrap_1d_param(u_eqn.invars[1 - u_slot], ndim, channels)
@@ -4240,21 +3632,17 @@ def _fuse_layer_norms(
                         w_var = p_var
                     else:
                         b_var = p_var
-                    matched_idxs.extend(extra)
-                    matched_idxs.append(u_idx)
-                    cur_var = u_eqn.outvars[0]
-                    end_idx = u_idx
+                    matched_idxs.extend((*extra, u_idx))
+                    cur_var, end_idx = u_eqn.outvars[0], u_idx
 
         out_dt = jnp.dtype(cur_var.aval.dtype)
-        hit = single_use(cur_var)
+        hit = _single_var_use(cur_var, eqns, uses, outvar_set)
         if hit is not None and hit[2].primitive.name == "convert_element_type":
             u_idx, _, u_eqn = hit
             cand_dt = jnp.dtype(u_eqn.params["new_dtype"])
             if cand_dt in (jnp.float16, jnp.bfloat16, jnp.float32):
                 matched_idxs.append(u_idx)
-                cur_var = u_eqn.outvars[0]
-                end_idx = u_idx
-                out_dt = cand_dt
+                cur_var, end_idx, out_dt = u_eqn.outvars[0], u_idx, cand_dt
 
         if any(i in skip or i in overrides for i in matched_idxs):
             continue
@@ -4462,7 +3850,7 @@ def _infer_var_cast_target(jaxpr: Jaxpr, var: Var, depth: int = 0) -> Any | None
             elif pname == "scan":
                 sub = eqn.params["jaxpr"]
                 inner = sub.jaxpr if isinstance(sub, ClosedJaxpr) else sub
-                c_vars, ca_vars, _ = _unpack_scan_vars(eqn.params, inner.invars)
+                c_vars, ca_vars, _ = _unpack_scan_inputs(eqn.params, inner.invars)
                 n_c = len(c_vars)
                 n_ca = len(ca_vars)
                 if slot < n_c or slot >= n_c + n_ca:
@@ -4599,7 +3987,7 @@ def _eval_scan(
     length = params["length"]
     reverse = params.get("reverse", False)
 
-    consts, carry, xs = _unpack_scan_vars(params, vals)
+    consts, carry, xs = _unpack_scan_inputs(params, vals)
     num_consts = len(consts)
     num_carry = len(carry)
 
