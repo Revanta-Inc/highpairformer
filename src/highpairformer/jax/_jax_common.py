@@ -73,6 +73,15 @@ def _is_ad_eqn(eqn: Any) -> bool:
     return any(type(f).__name__ == "Transform" and getattr(f, "name", None) in ("jvp", "transpose") for f in stack)
 
 
+def _is_native_reduce_precision(dtype: Any, params: dict[str, Any]) -> bool:
+    """True when ``reduce_precision`` matches ``dtype``'s native exponent/mantissa width (remat barrier no-op)."""
+    dt = jnp.dtype(dtype)
+    if not jnp.issubdtype(dt, jnp.floating):
+        return False
+    info = jnp.finfo(dt)
+    return int(params["exponent_bits"]) == info.nexp and int(params["mantissa_bits"]) == info.nmant
+
+
 def _scalar_literal(atom: Any) -> float | None:
     if not isinstance(atom, Literal):
         return None
