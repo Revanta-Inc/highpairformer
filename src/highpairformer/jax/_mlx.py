@@ -27,6 +27,7 @@ from highpairformer.jax._jax_common import (
     _get_var_def,
     _is_ad_eqn,
     _is_key_var,
+    _is_native_reduce_precision,
     _is_primal_builtin,
     _match_layer_norm_core,
     _pack_optional_args,
@@ -2624,8 +2625,12 @@ def _eval_eqn(
         return [mx.exp(mx.multiply(vals[0], mx.array(math.log(2.0), dtype=vals[0].dtype)))]
     if name == "not":
         return [mx.logical_not(vals[0]) if vals[0].dtype == mx.bool_ else mx.bitwise_invert(vals[0])]
-    if name in ("copy", "stop_gradient", "random_wrap", "random_unwrap"):
+    if name in ("copy", "stop_gradient", "name", "random_wrap", "random_unwrap"):
         return [vals[0]]
+    if name == "reduce_precision":
+        if _is_native_reduce_precision(eqn.invars[0].aval.dtype, p):
+            return [vals[0]]
+        raise NotImplementedError(f"MLX runtime does not implement sub-dtype reduce_precision ({p})")
     if name == "optimization_barrier":
         return list(vals)
 

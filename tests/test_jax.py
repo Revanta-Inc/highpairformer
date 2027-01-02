@@ -4272,3 +4272,31 @@ def test_nested_stage_jit_and_filter_jit_inline_during_stage_tracing(monkeypatch
         np.testing.assert_allclose(np.asarray(gc_mx), np.asarray(want_grad), rtol=1e-5, atol=1e-5)
         assert mlx_compiles[0] == 3
         assert seen_fp8_mx == [False]
+
+
+def test_checkpoint_name_and_native_reduce_precision_on_mlx() -> None:
+    """jax.ad_checkpoint.checkpoint_name + save_only_these_names works on MLX without recomputing saved residuals."""
+    from jax.ad_checkpoint import checkpoint_name, checkpoint_policies
+
+    w = jnp.eye(4, dtype=jnp.float32) * 0.5
+    x = jnp.linspace(-1.0, 1.0, 16, dtype=jnp.float32).reshape(4, 4)
+    policy = checkpoint_policies.save_only_these_names("detached_coords")
+
+    def member(a: jax.Array) -> jax.Array:
+        z = jnp.tanh(a @ w)
+        coords = checkpoint_name(jax.lax.stop_gradient(jnp.sin(z) + jnp.cos(z)), "detached_coords")
+        return jnp.sum(jnp.tanh(z * coords) ** 2)
+
+    vg = jax.value_and_grad(lambda a: jax.checkpoint(member, policy=policy)(a))
+    cj = jax.make_jaxpr(vg)(x)
+    remat_eqns = [e for e in cj.jaxpr.eqns if e.primitive.name == "remat2"]
+    assert len(remat_eqns) == 1
+    assert not any(se.primitive.name in ("sin", "cos") for se in remat_eqns[0].params["jaxpr"].eqns)
+
+    want_v, want_g = vg(x)
+    if _mlx.available():
+        got_v, got_g = hpf_jax.jit(vg)(x)
+        np.testing.assert_allclose(np.asarray(got_v), np.asarray(want_v), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(np.asarray(got_g), np.asarray(want_g), rtol=1e-5, atol=1e-5)
+        with pytest.raises(NotImplementedError, match="reduce_precision"):
+            hpf_jax.jit(lambda a: jax.lax.reduce_precision(a, 5, 10))(x)
